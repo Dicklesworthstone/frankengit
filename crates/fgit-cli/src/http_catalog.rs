@@ -82,11 +82,110 @@ pub fn parse_catalog_services(value: &str) -> Result<HttpRepositoryServices, Str
     Ok(result)
 }
 
+/// Formats one field for a `frankengit-http-repositories-v1` catalog row.
+///
+/// Plain tokens free of ASCII whitespace, double quotes, and backslashes are
+/// emitted verbatim; fields containing spaces are double-quoted with `\\` and
+/// `\"` escapes so [`parse_http_catalog`] round-trips them losslessly.
+#[must_use]
+pub fn format_catalog_field(value: &str) -> String {
+    if !value.is_empty()
+        && !value
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\\'))
+    {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn split_catalog_fields(line: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut value = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    closed = true;
+                    break;
+                }
+                if c == '\\' {
+                    let escaped = chars.next().ok_or_else(|| {
+                        "unterminated escape sequence in HTTP repository table field".to_owned()
+                    })?;
+                    match escaped {
+                        '"' => value.push('"'),
+                        '\\' => value.push('\\'),
+                        _ => {
+                            return Err(
+                                "unsupported escape sequence in HTTP repository table field".into(),
+                            );
+                        }
+                    }
+                } else if (c as u32) < 0x20 || c as u32 == 0x7f {
+                    return Err(
+                        "control character is not permitted in quoted HTTP repository table field"
+                            .into(),
+                    );
+                } else {
+                    value.push(c);
+                }
+            }
+            if !closed {
+                return Err("unterminated quoted field in HTTP repository table".into());
+            }
+            if let Some(&next) = chars.peek()
+                && !next.is_ascii_whitespace()
+            {
+                return Err(
+                    "quoted HTTP repository table field must be followed by whitespace or end of line"
+                        .into(),
+                );
+            }
+            fields.push(value);
+        } else {
+            let mut value = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_whitespace() {
+                    break;
+                }
+                if c == '"' {
+                    return Err(
+                        "unexpected quote inside unquoted HTTP repository table field".into(),
+                    );
+                }
+                value.push(c);
+                chars.next();
+            }
+            fields.push(value);
+        }
+    }
+    Ok(fields)
+}
+
 /// Parses and validates a complete `frankengit-http-repositories-v1` catalog file.
 ///
 /// Enforces the 256 KiB file bound, 16 KiB line bound, v1 header, 1..64 route
-/// count, exact 8-column syntax, valid route paths, hex IDs, unique route paths,
-/// and unique `(tenant, repository, incarnation)` tuples.
+/// count, exact 8-column syntax (supporting double-quoted paths with spaces),
+/// valid route paths, hex IDs, unique route paths, and unique
+/// `(tenant, repository, incarnation)` tuples.
 ///
 /// # Errors
 ///
@@ -118,7 +217,7 @@ pub fn parse_http_catalog(bytes: &[u8]) -> Result<Vec<HttpCatalogRecord>, String
         if result.len() >= MAX_HTTP_REPOSITORY_ROUTES {
             return Err("HTTP repository table exceeds 64 routes".into());
         }
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let fields = split_catalog_fields(line)?;
         let [
             route,
             root,
@@ -134,7 +233,7 @@ pub fn parse_http_catalog(bytes: &[u8]) -> Result<Vec<HttpCatalogRecord>, String
         };
         HttpRepositoryRoute::validate_path(route).map_err(|error| error.to_string())?;
         let record = HttpCatalogRecord {
-            route: (*route).to_owned(),
+            route: route.clone(),
             root: validate_absolute_catalog_path(root)?,
             tenant: TenantId::from_hex(tenant).map_err(|_| "invalid route tenant ID")?,
             repository: RepositoryId::from_hex(repository)
@@ -143,7 +242,7 @@ pub fn parse_http_catalog(bytes: &[u8]) -> Result<Vec<HttpCatalogRecord>, String
                 .map_err(|_| "invalid route incarnation ID")?,
             credentials: validate_absolute_catalog_path(credentials)?,
             services: parse_catalog_services(selected)?,
-            lfs: if *lfs == "-" {
+            lfs: if lfs == "-" {
                 None
             } else {
                 Some(validate_absolute_catalog_path(lfs)?)
@@ -161,4 +260,60 @@ pub fn parse_http_catalog(bytes: &[u8]) -> Result<Vec<HttpCatalogRecord>, String
         return Err("HTTP repository table requires 1..64 routes".into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TENANT_HEX: &str = "11111111111111111111111111111111";
+    const REPO_HEX: &str = "22222222222222222222222222222222";
+    const INC_HEX: &str = "33333333333333333333333333333333";
+
+    #[test]
+    fn quoted_paths_with_spaces_and_special_chars_round_trip() {
+        let root = "/tmp/my forge/store/repo";
+        let creds = "/tmp/my forge/config/credentials/repo.tokens";
+        let lfs = "/tmp/my forge $1;2/lfs";
+        let row = format!(
+            "{HTTP_CATALOG_HEADER}\n/default/initial.git {} {TENANT_HEX} {REPO_HEX} {INC_HEX} {} receive,source {}\n",
+            format_catalog_field(root),
+            format_catalog_field(creds),
+            format_catalog_field(lfs),
+        );
+        let records = parse_http_catalog(row.as_bytes()).expect("quoted paths must parse");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].root, PathBuf::from(root));
+        assert_eq!(records[0].credentials, PathBuf::from(creds));
+        assert_eq!(records[0].lfs, Some(PathBuf::from(lfs)));
+
+        // Plain token without spaces stays unquoted.
+        assert_eq!(
+            format_catalog_field("/srv/frankengit/core"),
+            "/srv/frankengit/core"
+        );
+    }
+
+    #[test]
+    fn malformed_quoted_fields_are_refused() {
+        for bad_row in [
+            format!(
+                "{HTTP_CATALOG_HEADER}\n/default/initial.git \"/tmp/unterminated {TENANT_HEX} {REPO_HEX} {INC_HEX} /etc/creds read-only -\n"
+            ),
+            format!(
+                "{HTTP_CATALOG_HEADER}\n/default/initial.git \"/tmp/bad\"extra {TENANT_HEX} {REPO_HEX} {INC_HEX} /etc/creds read-only -\n"
+            ),
+            format!(
+                "{HTTP_CATALOG_HEADER}\n/default/initial.git \"/tmp/bad\\npath\" {TENANT_HEX} {REPO_HEX} {INC_HEX} /etc/creds read-only -\n"
+            ),
+            format!(
+                "{HTTP_CATALOG_HEADER}\n/default/initial.git /tmp/bad\"mid {TENANT_HEX} {REPO_HEX} {INC_HEX} /etc/creds read-only -\n"
+            ),
+        ] {
+            assert!(
+                parse_http_catalog(bad_row.as_bytes()).is_err(),
+                "must refuse malformed quoted row: {bad_row}"
+            );
+        }
+    }
 }

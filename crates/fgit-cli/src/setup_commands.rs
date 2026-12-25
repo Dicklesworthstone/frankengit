@@ -36,7 +36,7 @@ use fgit_types::{
 };
 
 use crate::bounded_file::read_private_regular_bytes;
-use crate::http_catalog::parse_http_catalog;
+use crate::http_catalog::{format_catalog_field, parse_http_catalog};
 use crate::release_rc_commands::{
     PackagingLogEvent, emit_log, hex_lower, parse_hex_32, write_atomic,
 };
@@ -63,7 +63,8 @@ const SETUP_USAGE: &str = "\
 usage:
   fg setup start <directory>
     [--listen <loopback-ip:port>] [--object-format sha1|sha256]
-    [--stop-file <path>] [--json]
+    [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>]
+    [--receive-max-blob-mib <1..1024>] [--stop-file <path>] [--json]
   fg setup init <storage-root> <config-dir>
     [--tenant <32hex>] [--repository <32hex>] [--route </tenant/repo.git>]
     [--object-format sha1|sha256] [--ttl-secs <60..86400>]
@@ -559,11 +560,11 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
          frankengit-http-repositories-v1\n\
          {} {} {} {} {} {} receive,issues,outcomes,pulls,source -\n",
         options.route,
-        repo_root.display(),
+        format_catalog_field(&repo_root.display().to_string()),
         tenant_id,
         repository_id,
         incarnation_id,
-        credentials_file.display(),
+        format_catalog_field(&credentials_file.display().to_string()),
     );
     parse_http_catalog(catalog_body.as_bytes())
         .map_err(|error| format!("generated catalog failed validation: {error}"))?;

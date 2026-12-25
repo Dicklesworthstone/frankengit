@@ -729,6 +729,268 @@ def run_format(
         elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
 
+    # 10 & 11. Folder names with a space (Defect 1) and with `$` and `;` (Defect 3):
+    #          run the LITERAL printed git commands through real `bash -c` so both
+    #          outer shell quoting and Git's inner `/bin/sh -c` credential.helper
+    #          invocation are exercised end-to-end.
+    for label, dir_name in [
+        ("folder-with-space", "forge with space"),
+        ("folder-with-dollar-semicolon", "forge-$HOME;pwn_canary"),
+    ]:
+        t0 = time.monotonic()
+        special_dir = work_fmt / dir_name
+        p_spec = subprocess.Popen(
+            [
+                str(fg),
+                "setup",
+                "start",
+                str(special_dir),
+                "--listen",
+                "127.0.0.1:0",
+                "--object-format",
+                fmt,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            spec_banner = wait_human_ready(p_spec)
+            _, spec_push, spec_clone = extract_printed_git_commands(spec_banner)
+            spec_token = (
+                (special_dir / "config" / "operator.token")
+                .read_text(encoding="utf-8")
+                .strip()
+            )
+            secrets.append(spec_token)
+            spec_setup = json.loads(
+                (special_dir / "config" / "setup-token.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            repo_ids.append(str(spec_setup["repository_id"]))
+
+            # Substitute ONLY the leading `git ` with the pinned oracle binary path
+            # while leaving every single quoted argument untouched for bash -c.
+            assert spec_push.startswith("git ") and spec_clone.startswith("git ")
+            bash_push = f"{shlex.quote(str(git_bin))} {spec_push[4:]}"
+            bash_clone = f"{shlex.quote(str(git_bin))} {spec_clone[4:]}"
+
+            res_sp = run_cmd(["bash", "-c", bash_push], cwd=src_repo, env=git_env())
+            if res_sp.returncode != 0:
+                raise AssertionError(
+                    f"[{fmt}] {label} printed push via bash failed: {res_sp.stderr}"
+                )
+            spec_clone_parent = work_fmt / f"clone-{label}"
+            spec_clone_parent.mkdir()
+            res_sc = run_cmd(
+                ["bash", "-c", bash_clone], cwd=spec_clone_parent, env=git_env()
+            )
+            if res_sc.returncode != 0:
+                raise AssertionError(
+                    f"[{fmt}] {label} printed clone via bash failed: {res_sc.stderr}"
+                )
+            spec_sha = run_cmd(
+                [str(git_bin), "rev-parse", "HEAD"],
+                cwd=spec_clone_parent / "initial",
+                env=git_env(),
+            ).stdout.strip()
+            if spec_sha != head_sha:
+                raise AssertionError(
+                    f"[{fmt}] {label} clone HEAD {spec_sha} != {head_sha}"
+                )
+        finally:
+            p_spec.send_signal(signal.SIGINT)
+            rc_spec = p_spec.wait(timeout=15)
+        if rc_spec != 0:
+            raise AssertionError(f"[{fmt}] {label} clean stop exited {rc_spec}")
+        logger.record(
+            object_format=fmt,
+            step_input=f"setup start {label} + literal bash push/clone",
+            expected="exit 0 and exact commit parity",
+            actual="verified",
+            exit_code=0,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+    # 12. Pushes over 64 MiB (Defect 2):
+    #     (a) Default `fg setup start` accepts a 72 MiB multi-file push (matching
+    #         `fg serve-http`'s 128 MiB default, not bare 64 MiB HTTP 413).
+    #     (b) A 36 MiB single blob is refused by default (naming --receive-max-blob-mib)
+    #         and accepted when `fg setup start --receive-max-blob-mib 48` is used.
+    t0 = time.monotonic()
+    large_dir = work_fmt / "large-push-forge"
+    large_repo = work_fmt / "large-72mib-repo"
+    assert (
+        run_cmd(
+            [str(git_bin), "clone", str(src_repo), str(large_repo)], env=git_env()
+        ).returncode
+        == 0
+    )
+    for part_idx in range(3):
+        (large_repo / f"chunk-{part_idx}.bin").write_bytes(
+            os.urandom(24 * 1024 * 1024)
+        )
+    assert (
+        run_cmd(
+            [str(git_bin), "add", "chunk-0.bin", "chunk-1.bin", "chunk-2.bin"],
+            cwd=large_repo,
+            env=git_env(),
+        ).returncode
+        == 0
+    )
+    assert (
+        run_cmd(
+            [str(git_bin), "commit", "-m", "72 MiB across three 24 MiB blobs"],
+            cwd=large_repo,
+            env=git_env(),
+        ).returncode
+        == 0
+    )
+    large_sha = run_cmd(
+        [str(git_bin), "rev-parse", "HEAD"], cwd=large_repo, env=git_env()
+    ).stdout.strip()
+
+    p_large = subprocess.Popen(
+        [
+            str(fg),
+            "setup",
+            "start",
+            str(large_dir),
+            "--listen",
+            "127.0.0.1:0",
+            "--object-format",
+            fmt,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        large_banner = wait_human_ready(p_large)
+        _, large_push, _ = extract_printed_git_commands(large_banner)
+        large_token = (
+            (large_dir / "config" / "operator.token")
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        secrets.append(large_token)
+        large_setup = json.loads(
+            (large_dir / "config" / "setup-token.json").read_text(encoding="utf-8")
+        )
+        repo_ids.append(str(large_setup["repository_id"]))
+
+        lp_argv = shlex.split(large_push)
+        lp_argv[0] = str(git_bin)
+        res_72 = run_cmd(lp_argv, cwd=large_repo, env=git_env(), timeout=240)
+        if res_72.returncode != 0:
+            raise AssertionError(
+                f"[{fmt}] 72 MiB push to default fg setup start failed: {res_72.stderr}"
+            )
+
+        # Single 36 MiB blob refused at default 32 MiB per-object ceiling.
+        blob36_repo = work_fmt / "large-36mib-blob-repo"
+        assert (
+            run_cmd(
+                [str(git_bin), "clone", str(src_repo), str(blob36_repo)], env=git_env()
+            ).returncode
+            == 0
+        )
+        (blob36_repo / "single-36mib.bin").write_bytes(os.urandom(36 * 1024 * 1024))
+        assert (
+            run_cmd(
+                [str(git_bin), "add", "single-36mib.bin"],
+                cwd=blob36_repo,
+                env=git_env(),
+            ).returncode
+            == 0
+        )
+        assert (
+            run_cmd(
+                [str(git_bin), "commit", "-m", "36 MiB single blob"],
+                cwd=blob36_repo,
+                env=git_env(),
+            ).returncode
+            == 0
+        )
+        blob36_sha = run_cmd(
+            [str(git_bin), "rev-parse", "HEAD"], cwd=blob36_repo, env=git_env()
+        ).stdout.strip()
+        b36_argv = list(lp_argv)
+        b36_argv[-1] = "HEAD:refs/heads/blob36"
+        res_36_refused = run_cmd(
+            b36_argv, cwd=blob36_repo, env=git_env(), timeout=240
+        )
+        if (
+            res_36_refused.returncode == 0
+            or "--receive-max-blob-mib" not in res_36_refused.stderr
+        ):
+            raise AssertionError(
+                f"[{fmt}] expected 36 MiB single blob refusal naming --receive-max-blob-mib, got rc={res_36_refused.returncode}: {res_36_refused.stderr}"
+            )
+    finally:
+        p_large.send_signal(signal.SIGINT)
+        assert p_large.wait(timeout=15) == 0
+
+    # Restart with --receive-max-blob-mib 48 and verify the exact same 36 MiB blob push succeeds.
+    p_large2 = subprocess.Popen(
+        [
+            str(fg),
+            "setup",
+            "start",
+            str(large_dir),
+            "--listen",
+            "127.0.0.1:0",
+            "--receive-max-blob-mib",
+            "48",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        large_banner2 = wait_human_ready(p_large2)
+        large_url2, large_push2, _ = extract_printed_git_commands(large_banner2)
+        b36_ok_argv = shlex.split(large_push2)
+        b36_ok_argv[0] = str(git_bin)
+        b36_ok_argv[-1] = "HEAD:refs/heads/blob36"
+        res_36_ok = run_cmd(
+            b36_ok_argv, cwd=blob36_repo, env=git_env(), timeout=240
+        )
+        if res_36_ok.returncode != 0:
+            raise AssertionError(
+                f"[{fmt}] 36 MiB single blob push with --receive-max-blob-mib 48 failed: {res_36_ok.stderr}"
+            )
+        ls_large = run_cmd(
+            [
+                str(git_bin),
+                "-c",
+                f"credential.helper=store --file={large_dir / 'config' / 'git-credentials'}",
+                "ls-remote",
+                large_url2,
+            ],
+            env=git_env(),
+        )
+        if (
+            ls_large.returncode != 0
+            or f"{large_sha}\trefs/heads/main" not in ls_large.stdout
+            or f"{blob36_sha}\trefs/heads/blob36" not in ls_large.stdout
+        ):
+            raise AssertionError(
+                f"[{fmt}] large-push refs mismatch: {ls_large.stdout} {ls_large.stderr}"
+            )
+    finally:
+        p_large2.send_signal(signal.SIGINT)
+        assert p_large2.wait(timeout=15) == 0
+    logger.record(
+        object_format=fmt,
+        step_input=">64 MiB default push (72 MiB) + --receive-max-blob-mib 48 (36 MiB blob)",
+        expected="72 MiB accepted by default; 36 MiB refused at default then accepted with --receive-max-blob-mib 48",
+        actual="verified",
+        exit_code=0,
+        elapsed_ms=int((time.monotonic() - t0) * 1000),
+    )
+
     return {
         "object_format": fmt,
         "status": "pass",

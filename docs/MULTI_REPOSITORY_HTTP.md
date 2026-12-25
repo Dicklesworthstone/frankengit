@@ -18,9 +18,9 @@ Create a private regular file in an operator-owned directory. On Unix it must
 have no group/other permission bits, exactly one hard link, and no final symlink.
 Mode `0600` is suitable. Catalog mode requires this Unix private-file profile.
 The complete file is bounded to 256 KiB, each line to 16 KiB, and the catalog to
-64 repositories. Blank lines and full-line `#` comments are accepted. Fields
-cannot contain whitespace; quoting, trailing comments and path expansion are
-not supported.
+64 repositories. Blank lines and full-line `#` comments are accepted. Paths
+containing spaces are double-quoted (supporting `\"` and `\\` escapes); trailing
+comments and path expansion are not supported.
 
 The first noncomment line is the version header:
 

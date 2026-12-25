@@ -23,13 +23,17 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fgit_identity::entitlement::json_quote;
 use fgit_node::smart_http::server::{
     CatalogReloadRequest, DEFAULT_SIGNAL_DRAIN_GRACE, HttpDrainControls, HttpRepositoryRoute,
     HttpRepositoryServices, serve_http_catalog_until_stopped_with_reload_and_drain,
 };
-use fgit_node::{NodeConfig, OneNode, TerminationSignals};
+use fgit_node::{
+    GitDaemonReceiveProcessingTimeout, GitDaemonSessionTimeout, MAX_RECEIVE_BLOB_BYTES, NodeConfig,
+    OneNode, TerminationSignals,
+};
 use fgit_types::GitHashAlgorithm;
 
 use super::{
@@ -45,6 +49,10 @@ use crate::service_stop::{StopControl, StopFile};
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 const DEFAULT_ROUTE: &str = "/default/initial.git";
 const MAX_IN_FLIGHT: usize = 16;
+const DEFAULT_RECEIVE_MAX_INPUT_MIB: u64 = 128;
+const MAX_RECEIVE_MAX_INPUT_MIB: u64 = 1024;
+const DEFAULT_RECEIVE_MAX_EXPANDED_MIB: u64 = 4096;
+const MAX_RECEIVE_MAX_EXPANDED_MIB: u64 = 65_536;
 const MAX_OPERATOR_TOKEN_FILE_BYTES: usize = 256;
 const MAX_CATALOG_FILE_BYTES: usize = 256 * 1024;
 const MAX_SETUP_RECORD_READ_BYTES: usize = 16 * 1024;
@@ -54,7 +62,8 @@ const START_USAGE: &str = "\
 usage:
   fg setup start <directory>
     [--listen <loopback-ip:port>] [--object-format sha1|sha256]
-    [--stop-file <path>] [--json]";
+    [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>]
+    [--receive-max-blob-mib <1..1024>] [--stop-file <path>] [--json]";
 
 /// Parsed options for `fg setup start <directory>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,6 +71,9 @@ pub struct SetupStartOptions {
     pub directory: PathBuf,
     pub listen: SocketAddr,
     pub object_format: Option<GitHashAlgorithm>,
+    pub receive_max_input_mib: u64,
+    pub receive_max_expanded_mib: u64,
+    pub receive_max_blob_mib: Option<u64>,
     pub stop_file: Option<PathBuf>,
     pub json: bool,
 }
@@ -130,6 +142,30 @@ impl InstanceLockGuard {
     }
 }
 
+fn parse_positive_mib_flag(
+    flags: &BTreeMap<&str, &str>,
+    name: &str,
+    default: u64,
+    maximum: u64,
+) -> Result<u64, String> {
+    let Some(value) = flags.get(name) else {
+        return Ok(default);
+    };
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return Err(format!("{name} requires a canonical positive decimal"));
+    }
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| format!("{name} is out of range"))?;
+    if parsed == 0 || parsed > maximum {
+        return Err(format!("{name} must be in 1..={maximum}"));
+    }
+    Ok(parsed)
+}
+
 /// Parses `fg setup start <directory> [...]` arguments without touching disk.
 pub fn parse_start_options(args: &[String]) -> Result<SetupStartOptions, String> {
     if args.is_empty() {
@@ -149,7 +185,12 @@ pub fn parse_start_options(args: &[String]) -> Result<SetupStartOptions, String>
                 json = true;
                 idx += 1;
             }
-            "--listen" | "--object-format" | "--stop-file" => {
+            "--listen"
+            | "--object-format"
+            | "--receive-max-input-mib"
+            | "--receive-max-expanded-mib"
+            | "--receive-max-blob-mib"
+            | "--stop-file" => {
                 let value = args.get(idx + 1).ok_or_else(|| {
                     format!(
                         "missing value for {arg}\n{}",
@@ -210,6 +251,30 @@ pub fn parse_start_options(args: &[String]) -> Result<SetupStartOptions, String>
         }
     };
 
+    let receive_max_input_mib = parse_positive_mib_flag(
+        &flags,
+        "--receive-max-input-mib",
+        DEFAULT_RECEIVE_MAX_INPUT_MIB,
+        MAX_RECEIVE_MAX_INPUT_MIB,
+    )?;
+    let receive_max_expanded_mib = parse_positive_mib_flag(
+        &flags,
+        "--receive-max-expanded-mib",
+        DEFAULT_RECEIVE_MAX_EXPANDED_MIB,
+        MAX_RECEIVE_MAX_EXPANDED_MIB,
+    )?;
+    let max_blob_mib = u64::try_from(MAX_RECEIVE_BLOB_BYTES / 1_048_576).unwrap_or(1024);
+    let receive_max_blob_mib = if flags.contains_key("--receive-max-blob-mib") {
+        Some(parse_positive_mib_flag(
+            &flags,
+            "--receive-max-blob-mib",
+            32,
+            max_blob_mib,
+        )?)
+    } else {
+        None
+    };
+
     let stop_file = flags
         .get("--stop-file")
         .map(|raw| abs_path_from_arg(raw, "stop-file"))
@@ -219,6 +284,9 @@ pub fn parse_start_options(args: &[String]) -> Result<SetupStartOptions, String>
         directory,
         listen,
         object_format,
+        receive_max_input_mib,
+        receive_max_expanded_mib,
+        receive_max_blob_mib,
         stop_file,
         json,
     })
@@ -321,14 +389,18 @@ fn shell_quote_single(value: &str) -> String {
 
 fn format_git_credential_helper_arg(credentials_path: &Path) -> String {
     let raw = credentials_path.display().to_string();
-    let spec = if raw
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\\'))
-    {
-        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("store --file=\"{escaped}\"")
-    } else {
+    let is_plain_shell_safe = !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+        });
+    let spec = if is_plain_shell_safe {
         format!("store --file={raw}")
+    } else {
+        // Git executes credential.helper through `/bin/sh -c`, so single-quote
+        // the path inside the helper spec (keeping `$`, `;`, backticks, globs,
+        // and whitespace literal) and then single-quote the full spec for the
+        // outer user shell.
+        format!("store --file={}", shell_quote_single(&raw))
     };
     shell_quote_single(&spec)
 }
@@ -472,6 +544,7 @@ pub fn format_setup_start_json_listening(ready: &SetupStartReady) -> String {
 fn open_catalog_route(
     record: &HttpCatalogRecord,
     object_format: GitHashAlgorithm,
+    options: &SetupStartOptions,
 ) -> Result<(HttpRepositoryRoute, GitHashAlgorithm), String> {
     let listener_services = HttpRepositoryServices::NONE
         .with_receive(true)
@@ -479,9 +552,39 @@ fn open_catalog_route(
         .with_outcomes(true)
         .with_pulls(true)
         .with_source(true);
-    let config = NodeConfig::new(record.root.clone(), record.tenant, record.repository)
+    let timeout = GitDaemonSessionTimeout::try_new(Duration::from_secs(300))
+        .map_err(|error| error.to_string())?;
+    let processing = GitDaemonReceiveProcessingTimeout::try_new(Duration::from_secs(300))
+        .map_err(|error| error.to_string())?;
+    let receive_input_bytes = usize::try_from(options.receive_max_input_mib * 1024 * 1024)
+        .map_err(|_| "--receive-max-input-mib byte envelope is not supported on this platform")?;
+    let receive_expanded_bytes = usize::try_from(options.receive_max_expanded_mib * 1024 * 1024)
+        .map_err(
+            |_| "--receive-max-expanded-mib byte envelope is not supported on this platform",
+        )?;
+    let mut config = NodeConfig::new(record.root.clone(), record.tenant, record.repository)
         .with_object_format(object_format)
-        .with_expected_repository_incarnation(record.incarnation);
+        .with_expected_repository_incarnation(record.incarnation)
+        .with_git_daemon_session_timeout(timeout)
+        .with_git_daemon_receive_processing_timeout(processing)
+        .with_git_daemon_receive_byte_envelope(
+            Some(receive_input_bytes),
+            Some(receive_expanded_bytes),
+        );
+    if let Some(blob_mib) = options.receive_max_blob_mib {
+        let blob_bytes = usize::try_from(blob_mib * 1024 * 1024).map_err(
+            |_| "--receive-max-blob-mib byte envelope is not supported on this platform",
+        )?;
+        config = config
+            .with_git_daemon_receive_blob_limit(blob_bytes)
+            .map_err(|_| {
+                format!(
+                    "--receive-max-blob-mib must be in 1..={}",
+                    MAX_RECEIVE_BLOB_BYTES / 1_048_576
+                )
+            })?
+            .with_selected_pack_blob_limit(blob_bytes);
+    }
     let mut node = OneNode::open_existing(config)
         .map_err(|error| format!("cannot open forge repository: {error}"))?;
     let detected_format = node.object_format();
@@ -745,7 +848,7 @@ pub fn run_setup_start(args: &[String]) -> Result<u8, String> {
     let mut routes = Vec::with_capacity(records.len());
     let mut detected_format = object_format;
     for record in &records {
-        let (route, fmt) = open_catalog_route(record, object_format)?;
+        let (route, fmt) = open_catalog_route(record, object_format, &options)?;
         detected_format = fmt;
         routes.push(route);
     }
@@ -883,6 +986,12 @@ mod tests {
         assert_eq!(v4.listen, "127.0.0.1:0".parse::<SocketAddr>().unwrap());
         assert!(!v4.json);
         assert_eq!(v4.object_format, None);
+        assert_eq!(v4.receive_max_input_mib, DEFAULT_RECEIVE_MAX_INPUT_MIB);
+        assert_eq!(
+            v4.receive_max_expanded_mib,
+            DEFAULT_RECEIVE_MAX_EXPANDED_MIB
+        );
+        assert_eq!(v4.receive_max_blob_mib, None);
 
         let v6 = parse_start_options(&vec_args(&[
             "/tmp/fg-start-v6",
@@ -890,12 +999,58 @@ mod tests {
             "[::1]:0",
             "--object-format",
             "sha256",
+            "--receive-max-input-mib",
+            "256",
+            "--receive-max-expanded-mib",
+            "8192",
+            "--receive-max-blob-mib",
+            "64",
             "--json",
         ]))
-        .expect("IPv6 loopback must be permitted");
+        .expect("IPv6 loopback with receive limits must be permitted");
         assert_eq!(v6.listen, "[::1]:0".parse::<SocketAddr>().unwrap());
         assert!(v6.json);
         assert_eq!(v6.object_format, Some(GitHashAlgorithm::Sha256));
+        assert_eq!(v6.receive_max_input_mib, 256);
+        assert_eq!(v6.receive_max_expanded_mib, 8192);
+        assert_eq!(v6.receive_max_blob_mib, Some(64));
+
+        for bad_args in [
+            vec!["/tmp/fg-bad", "--receive-max-input-mib", "0"],
+            vec!["/tmp/fg-bad", "--receive-max-input-mib", "1025"],
+            vec!["/tmp/fg-bad", "--receive-max-input-mib", "064"],
+            vec!["/tmp/fg-bad", "--receive-max-expanded-mib", "0"],
+            vec!["/tmp/fg-bad", "--receive-max-expanded-mib", "65537"],
+            vec!["/tmp/fg-bad", "--receive-max-blob-mib", "0"],
+            vec!["/tmp/fg-bad", "--receive-max-blob-mib", "1025"],
+        ] {
+            assert!(
+                parse_start_options(&vec_args(&bad_args)).is_err(),
+                "must refuse invalid receive flag: {bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_helper_quotes_spaces_and_shell_metacharacters_for_inner_sh() {
+        let plain = Path::new("/srv/my-forge/config/git-credentials");
+        assert_eq!(
+            format_git_credential_helper_arg(plain),
+            "'store --file=/srv/my-forge/config/git-credentials'"
+        );
+
+        let with_space = Path::new("/tmp/my forge/config/git-credentials");
+        let quoted_space = format_git_credential_helper_arg(with_space);
+        assert!(quoted_space.contains("/tmp/my forge/config/git-credentials"));
+        assert!(quoted_space.starts_with("'store --file="));
+
+        let with_meta = Path::new("/tmp/forge-$HOME;touch_pwn/config/git-credentials");
+        let quoted_meta = format_git_credential_helper_arg(with_meta);
+        // Inner path must be single-quoted so Git's `/bin/sh -c` keeps `$` and `;` literal.
+        assert_eq!(
+            quoted_meta,
+            "'store --file='\"'\"'/tmp/forge-$HOME;touch_pwn/config/git-credentials'\"'\"''"
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ fge_assert_cmd START-002 'python3 and pinned git oracle are available' \
   bash -c 'command -v python3 >/dev/null && test -x "$1"' _ "$GIT_ORACLE_BIN"
 FG_DIGEST="$(fge_digest_file "$FG_BIN")"
 fge_context fg_digest "$FG_DIGEST"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_SHA="${FGE_REVISION:-unknown}"
 
 WORK="$(fge_tempdir node-one-command-start)"
 SUMMARY_REL="one_command_start_summary.json"
@@ -46,7 +46,7 @@ SUMMARY_JSON="${FGE_ARTIFACT_DIR}/${SUMMARY_REL}"
 NDJSON_LOG="${FGE_ARTIFACT_DIR}/${NDJSON_REL}"
 
 fge_phase action
-fge_run_timeout 300 one-command-start-driver \
+fge_run_timeout "${FGIT_ONE_COMMAND_START_TIMEOUT_SECS:-600}" one-command-start-driver \
   env PYTHONDONTWRITEBYTECODE=1 python3 -IB "$REPO_ROOT/scripts/e2e/helpers/one_command_start.py" \
     --fg "$FG_BIN" \
     --fg-digest "$FG_DIGEST" \
