@@ -62,6 +62,39 @@ ratifies four serving profiles for non-local access:
    - Run production listeners with `--continuous --stop-file <absent-path>`.
      Creating that regular file stops accepts and drains every in-flight
      request before shutting the node down.
+6. **Pre-head isolation, slow-client bounds, auth failure rate limiting, and accept resilience (`frankengit-http-idle-connection-lockout-sd5kt`).**
+   - Sockets that have not yet transmitted a complete HTTP request head are held
+     in a non-blocking pre-head pool separate from `--max-in-flight` request
+     worker slots (default `4`, max `16`). Idle or slow-loris connections cannot
+     occupy worker slots or lock out authenticated clients.
+   - Pre-head bounds are configurable via `--head-timeout-secs` (default `10`,
+     range `1..300`; expired sockets receive HTTP `408 Request Timeout`),
+     `--max-pre-head-total` (default `64`, range `1..4096`), and
+     `--max-pre-head-per-peer` (default `8`, range `1..512`). When a pre-head
+     bound is reached, the oldest pre-head socket is closed and counted so new
+     clients are still admitted. Under `--trusted-proxy-profile` (where all
+     forwarded connections arrive from the proxy's address), the per-peer bound
+     is bypassed while `--max-pre-head-total` remains enforced.
+   - Once a complete HTTP head is received within `--head-timeout-secs`, any
+     request body (such as a large `git-receive-pack` push over a slow link) is
+     governed by `--session-timeout-secs` (default `300`) and dynamic session
+     extensions, never cut short by the head deadline.
+   - `--auth-failure-limit` (default `32`, range `1..10000`) within
+     `--auth-failure-window-secs` (default `60`, range `1..3600`) rate-limits
+     refused credentials per peer address with HTTP `429 Too Many Requests` and
+     `Retry-After`. Requests without credentials (such as Git's initial probe)
+     are never counted, and per-peer auth limiting is disabled behind
+     `--trusted-proxy-profile` where peers share one source IP.
+   - Transient `accept()` errors (`ConnectionAborted`, `EMFILE`, `ENFILE`,
+     `ENOBUFS`, `ENOMEM`, `EPROTO`) back off and increment metrics instead of
+     terminating the HTTP, metrics, receive-session, SSH, or raw git-daemon
+     listeners; permanent socket errors still stop the listener with a typed
+     reason.
+   - Prometheus metrics exposed on `--metrics-address`:
+     `frankengit_http_head_timeouts_total`,
+     `frankengit_http_pre_request_refusals_total`,
+     `frankengit_http_transient_accept_errors_total`, and
+     `frankengit_http_auth_rate_limited_total`.
 
 ---
 
