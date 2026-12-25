@@ -298,7 +298,7 @@ ambiguous mutation or make a changed candidate an identical retry.
 
 Forms are capped at 256 KiB encoded with the existing 64 KiB decoded-value
 limit; native metadata validation retains its smaller identity bounds. The
-planner keeps its existing graph/tree/depth/content/work limits and 32 MiB
+planner keeps its existing graph/tree/depth/content/work limits and 64 MiB
 new-object output ceiling. Response metadata is capped at 2 MiB, bundles at
 64 MiB, and complete responses at their sum plus 16 KiB, all further narrowed
 by the configured HTTP response ceiling. Construction completes before HTTP

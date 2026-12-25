@@ -112,7 +112,10 @@ impl Command {
         metadata
             .validate()
             .map_err(|_| ApiError::bad("invalid_commit_metadata"))?;
-        let mut limits = PreparationLimits::default();
+        let mut limits = PreparationLimits {
+            max_text_bytes: merge_profile.max_text_bytes(),
+            ..PreparationLimits::default()
+        };
         for (name, value) in [
             ("max_commits", &mut limits.max_commits),
             ("max_edges", &mut limits.max_edges),
@@ -133,6 +136,9 @@ impl Command {
         limits
             .validate()
             .map_err(|_| ApiError::bad("invalid_replay_limit"))?;
+        if limits.max_text_bytes > merge_profile.max_text_bytes() {
+            return Err(ApiError::bad("invalid_replay_limit"));
+        }
         if !fields.is_empty() {
             return Err(ApiError::bad("unknown_or_inapplicable_field"));
         }
@@ -286,7 +292,8 @@ mod tests {
             "&mainline=65536",
             "&max_objects=10001",
             "&max_edges=0",
-            "&max_output_bytes=33554433",
+            "&max_text_bytes=1048577",
+            "&max_output_bytes=67108865",
             "&message_hex=61",
             "&target_ref_hex=726566732f68656164732f61",
         ] {
@@ -300,6 +307,23 @@ mod tests {
                 "{extra}"
             );
         }
+        let widest =
+            input.clone() + "&max_objects=10000&max_text_bytes=1048576&max_output_bytes=67108864";
+        let limits = Command::parse(
+            widest.as_bytes(),
+            GitHashAlgorithm::Sha1,
+            ReplayDirection::CherryPick,
+        )
+        .unwrap()
+        .limits;
+        assert_eq!(
+            (
+                limits.max_objects,
+                limits.max_text_bytes,
+                limits.max_output_bytes
+            ),
+            (10_000, 1_048_576, 67_108_864)
+        );
         for changed in [
             input.replace("refs/heads/main", "refs/tags/main"),
             input.replace("timestamp=1", "timestamp=01"),

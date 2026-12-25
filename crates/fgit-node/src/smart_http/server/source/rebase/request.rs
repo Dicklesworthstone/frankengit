@@ -69,6 +69,7 @@ impl Prepare {
             .map_err(|_| ApiError::bad("invalid_rebase_committer"))?;
         let mut limits = PreparationLimits {
             max_commits: MAX_COMMITS,
+            max_text_bytes: merge_profile.max_text_bytes(),
             ..PreparationLimits::default()
         };
         for (name, field) in [
@@ -93,7 +94,9 @@ impl Prepare {
             .map_err(|_| ApiError::bad("invalid_rebase_limits"))?;
         // The publication owner accepts at most 256 rewritten commits. Do not
         // advertise a larger HTTP preparation profile than can be published.
-        if limits.max_commits > MAX_COMMITS {
+        if limits.max_commits > MAX_COMMITS
+            || limits.max_text_bytes > merge_profile.max_text_bytes()
+        {
             return Err(ApiError::bad("invalid_rebase_limits"));
         }
         if !fields.is_empty() {
@@ -338,6 +341,7 @@ mod tests {
             valid.clone() + "&max_commits=257",
             valid.clone() + "&max_objects=0",
             valid.clone() + "&max_text_bytes=1048577",
+            valid.clone() + "&max_output_bytes=67108865",
             valid.replace("&empty=stop", ""),
             valid.replace("timestamp=1", "timestamp=01"),
             valid.replace("source_ref=refs/heads/topic", "source_ref=refs/heads/main"),
@@ -349,6 +353,18 @@ mod tests {
                 "{bad}"
             );
         }
+        let widest = valid + "&max_commits=256&max_text_bytes=1048576&max_output_bytes=67108864";
+        let limits = Prepare::parse(widest.as_bytes(), GitHashAlgorithm::Sha1)
+            .unwrap()
+            .limits;
+        assert_eq!(
+            (
+                limits.max_commits,
+                limits.max_text_bytes,
+                limits.max_output_bytes
+            ),
+            (256, 1_048_576, 67_108_864)
+        );
     }
     #[test]
     fn publication_source_lease_is_not_the_pack_prerequisite() {

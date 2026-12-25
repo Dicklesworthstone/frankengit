@@ -133,7 +133,7 @@ narrow canonical policy; path choices cannot grant access or reviewer authority.
 
 The existing upper preparation profile remains 4,096 commits, 16,384 parent
 edges, 100,000 visited tree entries, depth 64, 4,096 path bytes, 64 content merges,
-128 conflicts, 10,000 generated objects and 32 MiB generated payload bytes.
+128 conflicts, 10,000 generated objects and 64 MiB generated payload bytes.
 Manual file inputs are at most 1 MiB each; their combined bytes and paths are
 at most 32 MiB. The two passes consume the same counters, so resolution may
 refuse a case whose single automatic discovery pass fits. The verified source

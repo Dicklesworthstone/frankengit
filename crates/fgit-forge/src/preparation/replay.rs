@@ -13,8 +13,9 @@ use super::resolution::{
     validate_resolutions,
 };
 use super::{
-    CommitInput, MergeConflict, MergeEntry, MergeMetadata, MergeObjectSource, MergeSourceError,
-    PlannedMergeObject, Planner, PreparationError, PreparationLimits, attributes, renames,
+    CommitInput, LEGACY_MAX_TEXT_BYTES, MergeConflict, MergeEntry, MergeMetadata,
+    MergeObjectSource, MergeSourceError, PlannedMergeObject, Planner, PreparationError,
+    PreparationLimits, attributes, renames,
 };
 
 /// Explicit tree-construction semantics shared by commit replay and linear
@@ -34,6 +35,17 @@ impl ReplayProfile {
             Self::BuiltinAttributesV1 => "builtin-attributes-v1",
             Self::PathMergeV1 => "path-merge-v1",
             Self::ExactRenamesV1 => "exact-renames-v1",
+        }
+    }
+
+    /// The largest text of one file, all versions together, that this profile
+    /// merges. A request for more is refused, not reduced in silence.
+    #[must_use]
+    pub const fn max_text_bytes(self) -> usize {
+        match self {
+            Self::BuiltinAttributesV1 | Self::PathMergeV1 | Self::ExactRenamesV1 => {
+                LEGACY_MAX_TEXT_BYTES
+            }
         }
     }
 

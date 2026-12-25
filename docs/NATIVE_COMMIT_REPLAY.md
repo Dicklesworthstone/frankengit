@@ -170,7 +170,8 @@ refusal: preparation submits no mutation. `approval_granted` and
 The inherited profile allows at most 4096 history commits, 16384 parent edges,
 100000 tree entries, depth 64, 4096-byte repository paths, 64 content merges,
 1 MiB per text merge input, 128 conflicts, 10000 generated/packed objects, and
-32 MiB of generated/packed expanded bytes. Source-read work shares the existing
+64 MiB of generated/packed expanded bytes. A request for more than a profile
+merges is refused, not reduced in silence. Source-read work shares the existing
 128 MiB cumulative byte ceiling. Native closure validation retains its separate
 object, edge and byte budgets independently for candidate validation and
 changed-path frontier discovery. Both phases, planning and packing share the

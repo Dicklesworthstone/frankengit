@@ -209,7 +209,7 @@ whose new trees reference more than those ceilings, for example one changing a
 directory with more entries than that, still refuses with the typed budget.
 It limits content merges to 64, each with a 1 MiB combined-input ceiling,
 a separate 1 MiB output ceiling and explicit diff/merge work limits. There
-are at most 128 reported conflicts, 10,000 constructed objects and 32 MiB
+are at most 128 reported conflicts, 10,000 constructed objects and 64 MiB
 of constructed object bytes. The node's selected-source reads also have a
 128 MiB cumulative byte ceiling and retain the node's per-object limit,
 capped at 32 MiB. Runtime cancellation and finite request budgets remain

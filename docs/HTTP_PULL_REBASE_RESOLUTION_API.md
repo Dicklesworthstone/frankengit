@@ -108,7 +108,7 @@ series refuses because it would not advance the target.
 The profile allows 128 total path choices across the series, 4096 decoded bytes
 per path, 1 MiB per replacement file, and 32 MiB total decoded recipe path/file
 bytes. The shared multipart ceiling adds bounded command/framing overhead.
-Existing 256-commit, graph/tree/work, 32 MiB generated-object and request-lifetime
+Existing 256-commit, graph/tree/work, 64 MiB generated-object and request-lifetime
 bounds still apply to the entire reconstruction. Output retains the 2 MiB
 metadata and 64 MiB bundle caps, narrowed by the configured response limit.
 

@@ -120,11 +120,11 @@ fn compact_v2_profile_merges_large_files_that_refused_under_v1() {
     let base = numbered_lines(25_000, None);
     let ours = numbered_lines(25_000, Some((10, "ours-edit")));
     let theirs = numbered_lines(25_000, Some((24_990, "theirs-edit")));
-    let mut expected = numbered_lines(25_000, Some((10, "ours-edit")));
-    let theirs_only = numbered_lines(25_000, Some((24_990, "theirs-edit")));
-    let tail_offset = base.len() - b"line-024990-base\n".len() * 10;
-    expected.truncate(tail_offset);
-    expected.extend_from_slice(&theirs_only[tail_offset..]);
+    // Our lines 0..24,990 and their lines from there on. The edited lines have
+    // another length, so each version is cut at its own offset.
+    let last_ten = b"line-024990-base\n".len() * 10;
+    let mut expected = ours[..ours.len() - last_ten].to_vec();
+    expected.extend_from_slice(&theirs[base.len() - last_ten..]);
 
     for format in FORMATS {
         let (source, _base, target, incoming) =
