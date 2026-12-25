@@ -22,7 +22,7 @@
 //! - AC 6: Policy revisions are visible in `fg evidence policy history` with
 //!   their authenticated authors.
 //! - AC 8: Lost-reply retry after evidence expiry returns the original
-//!   committed decision (identical `tx_id` and `commit_record_id`) without
+//!   committed decision (identical `tx_id` and `repository_commit_id`) without
 //!   re-evaluating.
 //! - AC 9: Upstream dependency evidence satisfies a `dependency:...` rule and
 //!   is refused by a `candidate` rule.
@@ -1762,7 +1762,7 @@ fn ac8_lost_reply_retry_returns_first_decision_after_expiry() {
     );
     assert_eq!(json_str(&first, "outcome"), "committed");
     let first_tx = json_str(&first, "tx_id").to_owned();
-    let first_rcr = json_str(&first, "commit_record_id").to_owned();
+    let first_rcr = json_str(&first, "repository_commit_id").to_owned();
 
     // Wait past the 2-second authority-clock expiry.
     thread::sleep(Duration::from_secs(3));
@@ -1823,7 +1823,7 @@ fn ac8_lost_reply_retry_returns_first_decision_after_expiry() {
     );
     assert_eq!(json_str(&retry, "outcome"), "committed");
     assert_eq!(json_str(&retry, "tx_id"), first_tx);
-    assert_eq!(json_str(&retry, "commit_record_id"), first_rcr);
+    assert_eq!(json_str(&retry, "repository_commit_id"), first_rcr);
 }
 
 #[test]

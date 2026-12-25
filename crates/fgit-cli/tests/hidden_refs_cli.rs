@@ -257,7 +257,6 @@ mod linux_hidden_refs_cli {
     fn spawn_http_server(
         storage: &Path,
         repo_id: &str,
-        format: Format,
         token_file: &Path,
         stop_file: PathBuf,
     ) -> (HttpServerGuard, String) {
@@ -277,8 +276,6 @@ mod linux_hidden_refs_cli {
                 "--continuous",
                 "--stop-file",
                 stop_file.to_str().unwrap(),
-                "--object-format",
-                format.as_str(),
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -770,14 +767,12 @@ mod linux_hidden_refs_cli {
         let (_twin_guard, twin_url) = spawn_http_server(
             &node_twin,
             REPO_TWIN,
-            format,
             &token_file,
             scratch.path().join("stop-twin"),
         );
         let (_primary_guard, primary_url) = spawn_http_server(
             &node_hidden,
             REPO_PRIMARY,
-            format,
             &token_file,
             scratch.path().join("stop-primary"),
         );
@@ -932,8 +927,6 @@ mod linux_hidden_refs_cli {
                 TENANT,
                 REPO_PRIMARY,
                 &addr.to_string(),
-                "--object-format",
-                fmt,
                 "--max-sessions",
                 "6",
                 "--max-in-flight",

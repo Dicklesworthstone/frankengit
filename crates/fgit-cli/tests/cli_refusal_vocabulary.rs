@@ -666,6 +666,30 @@ fn every_cli_refusal_variant() -> Vec<(&'static str, CliRefusal, Cause)> {
             },
             Cause::CarriesSource,
         ),
+        (
+            "InvalidDeltaBaseMode",
+            CliRefusal::InvalidDeltaBaseMode("tree".to_owned()),
+            Cause::Causeless,
+        ),
+        (
+            "CausalDiagnosis",
+            CliRefusal::CausalDiagnosis("no latency samples".to_owned()),
+            Cause::Causeless,
+        ),
+        (
+            "InitStorageNotDirectory",
+            CliRefusal::InitStorageNotDirectory(Box::new(PathBuf::from("a-file"))),
+            Cause::Causeless,
+        ),
+        (
+            "InitConflict",
+            CliRefusal::InitConflict {
+                storage: Box::new(PathBuf::from("store")),
+                existing_format: Some(fgit_types::GitHashAlgorithm::Sha256),
+                requested_format: fgit_types::GitHashAlgorithm::Sha1,
+            },
+            Cause::Causeless,
+        ),
     ]
 }
 

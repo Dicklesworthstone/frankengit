@@ -44,7 +44,8 @@ fn trusted_proxy_profile_cli_helper_enforces_bind_match_and_refuses_unratified_m
     let non_loopback: SocketAddr = "10.1.2.3:8443".parse().unwrap();
     assert_eq!(
         guarded_git_server::parse_http_trusted_proxy_profile(&empty, non_loopback).unwrap_err(),
-        "serve-http refuses non-loopback plaintext listeners"
+        "serve-http refuses non-loopback plaintext listeners (got 10.1.2.3:8443); \
+         use a loopback address such as 127.0.0.1:0 or pass --trusted-proxy-profile <file>"
     );
 
     // Matching profile admits the private bind.

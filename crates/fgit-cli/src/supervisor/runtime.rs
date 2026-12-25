@@ -1074,27 +1074,37 @@ mod restore_catalog_tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let refuses = |catalog: &std::path::Path| {
+                let combined = restore_previous_catalog(
+                    catalog,
+                    previous,
+                    "listener alpha refused live catalog reload: invalid route".to_owned(),
+                );
+                assert!(
+                    combined.contains("listener alpha refused live catalog reload"),
+                    "must preserve primary reload refusal: {combined}"
+                );
+                assert!(
+                    combined.contains("failed to restore previous repository table"),
+                    "must report restore failure: {combined}"
+                );
+                assert!(
+                    combined.contains(&catalog.display().to_string()),
+                    "must name the path of the refused table left on disk: {combined}"
+                );
+                assert_eq!(fs::read_to_string(catalog).unwrap(), refused);
+            };
+            // A table that is a symbolic link is never replaced, not even by root.
+            let link = dir.join("linked.catalog");
+            symlink(&catalog, &link).unwrap();
+            refuses(&link);
+            // A read-only folder stops everyone except root.
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-            let combined = restore_previous_catalog(
-                &catalog,
-                previous,
-                "listener alpha refused live catalog reload: invalid route".to_owned(),
-            );
+            if fs::File::create(dir.join("probe")).is_err() {
+                refuses(&catalog);
+            }
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(
-                combined.contains("listener alpha refused live catalog reload"),
-                "must preserve primary reload refusal: {combined}"
-            );
-            assert!(
-                combined.contains("failed to restore previous repository table"),
-                "must report restore failure: {combined}"
-            );
-            assert!(
-                combined.contains(&catalog.display().to_string()),
-                "must name the path of the refused table left on disk: {combined}"
-            );
-            assert_eq!(fs::read_to_string(&catalog).unwrap(), refused);
         }
 
         // Permitted twin: with a writable folder, the old table is restored byte-for-byte.
