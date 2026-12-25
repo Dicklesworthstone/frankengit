@@ -599,6 +599,7 @@ fn validated(
             .0
             .id(),
         validation_authority: equivalent.then_some(ReceiveValidationAuthority([42; 32])),
+        on_moved_basis: OnMovedBasis::Refuse,
     }
 }
 fn current_refs(store: &AsyncMemory, staging: &SharedCanonical) -> BTreeMap<RefName, GitOid> {

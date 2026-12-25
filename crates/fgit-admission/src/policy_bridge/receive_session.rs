@@ -238,6 +238,8 @@ where
                 Some(crate::ValidationBasis {
                     head: permitted,
                     authority: validated.validation_authority(),
+                    // Earlier refs of this session may be decided already.
+                    on_moved: crate::OnMovedBasis::Refuse,
                 }),
                 lowered,
                 projection,

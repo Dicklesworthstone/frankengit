@@ -371,6 +371,7 @@ pub struct BasisBoundValidatedReceive {
     validated: ValidatedReceive,
     validation_basis: RepositoryAuthorityHeadId,
     validation_authority: Option<ReceiveValidationAuthority>,
+    on_moved_basis: OnMovedBasis,
 }
 
 impl BasisBoundValidatedReceive {
@@ -410,6 +411,24 @@ impl BasisBoundValidatedReceive {
     #[must_use]
     pub const fn requiring_exact_publication_basis(mut self) -> Self {
         self.validation_authority = None;
+        self
+    }
+
+    /// Hands a moved basis back to the caller instead of deciding it.
+    ///
+    /// Section 5.2 of the normative contract lets the loser of a head race
+    /// revalidate without changing its sealed request. Only the caller can
+    /// repeat this validation, so admission returns
+    /// [`AdmissionError::ValidationBasisMoved`] and stores no decision. The
+    /// caller validates the same request at the new head and admits it again;
+    /// it must bound its own rounds.
+    ///
+    /// Only an atomic receive honours this. The commands of a non-atomic
+    /// session are decided one by one, and one that meets a moved basis is
+    /// refused as before.
+    #[must_use]
+    pub const fn returning_a_moved_basis(mut self) -> Self {
+        self.on_moved_basis = OnMovedBasis::Return;
         self
     }
 }
@@ -526,6 +545,7 @@ where
         )?,
         validation_basis: basis.id(),
         validation_authority: validator.validation_authority(),
+        on_moved_basis: OnMovedBasis::Refuse,
     })
 }
 
@@ -859,6 +879,29 @@ struct AdmissionInput<'a> {
 pub(crate) struct ValidationBasis {
     pub(crate) head: RepositoryAuthorityHeadId,
     pub(crate) authority: Option<ReceiveValidationAuthority>,
+    pub(crate) on_moved: OnMovedBasis,
+}
+
+impl ValidationBasis {
+    /// What one atomic transaction gets when its validation does not hold at
+    /// the head it would replace: a refusal to store, or nothing decided.
+    const fn moved(self) -> Result<PublicationPreparation, AdmissionError> {
+        match self.on_moved {
+            OnMovedBasis::Refuse => Ok(PublicationPreparation::Refuse(
+                RefusalCode::AuthorityReceiptStale,
+            )),
+            OnMovedBasis::Return => Err(AdmissionError::ValidationBasisMoved),
+        }
+    }
+}
+
+/// Who acts when another head was published after a validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnMovedBasis {
+    /// Admission refuses for good: the caller cannot validate again.
+    Refuse,
+    /// Admission decides nothing: the caller validates again.
+    Return,
 }
 
 /// View a validated receive-pack session as an admission input.
@@ -895,6 +938,11 @@ fn basis_bound_receive_input(validated: &BasisBoundValidatedReceive) -> Admissio
     input.validation_basis = Some(ValidationBasis {
         head: validated.validation_basis,
         authority: validated.validation_authority,
+        on_moved: if input.atomic {
+            validated.on_moved_basis
+        } else {
+            OnMovedBasis::Refuse
+        },
     });
     input
 }
@@ -943,6 +991,7 @@ fn basis_bound_source_import_input(
         // No receive-validator commitment is synthesized for source custody.
         // A different head requires fresh prerequisite verification.
         authority: None,
+        on_moved: OnMovedBasis::Refuse,
     });
     input
 }
@@ -3088,6 +3137,11 @@ pub enum AdmissionError {
     AlreadyDecidedOutcomeMissing,
     /// Bounded re-planning made no terminal decision.
     CasReplanLimitExceeded { limit: usize },
+    /// Another transaction was published after the validation, and the caller
+    /// asked to validate again
+    /// ([`BasisBoundValidatedReceive::returning_a_moved_basis`]). The sealed
+    /// transaction stays undecided.
+    ValidationBasisMoved,
 }
 
 impl Display for AdmissionError {
@@ -3170,6 +3224,9 @@ impl Display for AdmissionError {
             Self::CasReplanLimitExceeded { limit } => {
                 write!(formatter, "head CAS re-plan limit {limit} exhausted")
             }
+            Self::ValidationBasisMoved => formatter.write_str(
+                "other transactions were published while this one was being checked, and nothing was decided; send the same request with the same key again",
+            ),
         }
     }
 }
@@ -3446,10 +3503,10 @@ fn prepare_publication<Projection>(
 where
     Projection: AdmissionSnapshotProjection + ?Sized,
 {
-    if validation_basis.is_some_and(|validation| validation.head != basis.id()) {
-        return Ok(PublicationPreparation::Refuse(
-            RefusalCode::AuthorityReceiptStale,
-        ));
+    if let Some(validation) = validation_basis
+        && validation.head != basis.id()
+    {
+        return validation.moved();
     }
     let snapshot = match projection.snapshot(basis, authenticated) {
         Ok(snapshot) => snapshot,
@@ -3566,10 +3623,10 @@ where
     // a commitment the rule stays the conservative refusal, before any
     // snapshot work.
     let stale = validation_basis.filter(|validation| validation.head != basis.id());
-    if stale.is_some_and(|validation| validation.authority.is_none()) {
-        return Ok(PublicationPreparation::Refuse(
-            RefusalCode::AuthorityReceiptStale,
-        ));
+    if let Some(validation) = stale
+        && validation.authority.is_none()
+    {
+        return validation.moved();
     }
     let snapshot = match projection
         .snapshot_async(authority, cx, basis, authenticated)
@@ -3586,9 +3643,7 @@ where
     if let Some(validation) = stale
         && validation.authority != projection.validation_authority(basis)
     {
-        return Ok(PublicationPreparation::Refuse(
-            RefusalCode::AuthorityReceiptStale,
-        ));
+        return validation.moved();
     }
     prepare_publication_from_snapshot(context, lowered, closure, tx_id, &snapshot)
 }

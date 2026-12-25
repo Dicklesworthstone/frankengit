@@ -17309,6 +17309,7 @@ mod tests {
     mod prepared_closure;
     #[path = "../../tests/pull_request_http/shared.rs"]
     pub mod pull_request_http_shared;
+    pub mod rival_publication;
     mod upload_work_budget;
 
     #[test]

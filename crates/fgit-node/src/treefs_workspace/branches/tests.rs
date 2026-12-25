@@ -493,6 +493,16 @@ fn linear_fixture(
     format: GitHashAlgorithm,
     commits: usize,
 ) -> (OneNode, Vec<GitOid>) {
+    history_fixture(scratch, format, commits, &[("main", commits - 1)])
+}
+
+/// The same history with branches at chosen commits.
+fn history_fixture(
+    scratch: &Scratch,
+    format: GitHashAlgorithm,
+    commits: usize,
+    branches: &[(&str, usize)],
+) -> (OneNode, Vec<GitOid>) {
     let (mut node, _) = OneNode::init(scratch.config(format)).unwrap();
     node.bring_into_service(HeadGeneration::FIRST).unwrap();
     let root = scratch.0.join("source");
@@ -527,11 +537,13 @@ fn linear_fixture(
             body.as_bytes(),
         ));
     }
-    fs::write(
-        root.join("refs/heads/main"),
-        format!("{}\n", chain[commits - 1]),
-    )
-    .unwrap();
+    for (name, commit) in branches {
+        fs::write(
+            root.join("refs/heads").join(name),
+            format!("{}\n", chain[*commit]),
+        )
+        .unwrap();
+    }
     // Prepare the history under the same bounded import profile as `fg import`.
     // Branch updates below retain their ordinary request contexts; their exact
     // ancestry checks must not inherit this setup-only import reservation.
@@ -603,4 +615,5 @@ fn fast_forward_checks_stay_exact_beyond_four_thousand_ninety_six_commits() {
 
 mod ancestry;
 mod default_branch;
+mod moved_basis;
 mod transactions;

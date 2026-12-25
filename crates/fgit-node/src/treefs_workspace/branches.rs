@@ -10,7 +10,8 @@ use crate::{
     VerifiedFabricPackSource,
 };
 use fgit_admission::{
-    AdmissionContext, AdmissionLimits, AdmissionResult, CommandOutcome, SessionMapping,
+    AdmissionContext, AdmissionError, AdmissionLimits, AdmissionResult, CommandOutcome,
+    SessionMapping,
 };
 use fgit_authority::{
     ExpectedOld, OutcomeLookup, ProposedNew, RECEIVE_ADMISSION_SCHEMA, RefCommand, SealAttempt,
@@ -169,6 +170,24 @@ fn is_fast_forward(
     Ok(false)
 }
 
+impl NodeWorkspaceRefusal {
+    /// Other transactions were published during every check of this request.
+    /// Nothing was decided: the same request with the same key can be sent
+    /// again.
+    #[must_use]
+    pub fn is_overtaken(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkspacePublication(refusal)
+                if matches!(
+                    &**refusal,
+                    NodeReceiveTransportRefusal::Admission(error)
+                        if matches!(**error, AdmissionError::ValidationBasisMoved)
+                )
+        )
+    }
+}
+
 fn branch_request(
     format: GitHashAlgorithm,
     commands: &[RefCommand],
@@ -254,6 +273,11 @@ impl OneNode {
     /// branch deletion/rename is refused, rather than leaving HEAD dangling;
     /// this operation does not rewrite PR metadata or repository configuration.
     ///
+    /// A transaction published by someone else during these checks does not
+    /// refuse this one: the checks are repeated at the new head, up to
+    /// `limits.max_cas_replans` rounds. After that nothing is decided, and
+    /// [`NodeWorkspaceRefusal::is_overtaken`] tells the caller so.
+    ///
     /// Exact terminal retries precede serving/quota/current-object checks. An
     /// infrastructure error does not establish non-commit; the same scoped key
     /// remains recoverable through `recover_transaction_in`.
@@ -300,21 +324,27 @@ impl OneNode {
         let (tx_id, _) = attempt
             .derive()
             .map_err(|error| admission_error(error.into()))?;
-        if let OutcomeLookup::Decided(terminal) = self
-            .resolve_outcome_checkpointed_in(request, tx_id)
-            .await
-            .map_err(|error| admission_error(error.into()))?
-        {
+        let decided = async || -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+            let OutcomeLookup::Decided(terminal) = self
+                .resolve_outcome_checkpointed_in(request, tx_id)
+                .await
+                .map_err(|error| admission_error(error.into()))?
+            else {
+                return Ok(None);
+            };
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|error| admission_error(error.into()))?;
-            return Ok(AdmissionResult {
+            Ok(Some(AdmissionResult {
                 session: SessionMapping {
                     atomic: true,
                     tx_ids: vec![tx_id],
                 },
                 commands: vec![CommandOutcome { tx_id, terminal }; commands.len()],
-            });
+            }))
+        };
+        if let Some(result) = decided().await? {
+            return Ok(result);
         }
         self.receive_publication_admitted().map_err(receive_error)?;
         self.push_quota
@@ -332,7 +362,11 @@ impl OneNode {
             .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Foreground, cost)
             .await
             .map_err(|err| receive_error(NodeReceiveTransportRefusal::JointBudget(err)))?;
-        let outcome: Result<AdmissionResult, NodeWorkspaceRefusal> = Box::pin(async {
+        #[cfg(test)]
+        crate::tests::rival_publication::publish_before_checks(self).await;
+        // One round checks the sealed request at the current head and publishes
+        // it there.
+        let check_and_publish = async || -> Result<AdmissionResult, NodeWorkspaceRefusal> {
             let materialized = self
                 .materialize_admission_in(request)
                 .await
@@ -554,7 +588,12 @@ impl OneNode {
             receive
                 .finish_with_handoff(&mut handoff, &mut live)
                 .map_err(receive_error)?;
-            let validated = handoff.into_validated_receive().map_err(receive_error)?;
+            let validated = handoff
+                .into_validated_receive()
+                .map_err(receive_error)?
+                .returning_a_moved_basis();
+            #[cfg(test)]
+            crate::tests::rival_publication::publish_next(self).await;
             let context = AdmissionContext {
                 head_key: self.head_key.clone(),
                 tenant_id: self.tenant_id,
@@ -594,8 +633,29 @@ impl OneNode {
                     .await;
             }
             Ok(result)
-        })
-        .await;
+        };
+        // Section 5.2: a request that lost the race for the head is checked
+        // again and never refused for having lost. The last round's answer
+        // stands; if that is another moved basis, nothing was decided.
+        let mut rounds = 1..limits.max_cas_replans;
+        let outcome = loop {
+            let outcome = Box::pin(check_and_publish()).await;
+            if !matches!(&outcome, Err(error) if error.is_overtaken()) || rounds.next().is_none() {
+                break outcome;
+            }
+            if !workspace_request_live(request) {
+                break Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+            }
+        };
+        // The same request, sent twice, may have been decided during these
+        // checks. That decision is the answer, not what the checks found since.
+        let outcome = match outcome {
+            Err(error) if workspace_request_live(request) => match decided().await {
+                Ok(Some(result)) => Ok(result),
+                Ok(None) | Err(_) => Err(error),
+            },
+            other => other,
+        };
         match outcome {
             Ok(result) => {
                 joint_permit.complete_full();

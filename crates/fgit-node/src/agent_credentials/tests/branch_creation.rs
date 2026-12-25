@@ -1,10 +1,11 @@
 //! Scoped task branches reuse native quarantine, protection and durable retry.
 
 use super::source_publication::{
-    PATCH, assert_committed, assert_refused, candidate, reference, scope, seed,
+    PATCH, assert_committed, assert_refused, candidate, candidate_on, reference, scope, seed,
 };
 use super::*;
 use crate::NodeWorkspaceRefusal;
+use crate::tests::rival_publication::{meet, waiting};
 use fgit_admission::{
     AdmissionContext, AdmissionResult, AsyncAdmissionProjection, AsyncProjectionFailure,
 };
@@ -298,6 +299,101 @@ fn task_creation_rechecks_live_revocation_and_ordinary_branch_protection() {
         assert!(!refs(&node).contains_key(&task()));
         assert_eq!(refs(&node)[&reference()], base);
         node.shutdown().unwrap();
+    }
+}
+
+/// frankengit-ne1ht: a new round of checks repeats the revocation check too.
+#[test]
+fn a_task_creation_that_lost_the_head_is_refused_only_if_its_credential_was_revoked() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for revoked in [false, true] {
+            let scratch = Scratch::new();
+            let node = scratch.node(format);
+            let base = seed(&node);
+            let other = RefName::try_new(b"refs/heads/other").unwrap();
+            assert_committed(
+                &node
+                    .runtime()
+                    .block_on(node.admit_branch_updates_durable_in(
+                        &node.command_request_context(None),
+                        &operator(actor(1), "other-branch"),
+                        &[RefCommand {
+                            name: other.clone(),
+                            expected_old: ExpectedOld::Absent,
+                            proposed_new: ProposedNew::Update(base),
+                            force: false,
+                        }],
+                        Default::default(),
+                    ))
+                    .unwrap(),
+            );
+            let token = bearer('a');
+            let issued = issue_creator(&node, &token, "racing-creator", &task());
+            let run = authentication(&node, &token, "racing-task", SOURCE_BRANCH_CREATE);
+            let next = candidate_on(&node, &other, base, PATCH);
+            // While the task branch is checked, someone pushes to another
+            // branch, and in one case the credential is revoked as well.
+            meet(vec![Box::new(move |node| {
+                Box::pin(async move {
+                    if revoked {
+                        let current = node
+                            .read_agent_credential_in(&node.request_context(), issued.id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let revocation = AgentCredentialCommand {
+                            id: issued.id,
+                            expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                            action: AgentCredentialAction::revocation(
+                                current.grant,
+                                current.source_scope,
+                            ),
+                        };
+                        committed(
+                            &node
+                                .admit_agent_credential_durable_in(
+                                    &node.request_context(),
+                                    &operator(actor(1), "racing-revocation"),
+                                    &revocation,
+                                    Default::default(),
+                                )
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                    assert_committed(
+                        &node
+                            .apply_workspace_bundle_durable_in(
+                                &node.command_request_context(None),
+                                actor(1),
+                                b"racing-push",
+                                &other,
+                                base,
+                                next.candidate_commit,
+                                next.bundle_bytes(),
+                            )
+                            .await
+                            .unwrap(),
+                    );
+                })
+            })]);
+            let result = create(&node, &run, &task(), base).unwrap();
+            assert_eq!(waiting(), 0);
+            if revoked {
+                assert_refused(&result, RefusalCode::CapabilityScopeViolation);
+            } else {
+                assert_committed(&result);
+            }
+            assert_eq!(
+                refs(&node).get(&task()).copied(),
+                (!revoked).then_some(base)
+            );
+            assert_eq!(
+                create(&node, &run, &task(), base).unwrap().commands,
+                result.commands
+            );
+            node.shutdown().unwrap();
+        }
     }
 }
 

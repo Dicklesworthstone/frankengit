@@ -54,10 +54,19 @@ pub(super) fn seed(node: &OneNode) -> GitOid {
 }
 
 pub(super) fn candidate(node: &OneNode, base: GitOid, patch: &[u8]) -> WorkspacePatchCandidate {
+    candidate_on(node, &reference(), base, patch)
+}
+
+pub(super) fn candidate_on(
+    node: &OneNode,
+    reference: &RefName,
+    base: GitOid,
+    patch: &[u8],
+) -> WorkspacePatchCandidate {
     node.runtime()
         .block_on(node.prepare_trusted_patch_in(
             &node.command_request_context(None),
-            &reference(),
+            reference,
             base,
             [9; 16],
             patch,

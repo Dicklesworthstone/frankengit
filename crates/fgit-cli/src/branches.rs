@@ -126,13 +126,14 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                         }
                     })
                     .map_err(|error| match error {
-                        // Local validation between the outcome lookup and the
-                        // seal: this attempt provably sealed and changed nothing.
+                        // Local validation before the publication: this
+                        // attempt provably decided and changed nothing.
                         NodeWorkspaceRefusal::BranchOperation(_)
                         | NodeWorkspaceRefusal::CommitRequired
                         | NodeWorkspaceRefusal::RefUnavailable => {
                             format!("{PRE_ADMISSION_REFUSAL}{error}")
                         }
+                        other if other.is_overtaken() => format!("{OVERTAKEN}{other}"),
                         other => other.to_string(),
                     })?;
                 let Some(first) = result.commands.first() else {
@@ -195,7 +196,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 Operation::Mutate { .. } => {
                     if let Some(reason) = error.strip_prefix(PRE_ADMISSION_REFUSAL) {
                         return Err(format!(
-                            "branch request refused before admission: {reason}{cleanup}; this attempt sealed nothing and changed no refs. Correct the request; an earlier attempt with the same key, if any, is resolved with fg outcome"
+                            "branch request refused before admission: {reason}{cleanup}; this attempt decided nothing and changed no refs. Correct the request; an earlier attempt with the same key, if any, is resolved with fg outcome"
+                        ));
+                    }
+                    if let Some(reason) = error.strip_prefix(OVERTAKEN) {
+                        return Err(format!(
+                            "branch request not decided: {reason}{cleanup}; no refs were changed"
                         ));
                     }
                     Err(format!(
@@ -209,9 +215,11 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         }
     }
 }
-/// Marks a node refusal raised by local validation before the seal, so the
+/// Marks a node refusal raised by local validation before a decision, so the
 /// reply can say exactly what did not happen instead of claiming ambiguity.
 const PRE_ADMISSION_REFUSAL: &str = "pre-admission refusal: ";
+/// Marks a request that other transactions overtook in every round of checks.
+const OVERTAKEN: &str = "overtaken: ";
 
 enum Completed {
     Mutation(TxId, TerminalOutcome),

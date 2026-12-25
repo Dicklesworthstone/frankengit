@@ -92,7 +92,7 @@ fge_context tiny_exit "$TINY_RC"
 fge_context tiny_stderr "$(head -c 400 "$WORK/tiny.err")"
 fge_assert_cmd CMD-TIME-040 'a microsecond budget never reports success' test "$TINY_RC" -ne 0
 fge_assert_cmd CMD-TIME-041 'the result is the typed non-terminal outcome or a typed refusal before any seal' \
-  grep -Eq 'no terminal branch outcome returned: .*this is not evidence of non-commit|refused before admission: .*sealed nothing' "$WORK/tiny.err"
+  grep -Eq 'no terminal branch outcome returned: .*this is not evidence of non-commit|refused before admission: .*decided nothing' "$WORK/tiny.err"
 BEFORE_RC=$(outcome outcome-before)
 fge_context outcome_after_tiny_exit "$BEFORE_RC"
 fge_assert_cmd CMD-TIME-042 'fg outcome observes the key without inventing a refusal (0 committed or 4 non-terminal)' \

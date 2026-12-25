@@ -90,7 +90,7 @@ def run_case(fg, root, fmt):
     non_ff = invoke(['branch', 'update', *common, '--ref', 'refs/heads/main', '--trusted-local', '--object-format', fmt,
         '--principal', admin, '--idempotency-key', 'non-fast-forward', '--expected-tip', fixture['target'],
         '--target', fixture['source']], 2, False)
-    assert non_ff.stdout == b'' and b'refused before admission' in non_ff.stderr and b'sealed nothing' in non_ff.stderr
+    assert non_ff.stdout == b'' and b'refused before admission' in non_ff.stderr and b'decided nothing' in non_ff.stderr
     branch('create', 'refs/heads/unprotected', 'permitted-create', ['--target', fixture['source']])
     rejected = configure(stranger, 1, 2, 'takeover-key', [stranger], expected=3)
     assert rejected['refusal_code'] == 'ProtectedRefTransitionDenied'

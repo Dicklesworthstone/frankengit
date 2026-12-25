@@ -340,3 +340,78 @@ fn exact_basis_refuses_the_cas_replan_while_equivalent_authority_can_reuse() {
         assert_eq!(view.0.read_head(&context.head_key).unwrap(), head);
     }
 }
+
+/// The head moves before admission, or between its snapshot and its
+/// publication. The validation no longer holds because it demanded its exact
+/// basis, or because it committed to an authority the new head does not have.
+#[test]
+fn a_returned_moved_basis_decides_nothing_and_the_same_request_commits_at_the_new_head() {
+    for race in [false, true] {
+        for exact in [false, true] {
+            let context = context(b"returned-moved-basis");
+            let (store, canonical) = setup(&context, Basis::NamedPredecessor);
+            let projection = EquivalentAuthorityProjection::new(canonical, race);
+            let first = if exact {
+                bound_receive(&store, &context, &projection).requiring_exact_publication_basis()
+            } else {
+                let (basis, _) = current_basis(&store, &context);
+                let closure =
+                    permitted_object_closure_root(&PermittedObjectClosure::new(BTreeSet::new()))
+                        .expect("empty closure root");
+                let elsewhere = ReceiveValidationAuthority::new(
+                    &basis,
+                    &closure,
+                    &BTreeSet::from([oid(OTHER_OID)]),
+                );
+                let valid = delete_main();
+                validate_receive_at_basis(
+                    valid.request(),
+                    None,
+                    valid.receipt(),
+                    &basis,
+                    &CommittedValidator(elsewhere),
+                    &mut live_deadline(),
+                )
+                .expect("the receive binds a commitment the next head cannot meet")
+            };
+            if !race {
+                advance_head_without_changing_validation(&store, &projection.inner);
+            }
+            let view = AsyncView(store);
+            let attempt = |proof: &BasisBoundValidatedReceive| {
+                poll_ready(admit_basis_bound_validated_receive_async(
+                    &view,
+                    &(),
+                    &context,
+                    proof,
+                    AdmissionLimits::default(),
+                    &projection,
+                ))
+            };
+
+            let moved = attempt(&first.clone().returning_a_moved_basis());
+            assert!(
+                matches!(moved, Err(AdmissionError::ValidationBasisMoved)),
+                "race {race}, exact {exact}: {moved:?}"
+            );
+            assert_eq!(projection.raced.load(Ordering::SeqCst), race);
+            let (basis, authenticated) = current_basis(&view.0, &context);
+            let refs = projection
+                .inner
+                .snapshot(&basis, &authenticated)
+                .unwrap()
+                .refs;
+            assert!(refs.contains_key(&RefName::try_new(MAIN_REF).unwrap()));
+
+            // A stored decision would come back here instead of the commit.
+            let second = bound_receive(&view.0, &context, &projection).returning_a_moved_basis();
+            assert_eq!(second.request(), first.request());
+            assert_ne!(second.validation_basis(), first.validation_basis());
+            let result = attempt(&second).expect("the new head allows the same request");
+            assert_outcome(&result, false);
+
+            // The old proof recovers that decision; it does not decide again.
+            assert_eq!(attempt(&first).expect("the stored decision"), result);
+        }
+    }
+}
