@@ -1395,6 +1395,11 @@ impl OneNode {
         {
             return Err(NodeSmartHttpRefusal::RefWriteScopeDenied);
         }
+        // Bound concurrent HTTP push queue depth BEFORE waiting on WriterGate(1)
+        // so surplus pushes exceeding `hard_queue_ceiling` (or arriving while a
+        // slow commit is in flight under adaptive mode) are shed immediately
+        // with HTTP 429 (`frankengit-lone-push-refused-as-overload-ui81z`).
+        let combiner_guard = self.enter_adaptive_combiner_queue()?;
         // Staged objects are published only when admission commits; any other
         // end abandons them (frankengit-tz5z). Declared before every user.
         let staging = super::receive_staging::ReceiveStaging::default();
@@ -1445,6 +1450,7 @@ impl OneNode {
                 // Admission is finished; a slow response must not hold the
                 // process's writer capacity while this verdict is delivered.
                 drop(writer_permit);
+                drop(combiner_guard);
                 // A verdict on the fully received commands reaches the client
                 // per ref in a 200 receive-pack result, as git-receive-pack
                 // answers over HTTP. The refusal is still returned: nothing is
@@ -1479,6 +1485,7 @@ impl OneNode {
             && let Err(err) = guard.refine_after_quarantine(staged_delta_bytes)
         {
             drop(writer_permit);
+            drop(combiner_guard);
             return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
                 Self::map_capacity_error(err),
             )));
@@ -1492,6 +1499,7 @@ impl OneNode {
                 &validated,
                 admission_limits,
                 Some(&staging),
+                Some(combiner_guard),
             ),
             &mut live,
         ) {

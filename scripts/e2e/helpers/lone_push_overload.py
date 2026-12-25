@@ -22,6 +22,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -84,12 +85,10 @@ def init_and_seed_node(
     seed.mkdir(parents=True, exist_ok=True)
 
     r_init = run_cmd(
-        [str(fg_bin), "init", str(storage), TENANT_ID, REPO_ID, "--object-format", fmt]
+        [str(fg_bin), "init", str(storage), TENANT_ID, REPO_ID, fmt]
     )
     if r_init.returncode != 0:
         raise RuntimeError(f"fg init ({fmt}/{label}) failed: {r_init.stderr}")
-    init_json = json.loads(r_init.stdout)
-    incarnation = init_json["incarnation_id"]
 
     env_local = git_env(home, auth=False)
     for cmd in [
@@ -116,25 +115,18 @@ def init_and_seed_node(
             str(storage),
             TENANT_ID,
             REPO_ID,
-            str(seed),
-            "--principal",
             PRINCIPAL_ID,
-            "--idempotency-key",
             f"seed-{fmt}-{label}",
+            str(seed),
         ]
     )
     if r_imp.returncode != 0:
         raise RuntimeError(f"fg import ({fmt}/{label}) failed: {r_imp.stderr}")
 
-    creds = base / f"{label}_creds"
-    token_hash = hashlib.sha256(BEARER_TOKEN.encode("ascii")).hexdigest()
-    creds.write_text(
-        f"frankengit-http-credentials-v1 {TENANT_ID} {REPO_ID} {incarnation}\n"
-        f"{token_hash} {PRINCIPAL_ID} read,receive\n",
-        encoding="utf-8",
-    )
-    os.chmod(creds, 0o600)
-    return storage, home, creds
+    token_file = base / f"{label}_token.txt"
+    token_file.write_text(f"{BEARER_TOKEN}\n", encoding="utf-8")
+    os.chmod(token_file, 0o600)
+    return storage, home, token_file
 
 
 def start_server(
@@ -162,8 +154,10 @@ def start_server(
         REPO_ID,
         "127.0.0.1:0",
         "--trusted-local",
-        "--credentials-file",
+        "--token-file",
         str(creds),
+        "--principal",
+        PRINCIPAL_ID,
         "--allow-receive",
         "--continuous",
         "--stop-file",
@@ -188,7 +182,20 @@ def start_server(
         raise RuntimeError(
             f"fg serve-http failed to start: {stderr_log.read_text(errors='replace')}"
         )
-    url = str(json.loads(ready)["url"])
+    ready_s = ready.strip()
+    url = ""
+    if ready_s.startswith("{"):
+        try:
+            url = str(json.loads(ready_s).get("url", ""))
+        except json.JSONDecodeError:
+            url = ""
+    if not url:
+        m = re.search(r"(https?://\S+)", ready_s)
+        if m:
+            url = m.group(1)
+    if not url:
+        stop_server(proc, stderr_fh, stop_file)
+        raise RuntimeError(f"could not parse serve-http readiness URL from: {ready_s!r}")
     return proc, stderr_fh, url
 
 
@@ -430,10 +437,12 @@ def run_format_checks(
             wdir, ref, oid = item
             barrier.wait(timeout=30)
             t0 = time.monotonic()
+            env_push = git_env(home3, auth=True)
+            env_push["GIT_TRACE_CURL"] = "1"
             r = run_cmd(
                 [str(git_bin), "push", "origin", f"HEAD:{ref}"],
                 cwd=wdir,
-                env=git_env(home3, auth=True),
+                env=env_push,
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             return ref, oid, r.returncode, r.stderr, elapsed_ms
@@ -477,9 +486,28 @@ def run_format_checks(
         for _, ref, _, stderr in refused:
             if ref in refs_mid:
                 raise AssertionError(f"refused push must NOT change ref ({fmt}): {ref}")
-            if "429" not in stderr and "server is busy" not in stderr:
+            lower = stderr.lower()
+            recv_chunks = []
+            for line in stderr.splitlines():
+                m = re.search(r"<= Recv data: (.*)$", line)
+                if not m:
+                    m = re.search(r"(?:^|\s)[0-9a-f]{4}: (.*)$", line)
+                if m:
+                    recv_chunks.append(m.group(1))
+            body_text = "".join(recv_chunks).lower()
+            combined = lower + "\n" + body_text
+            if "429" not in lower:
                 raise AssertionError(
-                    f"refusal output must report HTTP 429 / busy cause ({fmt}): {stderr!r}"
+                    f"refusal output must report HTTP 429 ({fmt}): {stderr!r}"
+                )
+            if (
+                "retry-after:" not in combined
+                or "server is busy" not in combined
+                or "changed nothing" not in combined
+                or "retry after" not in combined
+            ):
+                raise AssertionError(
+                    f"429 refusal wire trace must carry Retry-After, busy reason, no-change text, and retry wait ({fmt}): {stderr!r}"
                 )
 
         # Verify every refused push succeeds when repeated serially.

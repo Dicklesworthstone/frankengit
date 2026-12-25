@@ -72,6 +72,23 @@ impl OneNode {
         .await
     }
 
+    /// Enters the node's shared adaptive combiner queue BEFORE blocking on
+    /// `WriterGate(1)` so concurrent pushes exceeding `hard_queue_ceiling` (or
+    /// arriving while a slow commit is in flight under adaptive mode) are shed
+    /// immediately with HTTP 429 (`frankengit-lone-push-refused-as-overload-ui81z`).
+    pub(super) fn enter_adaptive_combiner_queue(
+        &self,
+    ) -> Result<crate::CombinerQueueGuard<'_>, NodeSmartHttpRefusal> {
+        self.adaptive_combiner.try_enter().map_err(|shed| {
+            self.adaptive_combiner.flush_telemetry(&self.storage_root);
+            NodeReceiveTransportRefusal::QuotaContained {
+                code: "combiner_overload_shed",
+                expires_secs: (shed.retry_after_ms / 1_000).max(1),
+            }
+            .into()
+        })
+    }
+
     /// [`Self::admit_receive_session_durable_in`] for a receive whose
     /// verified objects are staged but not yet published: they are published
     /// when admission stages a commit, before its head CAS (frankengit-tz5z).
@@ -82,6 +99,21 @@ impl OneNode {
         validated: &BasisBoundValidatedReceive,
         limits: AdmissionLimits,
         staging: Option<&crate::receive_staging::ReceiveStaging>,
+    ) -> Result<AdmissionResult, NodeSmartHttpRefusal> {
+        Box::pin(self.admit_receive_session_publishing_with_guard_in(
+            request, session, validated, limits, staging, None,
+        ))
+        .await
+    }
+
+    async fn admit_receive_session_publishing_with_guard_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        validated: &BasisBoundValidatedReceive,
+        limits: AdmissionLimits,
+        staging: Option<&crate::receive_staging::ReceiveStaging>,
+        combiner_guard: Option<crate::CombinerQueueGuard<'_>>,
     ) -> Result<AdmissionResult, NodeSmartHttpRefusal> {
         let authenticated = session
             .authenticated_session()
@@ -120,16 +152,9 @@ impl OneNode {
                 })
             }
         };
-        let combiner_guard = match self.adaptive_combiner.try_enter() {
-            Ok(guard) => guard,
-            Err(shed) => {
-                self.adaptive_combiner.flush_telemetry(&self.storage_root);
-                return Err(NodeReceiveTransportRefusal::QuotaContained {
-                    code: "combiner_overload_shed",
-                    expires_secs: (shed.retry_after_ms / 1_000).max(1),
-                }
-                .into());
-            }
+        let combiner_guard = match combiner_guard {
+            Some(guard) => guard,
+            None => self.enter_adaptive_combiner_queue()?,
         };
         let combiner_started = std::time::Instant::now();
         let joint_permit = if matches!(
@@ -366,10 +391,16 @@ impl OneNode {
         validated: &BasisBoundValidatedReceive,
         limits: AdmissionLimits,
         staging: Option<&crate::receive_staging::ReceiveStaging>,
+        combiner_guard: Option<crate::CombinerQueueGuard<'_>>,
     ) -> Result<AdmissionResult, NodeSmartHttpRefusal> {
-        Box::pin(
-            self.admit_receive_session_publishing_in(request, session, validated, limits, staging),
-        )
+        Box::pin(self.admit_receive_session_publishing_with_guard_in(
+            request,
+            session,
+            validated,
+            limits,
+            staging,
+            combiner_guard,
+        ))
         .await
     }
 }
