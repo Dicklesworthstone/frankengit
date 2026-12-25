@@ -383,7 +383,10 @@ mod linux_syscall_order {
 
     #[test]
     fn background_checkpoint_syncs_wal_before_first_database_page_write() {
-        const WRITE_COUNT: u16 = 320;
+        // 560 * 8 WAL frames = 4,480 frames (> 4,000-frame fsqlite-core 0.4.13
+        // `checkpoint_should_delay_for_write_pressure` cap) so background
+        // auto-checkpoint runs regardless of disk write rate.
+        const WRITE_COUNT: u16 = 560;
         const BODY_BYTES: usize = 16 * 1024;
 
         if std::env::var(CHILD_MODE_ENV).as_deref() == Ok("background") {
@@ -391,7 +394,8 @@ mod linux_syscall_order {
             let db = dir.join(companions::DATABASE);
             let runtime = RuntimeProfile::deterministic().build().expect("runtime");
             let cx = Cx::new();
-            cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+            // Avoid the 15 s `BudgetClass::Database` cap when every write syncs the WAL under strace.
+            cx.set_native_cx(runtime.request_cx(BudgetClass::BackgroundController));
             runtime.block_on(async {
                 let store = FsqliteAuthorityStore::open(
                     &cx,
