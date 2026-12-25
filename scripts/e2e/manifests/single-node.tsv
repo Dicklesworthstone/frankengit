@@ -105,6 +105,7 @@ suites-node-lyapunov_witness_activation_e2e	frankengit-3a9ci	single-node	scripts
 suites-node-multicell_faults	frankengit-fg036b-distributed-faults-3ab	single-node	scripts/e2e/suites/node/multicell_faults.sh	linux	optional	mechanism	pass
 suites-node-one_command_start	frankengit-one-command-start-m19d3	single-node	scripts/e2e/suites/node/one_command_start.sh	linux	optional	mechanism	pass
 suites-node-pull_request_reopen	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/node/pull_request_reopen.sh	linux	optional	mechanism	pass
+suites-node-push_burst_stall	frankengit-zr5py	single-node	scripts/e2e/suites/node/push_burst_stall.sh	linux	optional	mechanism	pass
 suites-node-readme_quickstart	frankengit-fg028b-e2e-campaign-ld7	g2	scripts/e2e/suites/node/readme_quickstart.sh	linux	required	mechanism	pass
 suites-node-sha256_repo_roundtrip	frankengit-fg028b-e2e-campaign-ld7	g2	scripts/e2e/suites/node/sha256_repo_roundtrip.sh	linux	required	mechanism	pass
 suites-node-sharded_cold_index_e2e	frankengit-mfu9	single-node	scripts/e2e/suites/node/sharded_cold_index_e2e.sh	linux	optional	mechanism	pass
