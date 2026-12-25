@@ -284,3 +284,42 @@ fn explicit_large_blob_export_preflight_and_interrupted_restore_roundtrip_in_bot
         .unwrap();
     }
 }
+
+#[test]
+fn inventory_inspects_over_32_mib_blob_and_derives_export_limits() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let source_root = scratch.0.join("source");
+        fs::create_dir(&source_root).unwrap();
+        let _blob = source(&source_root, format);
+
+        let inv_args = vec![
+            "inventory".into(),
+            source_root.to_str().unwrap().into(),
+            TENANT.into(),
+            REPOSITORY.into(),
+            "--trusted-local".into(),
+            "--object-format".into(),
+            format.as_str().into(),
+        ];
+        let mut out = Vec::new();
+        super::super::run(&inv_args, &mut out)
+            .expect("inventory must inspect repositories containing >32 MiB blobs");
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(&format!("\"max_blob_bytes\":{LENGTH},")),
+            "expected exact max_blob_bytes={LENGTH} in {text}"
+        );
+        let expected_derived_blob = (LENGTH as u64) + (LENGTH as u64) / 4;
+        assert!(
+            text.contains(&format!(
+                "\"derived_max_blob_bytes\":{expected_derived_blob},"
+            )),
+            "expected derived_max_blob_bytes={expected_derived_blob} in {text}"
+        );
+        assert!(
+            text.contains("\"exceeds_documented_maximum\":false"),
+            "expected exceeds_documented_maximum=false in {text}"
+        );
+    }
+}

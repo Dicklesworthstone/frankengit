@@ -11,7 +11,7 @@ use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 
 use crate::{NodeConfig, OneNode};
 
-use super::super::installation_receipt::derive_export_limits;
+use super::super::installation_receipt::{MAX_DERIVED_BLOB_BYTES, derive_export_limits};
 use super::super::{emit, quote, regular};
 use super::profile::Profile;
 
@@ -94,7 +94,10 @@ pub(super) fn run(
     let database = options.root.join("authority.fsqlite");
     let authority_bytes = regular(&database)?;
 
+    let max_blob_limit = usize::try_from(MAX_DERIVED_BLOB_BYTES)
+        .map_err(|_| "inventory blob limit is not representable on this host")?;
     let mut config = NodeConfig::new(options.root.clone(), options.tenant, options.repository)
+        .with_selected_pack_blob_limit(max_blob_limit)
         .with_runtime_budgets(profile.node_budgets()?);
     if let Some(format) = options.format {
         config = config.with_object_format(format);
