@@ -554,3 +554,402 @@ fn rename_count_is_a_hard_ceiling_even_for_tiny_files() {
         Err(PreparationError::Budget("renames"))
     ));
 }
+
+fn run_similarity(s: &Source, o: GitOid, t: GitOid) -> Result<MergePreparation, PreparationError> {
+    prepare_merge_with_profile(
+        s,
+        s.format,
+        o,
+        t,
+        &metadata(),
+        PreparationLimits::default(),
+        MergeProfile::SimilarityRenamesV1,
+    )
+}
+
+#[test]
+fn similarity_rename_plus_edit_merges_cleanly_in_both_hash_domains_and_directions() {
+    let base_body: Vec<u8> = (1..=60)
+        .map(|i| format!("line {i:02} common body text\n"))
+        .collect::<String>()
+        .into_bytes();
+    let ours_body: Vec<u8> = (1..=60)
+        .map(|i| {
+            if i == 10 {
+                "line 10 edited while renaming\n".to_owned()
+            } else {
+                format!("line {i:02} common body text\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+    let theirs_body: Vec<u8> = (1..=60)
+        .map(|i| {
+            if i == 50 {
+                "line 50 edited on other branch\n".to_owned()
+            } else {
+                format!("line {i:02} common body text\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+    let merged_body: Vec<u8> = (1..=60)
+        .map(|i| {
+            if i == 10 {
+                "line 10 edited while renaming\n".to_owned()
+            } else if i == 50 {
+                "line 50 edited on other branch\n".to_owned()
+            } else {
+                format!("line {i:02} common body text\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for swap in [false, true] {
+            let mut s = Source::new(format);
+            let (mut o, mut t) = s.pair(
+                &[(b"old/module.rs", &base_body, 0o100644)],
+                &[(b"new/nested/module_v2.rs", &ours_body, 0o100755)],
+                &[(b"old/module.rs", &theirs_body, 0o100644)],
+            );
+            if swap {
+                std::mem::swap(&mut o, &mut t);
+            }
+            // ExactRenamesV1 cannot see rename+edit and reports ModifyDelete.
+            assert!(matches!(
+                run(&s, o, t).unwrap(),
+                MergePreparation::Conflicted { .. }
+            ));
+            // SimilarityRenamesV1 aligns the edited rename, preserves mode, and
+            // merges both independent line edits cleanly at the new path.
+            let expected = s.write_tree(&[(b"new/nested/module_v2.rs", &merged_body, 0o100755)]);
+            let plan = clean(run_similarity(&s, o, t));
+            assert_eq!(plan.tree, expected);
+            assert_eq!(
+                run_similarity(&s, o, t).unwrap(),
+                MergePreparation::Clean(plan)
+            );
+        }
+    }
+}
+
+#[test]
+fn similarity_same_rename_on_both_sides_with_different_edits_merges_cleanly() {
+    let base_body: Vec<u8> = (1..=40)
+        .map(|i| format!("row {i:02} payload\n"))
+        .collect::<String>()
+        .into_bytes();
+    let ours_body: Vec<u8> = (1..=40)
+        .map(|i| {
+            if i == 5 {
+                "row 05 ours\n".to_owned()
+            } else {
+                format!("row {i:02} payload\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+    let theirs_body: Vec<u8> = (1..=40)
+        .map(|i| {
+            if i == 35 {
+                "row 35 theirs\n".to_owned()
+            } else {
+                format!("row {i:02} payload\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+    let expected_body: Vec<u8> = (1..=40)
+        .map(|i| {
+            if i == 5 {
+                "row 05 ours\n".to_owned()
+            } else if i == 35 {
+                "row 35 theirs\n".to_owned()
+            } else {
+                format!("row {i:02} payload\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut s = Source::new(format);
+        let (o, t) = s.pair(
+            &[(b"src/old.rs", &base_body, 0o100644)],
+            &[(b"src/new.rs", &ours_body, 0o100644)],
+            &[(b"src/new.rs", &theirs_body, 0o100644)],
+        );
+        let expected = s.write_tree(&[(b"src/new.rs", &expected_body, 0o100644)]);
+        assert_eq!(clean(run_similarity(&s, o, t)).tree, expected);
+    }
+}
+
+#[test]
+fn similarity_conflicts_name_both_paths_for_divergent_delete_and_occupied_destination() {
+    let base: Vec<u8> = (1..=20)
+        .map(|i| format!("chunk line {i:02}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let mut edited_a = base.clone();
+    edited_a.extend_from_slice(b"branch a\n");
+    let mut edited_b = base.clone();
+    edited_b.extend_from_slice(b"branch b\n");
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut s = Source::new(format);
+        // Rename/rename divergent.
+        let (o, t) = s.pair(
+            &[(b"orig.txt", &base, 0o100644)],
+            &[(b"target_a.txt", &edited_a, 0o100644)],
+            &[(b"target_b.txt", &edited_b, 0o100644)],
+        );
+        let err = run_similarity(&s, o, t).unwrap_err();
+        assert!(matches!(
+            &err,
+            PreparationError::Rename(RenameRefusal::Divergent { from, target, source })
+                if from == b"orig.txt" && target == b"target_a.txt" && source == b"target_b.txt"
+        ));
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("orig.txt")
+                && rendered.contains("target_a.txt")
+                && rendered.contains("target_b.txt")
+        );
+
+        // Rename/delete.
+        let (o, t) = s.pair(
+            &[(b"orig.txt", &base, 0o100644)],
+            &[(b"moved.txt", &edited_a, 0o100644)],
+            &[],
+        );
+        let err = run_similarity(&s, o, t).unwrap_err();
+        assert!(matches!(
+            &err,
+            PreparationError::Rename(RenameRefusal::RenameDelete { from, to })
+                if from == b"orig.txt" && to == b"moved.txt"
+        ));
+        assert!(err.to_string().contains("orig.txt") && err.to_string().contains("moved.txt"));
+
+        // Rename onto an existing path added on the other branch -> names both paths.
+        let (o, t) = s.pair(
+            &[(b"orig.txt", &base, 0o100644)],
+            &[(b"dest.txt", &edited_a, 0o100644)],
+            &[
+                (b"orig.txt", &base, 0o100644),
+                (
+                    b"dest.txt",
+                    b"completely unrelated brand new file\n",
+                    0o100644,
+                ),
+            ],
+        );
+        let err = run_similarity(&s, o, t).unwrap_err();
+        assert!(matches!(
+            &err,
+            PreparationError::Rename(RenameRefusal::RenameOntoExisting { from, to, occupied })
+                if from == b"orig.txt" && to == b"dest.txt" && occupied == b"dest.txt"
+        ));
+        assert!(err.to_string().contains("orig.txt") && err.to_string().contains("dest.txt"));
+
+        // Permitted twin: other branch adds a different path, so merge succeeds.
+        let (o, t) = s.pair(
+            &[(b"orig.txt", &base, 0o100644)],
+            &[(b"dest.txt", &edited_a, 0o100644)],
+            &[
+                (b"orig.txt", &base, 0o100644),
+                (
+                    b"other.txt",
+                    b"completely unrelated brand new file\n",
+                    0o100644,
+                ),
+            ],
+        );
+        let expected = s.write_tree(&[
+            (b"dest.txt", &edited_a, 0o100644),
+            (
+                b"other.txt",
+                b"completely unrelated brand new file\n",
+                0o100644,
+            ),
+        ]);
+        assert_eq!(clean(run_similarity(&s, o, t)).tree, expected);
+    }
+}
+
+#[test]
+fn directory_rename_with_added_file_under_old_dir_is_typed_conflict_with_permitted_twins() {
+    let base_body: Vec<u8> = (1..=20)
+        .map(|i| format!("dir rename line {i:02}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let mut edited = base_body.clone();
+    edited.extend_from_slice(b"edited\n");
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for swap in [false, true] {
+            let mut s = Source::new(format);
+            let (mut o, mut t) = s.pair(
+                &[(b"old/a", &base_body, 0o100644)],
+                &[(b"new/a", &edited, 0o100644)],
+                &[
+                    (b"old/a", &base_body, 0o100644),
+                    (b"old/added", b"new file under old dir\n", 0o100644),
+                ],
+            );
+            if swap {
+                std::mem::swap(&mut o, &mut t);
+            }
+            let err = run_similarity(&s, o, t).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    PreparationError::Rename(RenameRefusal::DirectoryRenameAddedFile {
+                        old_dir,
+                        new_dir,
+                        added_path,
+                    }) if old_dir == b"old" && new_dir == b"new" && added_path == b"old/added"
+                ),
+                "unexpected error: {err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("old") && text.contains("new") && text.contains("old/added"));
+        }
+
+        // Nested directory rename: old/sub/a -> new/sub/a, other branch adds old/added.
+        let mut s = Source::new(format);
+        let (o, t) = s.pair(
+            &[(b"old/sub/a", &base_body, 0o100644)],
+            &[(b"new/sub/a", &edited, 0o100644)],
+            &[
+                (b"old/sub/a", &base_body, 0o100644),
+                (b"old/added", b"added at old root\n", 0o100644),
+            ],
+        );
+        assert!(matches!(
+            run_similarity(&s, o, t),
+            Err(PreparationError::Rename(RenameRefusal::DirectoryRenameAddedFile {
+                old_dir,
+                new_dir,
+                added_path,
+            })) if old_dir == b"old" && new_dir == b"new" && added_path == b"old/added"
+        ));
+
+        // Permitted twin 1: old/ still contains a surviving file on the renaming side,
+        // so old/ was NOT renamed as a directory.
+        let mut s = Source::new(format);
+        let (o, t) = s.pair(
+            &[
+                (b"old/a", &base_body, 0o100644),
+                (b"old/keep", b"stays in old\n", 0o100644),
+            ],
+            &[
+                (b"new/a", &edited, 0o100644),
+                (b"old/keep", b"stays in old\n", 0o100644),
+            ],
+            &[
+                (b"old/a", &base_body, 0o100644),
+                (b"old/keep", b"stays in old\n", 0o100644),
+                (b"old/added", b"belongs in old\n", 0o100644),
+            ],
+        );
+        let expected = s.write_tree(&[
+            (b"new/a", &edited, 0o100644),
+            (b"old/added", b"belongs in old\n", 0o100644),
+            (b"old/keep", b"stays in old\n", 0o100644),
+        ]);
+        assert_eq!(clean(run_similarity(&s, o, t)).tree, expected);
+
+        // Permitted twin 2: new file added under new/ instead of old/.
+        let mut s = Source::new(format);
+        let (o, t) = s.pair(
+            &[(b"old/a", &base_body, 0o100644)],
+            &[(b"new/a", &edited, 0o100644)],
+            &[
+                (b"old/a", &base_body, 0o100644),
+                (b"new/added", b"added in new dir\n", 0o100644),
+            ],
+        );
+        let expected = s.write_tree(&[
+            (b"new/a", &edited, 0o100644),
+            (b"new/added", b"added in new dir\n", 0o100644),
+        ]);
+        assert_eq!(clean(run_similarity(&s, o, t)).tree, expected);
+    }
+}
+
+#[test]
+fn similarity_handles_binary_empty_builtin_attributes_and_every_cancellation_checkpoint() {
+    // Binary rename + edit where other branch left file unchanged -> merges cleanly.
+    let bin_base: Vec<u8> = (0u16..512).map(|i| (i % 251) as u8).collect();
+    let mut bin_edited = bin_base.clone();
+    bin_edited[0..16].fill(0xAA);
+    let mut s = Source::new(GitHashAlgorithm::Sha256);
+    let (o, t) = s.pair(
+        &[
+            (b".gitattributes", b"* text=auto\n", 0o100644),
+            (b"old.bin", &bin_base, 0o100644),
+            (b"empty_old", b"", 0o100644),
+        ],
+        &[
+            (b".gitattributes", b"* text=auto\n", 0o100644),
+            (b"new.bin", &bin_edited, 0o100644),
+            (b"empty_new", b"", 0o100644),
+        ],
+        &[
+            (b".gitattributes", b"* text=auto\n", 0o100644),
+            (b"old.bin", &bin_base, 0o100644),
+            (b"empty_old", b"", 0o100644),
+            (b"extra.txt", b"unrelated\n", 0o100644),
+        ],
+    );
+    let expected = s.write_tree(&[
+        (b".gitattributes", b"* text=auto\n", 0o100644),
+        (b"empty_new", b"", 0o100644),
+        (b"extra.txt", b"unrelated\n", 0o100644),
+        (b"new.bin", &bin_edited, 0o100644),
+    ]);
+    assert_eq!(clean(run_similarity(&s, o, t)).tree, expected);
+
+    // Match Git merge-ort: empty file deleted on ours and modified on theirs
+    // is ModifyDelete conflict even when ours adds an unrelated empty file.
+    let (o, t) = s.pair(
+        &[(b"empty_old", b"", 0o100644)],
+        &[(b"empty_new", b"", 0o100644)],
+        &[(b"empty_old", b"populated\n", 0o100644)],
+    );
+    assert!(matches!(
+        run_similarity(&s, o, t).unwrap(),
+        MergePreparation::Conflicted { conflicts, .. }
+            if conflicts.len() == 1 && conflicts[0].path == b"empty_old"
+    ));
+
+    // AC 8: every single cancellation checkpoint during similarity merge stops
+    // with PreparationError::Source(Cancelled) and returns no candidate.
+    let base_text: Vec<u8> = (1..=30)
+        .map(|i| format!("cancel line {i:02}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let mut ours_text = base_text.clone();
+    ours_text.extend_from_slice(b"ours extra\n");
+    let mut theirs_text = base_text.clone();
+    theirs_text[0] = b'C';
+    let mut s = Source::new(GitHashAlgorithm::Sha1);
+    let (o, t) = s.pair(
+        &[(b"old/c.txt", &base_text, 0o100644)],
+        &[(b"new/c.txt", &ours_text, 0o100644)],
+        &[(b"old/c.txt", &theirs_text, 0o100644)],
+    );
+    clean(run_similarity(&s, o, t));
+    let total_checkpoints = s.calls.get();
+    for stop in 0..total_checkpoints {
+        s.calls.set(0);
+        s.stop.set(stop);
+        let err = run_similarity(&s, o, t).unwrap_err();
+        assert!(
+            err.is_cancelled(),
+            "checkpoint {stop} of {total_checkpoints} returned {err:?}"
+        );
+    }
+}

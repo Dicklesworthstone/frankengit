@@ -1316,10 +1316,25 @@ fn render_reviewed_entry(
         ChangeKind::Modified => "modified",
         ChangeKind::ModeChanged => "mode_changed",
         ChangeKind::TypeChanged => "type_changed",
+        ChangeKind::Renamed => "renamed",
     };
     out.append("{\"path_hex\":")?;
     out.hex(&entry.path, live)?;
-    out.append(&format!(",\"kind\":{},\"before\":", quote(kind)))?;
+    out.append(&format!(",\"kind\":{}", quote(kind)))?;
+    if entry.kind == ChangeKind::Renamed {
+        let prev = entry
+            .previous_path
+            .as_deref()
+            .ok_or_else(ApiError::unavailable)?;
+        let score = entry
+            .similarity_percent
+            .filter(|score| (1..=100).contains(score))
+            .ok_or_else(ApiError::unavailable)?;
+        out.append(",\"previous_path_hex\":")?;
+        out.hex(prev, live)?;
+        out.append(&format!(",\"similarity_percent\":{score}"))?;
+    }
+    out.append(",\"before\":")?;
     entry_identity(out, entry.before)?;
     out.append(",\"after\":")?;
     entry_identity(out, entry.after)?;

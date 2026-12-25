@@ -1370,9 +1370,11 @@ mod tests {
                         intermediate_tree,
                         vec![ReviewedEntry {
                             path: b"transient.bin".to_vec(),
+                            previous_path: None,
                             before: None,
                             after: Some(entry),
                             kind: ChangeKind::Added,
+                            similarity_percent: None,
                             content: ReviewContent::Binary {
                                 before_bytes: 0,
                                 after_bytes: 2,
@@ -1386,9 +1388,11 @@ mod tests {
                         tree,
                         vec![ReviewedEntry {
                             path: b"transient.bin".to_vec(),
+                            previous_path: None,
                             before: Some(entry),
                             after: None,
                             kind: ChangeKind::Deleted,
+                            similarity_percent: None,
                             content: ReviewContent::Binary {
                                 before_bytes: 2,
                                 after_bytes: 0,

@@ -61,6 +61,7 @@ pub fn compare_source_series<S: MergeObjectSource>(
             source,
             format,
             options: &remaining,
+            pending: Vec::new(),
             entries: Vec::new(),
             trees,
             text_files,
@@ -72,14 +73,7 @@ pub fn compare_source_series<S: MergeObjectSource>(
             total_diff_lines: 0,
         };
         walker.directory(Some(before_tree), Some(after_tree), &[], 0)?;
-        walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        if walker
-            .entries
-            .windows(2)
-            .any(|pair| pair[0].path == pair[1].path)
-        {
-            return Err(ReviewError::InvalidTree);
-        }
+        walker.finalize()?;
         changes = changes
             .checked_add(walker.entries.len())
             .filter(|n| *n <= options.limits.max_changes)

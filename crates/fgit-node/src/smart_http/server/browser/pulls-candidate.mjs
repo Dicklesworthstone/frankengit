@@ -66,7 +66,7 @@ export function supportsResolution(profile) {
   return profile === DEFAULT_MERGE_PROFILE || profile === 'builtin-attributes-v1' || profile === 'path-merge-v1';
 }
 export function mergeProfile(value) {
-  if (!['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2', 'recursive-path-merge-v1', 'compact-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
+  if (!['path-merge-v1', 'exact-renames-v1', 'similarity-renames-v1', 'builtin-attributes-v1', 'builtin-attributes-compact-v2', 'recursive-path-merge-v1', 'compact-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
   return value;
 }
 // Preparation evidence, not publication authority. The native inspector checks
@@ -285,7 +285,12 @@ export function comparisonEntries(comparison, algorithm) {
   let previous = '';
   for (const entry of comparison.entries) {
     checkedPath(entry.path_hex); if (entry.path_hex <= previous) fail('Unordered or duplicate changed paths.'); previous = entry.path_hex;
-    if (!['added', 'deleted', 'modified', 'mode_changed', 'type_changed'].includes(entry.kind)) fail('Invalid change kind.');
+    if (!['added', 'deleted', 'modified', 'mode_changed', 'type_changed', 'renamed'].includes(entry.kind)) fail('Invalid change kind.');
+    if (entry.kind === 'renamed') {
+      checkedPath(entry.previous_path_hex);
+      if (entry.previous_path_hex === entry.path_hex) fail('Rename previous path must differ from path.');
+      integer(entry.similarity_percent, 'rename similarity percent', 1, 100);
+    }
     entryIdentity(entry.before, algorithm); entryIdentity(entry.after, algorithm);
     const content = record(entry.content);
     switch (content.type) {

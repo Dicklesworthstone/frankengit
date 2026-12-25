@@ -42,6 +42,13 @@ mod compact;
 pub use compact::COMPACT_TRACE_CELL_BYTES;
 mod frontier;
 pub use frontier::frontier_merge_bases_all;
+pub mod similarity;
+pub use similarity::{
+    ChunkFingerprint, DEFAULT_SIMILARITY_THRESHOLD_PERCENT, SIMILARITY_CHUNK_MAX_BYTES,
+    SimilarityBoundReached, SimilarityError, SimilarityFile, SimilarityMatch,
+    SimilarityRenameLimits, SimilarityReport, detect_similarity_renames, path_basename,
+    prefix_filter_qualifying_pairs, sizes_can_reach_threshold,
+};
 
 /// The requested tokenization and deterministic edit-selection profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1417,6 +1424,126 @@ where
     Ok(TreeDiff { changes })
 }
 
+/// Tree diff result paired with deterministic similarity-search telemetry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimilarityTreeDiff<ObjectId> {
+    pub changes: Vec<TreeChange<ObjectId>>,
+    pub report: SimilarityReport<ObjectId>,
+}
+
+/// Typed refusal from similarity-aware tree diffing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SimilarityTreeDiffError<BlobErr> {
+    Tree(TreeDiffError),
+    Similarity(SimilarityError<BlobErr>),
+}
+
+/// Diff two Git-canonical-tree-sorted streams and pair regular-file deletions
+/// and additions via exact prefix-filtered content similarity.
+///
+/// Exact-OID matches run first with zero blob reads, followed by unique
+/// basename matches and the exact prefix-filtered similarity join. Non-regular
+/// entries (directories, symlinks, gitlinks) remain unpaired. Reaching any
+/// hard similarity bound is explicitly reported on `SimilarityReport::bound_reached`.
+pub fn diff_trees_with_similarity<ObjectId, BlobErr, OldEntries, NewEntries, LoadBlob, IsLive>(
+    old_entries: OldEntries,
+    new_entries: NewEntries,
+    tree_limits: TreeDiffLimits,
+    similarity_limits: SimilarityRenameLimits,
+    load_blob: LoadBlob,
+    is_live: IsLive,
+) -> Result<SimilarityTreeDiff<ObjectId>, SimilarityTreeDiffError<BlobErr>>
+where
+    ObjectId: Clone + Ord,
+    OldEntries: IntoIterator<Item = TreeEntry<ObjectId>>,
+    NewEntries: IntoIterator<Item = TreeEntry<ObjectId>>,
+    LoadBlob: FnMut(&ObjectId) -> Result<Vec<u8>, BlobErr>,
+    IsLive: FnMut() -> bool,
+{
+    let base = diff_trees(
+        old_entries,
+        new_entries,
+        TreeDiffOptions {
+            rename: RenameProfile::Disabled,
+            limits: tree_limits,
+        },
+    )
+    .map_err(SimilarityTreeDiffError::Tree)?;
+
+    let mut deleted_files = Vec::new();
+    let mut added_files = Vec::new();
+    let mut delete_index_by_path: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut add_index_by_path: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+
+    for (index, change) in base.changes.iter().enumerate() {
+        match change {
+            TreeChange::Deleted(entry) if matches!(entry.mode.0, 0o100_644 | 0o100_755) => {
+                delete_index_by_path.insert(entry.path.clone(), index);
+                deleted_files.push(SimilarityFile {
+                    path: entry.path.clone(),
+                    object: entry.object.clone(),
+                });
+            }
+            TreeChange::Added(entry) if matches!(entry.mode.0, 0o100_644 | 0o100_755) => {
+                add_index_by_path.insert(entry.path.clone(), index);
+                added_files.push(SimilarityFile {
+                    path: entry.path.clone(),
+                    object: entry.object.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let report = detect_similarity_renames(
+        &deleted_files,
+        &added_files,
+        similarity_limits,
+        load_blob,
+        is_live,
+    )
+    .map_err(SimilarityTreeDiffError::Similarity)?;
+
+    let mut paired_additions = BTreeSet::new();
+    let mut replacements: BTreeMap<usize, TreeChange<ObjectId>> = BTreeMap::new();
+    for m in &report.matches {
+        let Some(&di) = delete_index_by_path.get(&m.before.path) else {
+            continue;
+        };
+        let Some(&ai) = add_index_by_path.get(&m.after.path) else {
+            continue;
+        };
+        let (TreeChange::Deleted(before), TreeChange::Added(after)) =
+            (&base.changes[di], &base.changes[ai])
+        else {
+            continue;
+        };
+        paired_additions.insert(ai);
+        replacements.insert(
+            di,
+            TreeChange::Renamed {
+                before: before.clone(),
+                after: after.clone(),
+                similarity_percent: m.similarity_percent,
+            },
+        );
+    }
+
+    let mut resolved = Vec::with_capacity(base.changes.len());
+    for (index, change) in base.changes.into_iter().enumerate() {
+        if let Some(rename) = replacements.remove(&index) {
+            resolved.push(rename);
+        } else if !paired_additions.contains(&index) {
+            resolved.push(change);
+        }
+    }
+
+    Ok(SimilarityTreeDiff {
+        changes: resolved,
+        report,
+    })
+}
+
 fn exact_object_renames<ObjectId>(
     changes: Vec<TreeChange<ObjectId>>,
     minimum_similarity_percent: u8,
@@ -2165,6 +2292,86 @@ mod tests {
                 similarity_percent: 100,
             }]
         );
+    }
+
+    #[test]
+    fn diff_trees_with_similarity_pairs_edited_and_exact_renames_and_refuses_bad_threshold() {
+        let mut blobs = BTreeMap::new();
+        blobs.insert(1_u8, b"alpha\nbeta\ngamma\ndelta\nepsilon\n".to_vec());
+        blobs.insert(2_u8, b"alpha\nbeta\ngamma\ndelta\nEPSILON\n".to_vec());
+        blobs.insert(3_u8, b"exact\n".to_vec());
+        let old = vec![
+            TreeEntry {
+                path: b"exact_old".to_vec(),
+                mode: TreeMode(0o100_644),
+                object: 3_u8,
+            },
+            TreeEntry {
+                path: b"old.rs".to_vec(),
+                mode: TreeMode(0o100_644),
+                object: 1_u8,
+            },
+        ];
+        let new = vec![
+            TreeEntry {
+                path: b"exact_new".to_vec(),
+                mode: TreeMode(0o100_644),
+                object: 3_u8,
+            },
+            TreeEntry {
+                path: b"moved.rs".to_vec(),
+                mode: TreeMode(0o100_755),
+                object: 2_u8,
+            },
+        ];
+
+        // Refusal: invalid threshold 0 or 101.
+        assert_eq!(
+            diff_trees_with_similarity(
+                old.clone(),
+                new.clone(),
+                TreeDiffLimits::default(),
+                SimilarityRenameLimits {
+                    minimum_similarity_percent: 101,
+                    ..SimilarityRenameLimits::default()
+                },
+                |id| Ok::<Vec<u8>, ()>(blobs[id].clone()),
+                || true,
+            ),
+            Err(SimilarityTreeDiffError::Similarity(
+                SimilarityError::InvalidThreshold { requested: 101 }
+            ))
+        );
+
+        // Permitted twin: default 50% detects both exact (100%) and edited (>=50%).
+        let res = diff_trees_with_similarity(
+            old,
+            new,
+            TreeDiffLimits::default(),
+            SimilarityRenameLimits::default(),
+            |id| Ok::<Vec<u8>, ()>(blobs[id].clone()),
+            || true,
+        )
+        .expect("similarity tree diff");
+        assert_eq!(res.report.exact_matches, 1);
+        assert_eq!(res.report.content_matches, 1);
+        assert_eq!(res.changes.len(), 2);
+        assert!(matches!(
+            &res.changes[0],
+            TreeChange::Renamed {
+                before,
+                after,
+                similarity_percent: 100
+            } if before.path == b"exact_old" && after.path == b"exact_new"
+        ));
+        assert!(matches!(
+            &res.changes[1],
+            TreeChange::Renamed {
+                before,
+                after,
+                similarity_percent
+            } if before.path == b"old.rs" && after.path == b"moved.rs" && *similarity_percent >= 50 && *similarity_percent < 100
+        ));
     }
 
     #[derive(Default)]

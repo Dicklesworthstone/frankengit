@@ -1,7 +1,7 @@
 // Native PR client. Views are immutable observations, never merge permission.
 import { Transport, integer, principal, snapshot, listReply, pullSearchQuery, pullSearchParameters, pullSearchReply, showReply, reviewsReply, copy, fail, keys, text, utf8,
   hex, form, subject, commandReference, SUBJECT_FIELDS, oid, binding, pinned, record, pullLabels, pullLabelState, pullLabelsReply } from './pulls-core.mjs';
-import { checkedBundle, digest, makeBoundary, multipart, DEFAULT_MERGE_PROFILE, supportsResolution, preparationCommand, preparationReply, inspectionReply, comparisonEntries, candidateMethod, mergeMethod, PREPARATION_LIMIT } from './pulls-candidate.mjs';
+import { checkedBundle, checkedPath, digest, makeBoundary, multipart, DEFAULT_MERGE_PROFILE, supportsResolution, preparationCommand, preparationReply, inspectionReply, comparisonEntries, candidateMethod, mergeMethod, PREPARATION_LIMIT } from './pulls-candidate.mjs';
 import { rebasePreparationCommand, rebasePreparationReply, rebaseInspectionReply } from './pulls-rebase.mjs';
 import { rebaseResolutionUpload, verifyRebaseResolutions } from './pulls-rebase-resolution.mjs';
 import { resolutionUpload, verifyResolutionResult } from './pulls-resolution.mjs';
@@ -46,11 +46,21 @@ function pullDiffReply(reply, observed, mode, scope) {
   const entries = reply.entries.map(entry => {
     record(entry);
     const before = diffIdentity(entry.before, scope.format), after = diffIdentity(entry.after, scope.format);
-    const kind = before === null && after !== null ? 'added' : after === null && before !== null ? 'deleted'
+    const regularFile = side => side !== null && [0o100644, 0o100755].includes(side.mode);
+    const kind = entry.kind === 'renamed' && regularFile(before) && regularFile(after) ? 'renamed'
+      : before === null && after !== null ? 'added' : after === null && before !== null ? 'deleted'
       : before && after && (before.mode & 0o170000) !== (after.mode & 0o170000) ? 'type_changed'
       : before && after && before.mode !== after.mode ? 'mode_changed'
       : before && after && before.oid !== after.oid ? 'modified' : null;
     if (!kind || entry.kind !== kind || typeof entry.path_hex !== 'string') fail('Diff change kind disagrees with entry identities.');
+    if (kind === 'renamed') {
+      checkedPath(entry.previous_path_hex);
+      if (entry.previous_path_hex === entry.path_hex) fail('Rename previous path must differ from path.');
+      integer(entry.similarity_percent, 'rename similarity percent', 1, 100);
+      payload += entry.previous_path_hex.length / 2;
+    } else if (Object.hasOwn(entry, 'previous_path_hex') || Object.hasOwn(entry, 'similarity_percent')) {
+      fail('Non-rename diff entry carries rename metadata.');
+    }
     payload += entry.path_hex.length / 2;
     const raw = record(entry.content); let content;
     if (raw.kind === 'identical' || raw.kind === 'object_only') {
@@ -84,7 +94,9 @@ function pullDiffReply(reply, observed, mode, scope) {
       }
     } else fail('Unknown diff content cannot be shown as an empty change.');
     if (payload > PR_DIFF_LIMITS.max_output_bytes) fail('Diff payload exceeds limit.');
-    return { path_hex: entry.path_hex, kind, before, after, content };
+    return kind === 'renamed'
+      ? { path_hex: entry.path_hex, previous_path_hex: entry.previous_path_hex, similarity_percent: entry.similarity_percent, kind, before, after, content }
+      : { path_hex: entry.path_hex, kind, before, after, content };
   });
   const comparison = { mode, before, after, entry_count: entries.length, entries };
   comparisonEntries(comparison, scope.format);

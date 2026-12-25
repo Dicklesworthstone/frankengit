@@ -231,7 +231,11 @@ fn native_preparation_error(error: &PreparationError) -> ApiError {
                 RenameRefusal::AmbiguousIdentity { .. } => "rename_identity_ambiguous",
                 RenameRefusal::Divergent { .. } => "rename_destinations_diverge",
                 RenameRefusal::RenameDelete { .. } => "rename_delete_conflict",
-                RenameRefusal::DestinationOccupied { .. } => "rename_destination_occupied",
+                RenameRefusal::DestinationOccupied { .. }
+                | RenameRefusal::RenameOntoExisting { .. } => "rename_destination_occupied",
+                RenameRefusal::DirectoryRenameAddedFile { .. } => {
+                    "rename_directory_added_file_conflict"
+                }
                 RenameRefusal::UnsupportedEntry { .. } => "rename_entry_unsupported",
                 RenameRefusal::AttributesRequireDriver { .. } => "rename_attributes_require_driver",
             },
@@ -544,6 +548,22 @@ mod tests {
                     path: private.clone(),
                 },
                 "rename_destination_occupied",
+            ),
+            (
+                RenameRefusal::RenameOntoExisting {
+                    from: private.clone(),
+                    to: private.clone(),
+                    occupied: private.clone(),
+                },
+                "rename_destination_occupied",
+            ),
+            (
+                RenameRefusal::DirectoryRenameAddedFile {
+                    old_dir: private.clone(),
+                    new_dir: private.clone(),
+                    added_path: private.clone(),
+                },
+                "rename_directory_added_file_conflict",
             ),
             (
                 RenameRefusal::UnsupportedEntry {

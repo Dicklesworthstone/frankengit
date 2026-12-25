@@ -6,8 +6,14 @@
 //! This is not Git ort equivalence, similarity matching or directory inference.
 
 use super::{
-    GitObjectKind, GitOid, MergeEntry, MergeObjectSource, Planner, PreparationError, git_object_id,
+    GitObjectKind, GitOid, MergeEntry, MergeObjectSource, Planner, PreparationError, attributes,
+    git_object_id,
 };
+use fgit_diff::similarity::{
+    DEFAULT_SIMILARITY_THRESHOLD_PERCENT, SimilarityBoundReached, SimilarityError, SimilarityFile,
+    SimilarityRenameLimits, detect_similarity_renames,
+};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Fixed additional ceilings for ExactRenamesV1. Existing caller limits may
@@ -39,6 +45,20 @@ pub enum RenameRefusal {
     },
     DestinationOccupied {
         path: Vec<u8>,
+    },
+    /// A rename destination collides with an existing or newly added path on
+    /// the other side (or an ancestor/descendant file-vs-directory collision).
+    RenameOntoExisting {
+        from: Vec<u8>,
+        to: Vec<u8>,
+        occupied: Vec<u8>,
+    },
+    /// One side emptied and moved a directory (`old_dir -> new_dir`), while
+    /// the other side added a new file (`added_path`) under `old_dir`.
+    DirectoryRenameAddedFile {
+        old_dir: Vec<u8>,
+        new_dir: Vec<u8>,
+        added_path: Vec<u8>,
     },
     UnsupportedEntry {
         path: Vec<u8>,
@@ -97,6 +117,379 @@ pub(super) fn merge<S: MergeObjectSource>(
     theirs: GitOid,
 ) -> Result<Option<GitOid>, PreparationError> {
     merge_retaining(planner, base, ours, theirs, &BTreeSet::new())
+}
+
+pub(super) fn merge_similarity<S: MergeObjectSource>(
+    planner: &mut Planner<'_, S>,
+    base: GitOid,
+    ours: GitOid,
+    theirs: GitOid,
+) -> Result<Option<GitOid>, PreparationError> {
+    merge_similarity_retaining(planner, base, ours, theirs, &BTreeSet::new())
+}
+
+pub(super) fn merge_similarity_retaining<S: MergeObjectSource>(
+    planner: &mut Planner<'_, S>,
+    base: GitOid,
+    ours: GitOid,
+    theirs: GitOid,
+    retained: &BTreeSet<GitOid>,
+) -> Result<Option<GitOid>, PreparationError> {
+    let builtin_attrs = attributes::Context::builtin();
+    if ours == theirs || base == ours || base == theirs {
+        return planner.directory_context(Some(base), ours, theirs, &[], 0, &builtin_attrs);
+    }
+    let mut budget = PathBudget {
+        used: 0,
+        maximum: MAX_PATH_STORAGE_BYTES.min(planner.limits.max_output_bytes),
+    };
+    let mut original_trees = BTreeSet::new();
+    let mut b = Flat::new();
+    let mut o = Flat::new();
+    let mut t = Flat::new();
+    flatten(
+        planner,
+        base,
+        &[],
+        0,
+        &mut b,
+        &mut original_trees,
+        &mut budget,
+    )?;
+    flatten(
+        planner,
+        ours,
+        &[],
+        0,
+        &mut o,
+        &mut original_trees,
+        &mut budget,
+    )?;
+    flatten(
+        planner,
+        theirs,
+        &[],
+        0,
+        &mut t,
+        &mut original_trees,
+        &mut budget,
+    )?;
+    let left = detect_similarity(planner, &b, &o, &mut budget)?;
+    let right = detect_similarity(planner, &b, &t, &mut budget)?;
+    check_directory_rename_conflicts(planner, &b, &o, &t, &left, &right)?;
+    if left.is_empty() && right.is_empty() {
+        return planner.directory_context(Some(base), ours, theirs, &[], 0, &builtin_attrs);
+    }
+    let moves = join_similarity(planner, &b, &o, &t, &left, &right, &mut budget)?;
+    align(planner, &mut b, &moves, &Moves::new(), &mut budget)?;
+    align(planner, &mut o, &moves, &left, &mut budget)?;
+    align(planner, &mut t, &moves, &right, &mut budget)?;
+    let b = rebuild(planner, b, &original_trees, &mut budget)?;
+    let o = rebuild(planner, o, &original_trees, &mut budget)?;
+    let t = rebuild(planner, t, &original_trees, &mut budget)?;
+    let tree = planner.directory_context(Some(b), o, t, &[], 0, &builtin_attrs)?;
+    if let Some(root) = tree {
+        if planner.emitted_objects == planner.limits.max_objects {
+            return Err(PreparationError::Budget("objects"));
+        }
+        retain_candidate_objects(planner, root, retained)?;
+    }
+    planner.source.checkpoint()?;
+    Ok(tree)
+}
+
+fn detect_similarity<S: MergeObjectSource>(
+    planner: &Planner<'_, S>,
+    base: &Flat,
+    side: &Flat,
+    budget: &mut PathBudget,
+) -> Result<Moves, PreparationError> {
+    // Match Git merge-ort: empty blobs (such as .gitkeep / __init__.py) are
+    // never paired as renames during 3-way merge construction.
+    let empty_blob = git_object_id(planner.format, GitObjectKind::Blob, b"");
+    let mut deleted = Vec::new();
+    let mut added = Vec::new();
+    for (path, entry) in base {
+        planner.source.checkpoint()?;
+        if regular(entry) && entry.oid != empty_blob && !side.contains_key(path) {
+            deleted.push(SimilarityFile {
+                path: path.clone(),
+                object: entry.oid,
+            });
+        }
+    }
+    for (path, entry) in side {
+        planner.source.checkpoint()?;
+        if regular(entry) && entry.oid != empty_blob && !base.contains_key(path) {
+            added.push(SimilarityFile {
+                path: path.clone(),
+                object: entry.oid,
+            });
+        }
+    }
+    if deleted.is_empty() || added.is_empty() {
+        return Ok(Moves::new());
+    }
+
+    let limits = SimilarityRenameLimits {
+        minimum_similarity_percent: DEFAULT_SIMILARITY_THRESHOLD_PERCENT,
+        max_renames: MAX_RENAMES,
+        max_blob_bytes: planner.content_profile_limits().max_text_bytes,
+        ..SimilarityRenameLimits::default()
+    };
+    let stopped: RefCell<Option<PreparationError>> = RefCell::new(None);
+    let report = detect_similarity_renames(
+        &deleted,
+        &added,
+        limits,
+        |oid| planner.blob(*oid),
+        || {
+            let mut slot = stopped.borrow_mut();
+            if slot.is_some() {
+                return false;
+            }
+            match planner.source.checkpoint() {
+                Ok(()) => true,
+                Err(error) => {
+                    *slot = Some(PreparationError::Source(error));
+                    false
+                }
+            }
+        },
+    );
+    if let Some(error) = stopped.into_inner() {
+        return Err(error);
+    }
+    let report = match report {
+        Ok(report) => report,
+        Err(SimilarityError::Cancelled) => {
+            planner.source.checkpoint()?;
+            return Err(PreparationError::Source(super::MergeSourceError::Cancelled));
+        }
+        Err(SimilarityError::Blob(error)) => return Err(error),
+        Err(SimilarityError::BlobTooLarge { .. }) => {
+            return Err(PreparationError::Budget("rename blob bytes"));
+        }
+        Err(SimilarityError::InvalidThreshold { .. }) => {
+            return Err(PreparationError::InvalidLimits);
+        }
+    };
+    if let Some(bound) = report.bound_reached {
+        return Err(match bound {
+            SimilarityBoundReached::MaxRenames { .. } => PreparationError::Budget("renames"),
+            SimilarityBoundReached::MaxCandidatePairs { .. } => {
+                PreparationError::Budget("rename candidate pairs")
+            }
+            SimilarityBoundReached::MaxIndexProbes { .. } => {
+                PreparationError::Budget("rename index probes")
+            }
+        });
+    }
+    let mut moves = Moves::new();
+    for matched in report.matches {
+        planner.source.checkpoint()?;
+        budget.charge(matched.before.path.len() + matched.after.path.len())?;
+        moves.insert(matched.before.path, matched.after.path);
+    }
+    Ok(moves)
+}
+
+fn directory_is_absent(flat: &Flat, dir: &[u8]) -> bool {
+    if flat.contains_key(dir) {
+        return false;
+    }
+    let mut prefix = Vec::with_capacity(dir.len() + 1);
+    prefix.extend_from_slice(dir);
+    prefix.push(b'/');
+    !flat
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(path, _)| path.starts_with(&prefix))
+}
+
+fn check_directory_rename_conflicts<S: MergeObjectSource>(
+    planner: &Planner<'_, S>,
+    base: &Flat,
+    ours: &Flat,
+    theirs: &Flat,
+    left: &Moves,
+    right: &Moves,
+) -> Result<(), PreparationError> {
+    check_side_directory_renames(planner, base, ours, theirs, left)?;
+    check_side_directory_renames(planner, base, theirs, ours, right)?;
+    Ok(())
+}
+
+fn check_side_directory_renames<S: MergeObjectSource>(
+    planner: &Planner<'_, S>,
+    base: &Flat,
+    renamer: &Flat,
+    other: &Flat,
+    renamer_moves: &Moves,
+) -> Result<(), PreparationError> {
+    if renamer_moves.is_empty() {
+        return Ok(());
+    }
+    // Map each emptied old_dir -> { new_dir -> move count }.
+    let mut dir_votes: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, usize>> = BTreeMap::new();
+    for (from, to) in renamer_moves {
+        planner.source.checkpoint()?;
+        let mut old_dir = parent(from);
+        let mut new_dir = parent(to);
+        if !old_dir.is_empty() && old_dir != new_dir && directory_is_absent(renamer, old_dir) {
+            *dir_votes
+                .entry(old_dir.to_vec())
+                .or_default()
+                .entry(new_dir.to_vec())
+                .or_insert(0) += 1;
+        }
+        // Walk up shared trailing directory names (e.g. old/sub/a -> new/sub/a
+        // implies old -> new when old/ is completely absent in renamer).
+        while !old_dir.is_empty() && !new_dir.is_empty() && basename(old_dir) == basename(new_dir) {
+            old_dir = parent(old_dir);
+            new_dir = parent(new_dir);
+            if !old_dir.is_empty() && old_dir != new_dir && directory_is_absent(renamer, old_dir) {
+                *dir_votes
+                    .entry(old_dir.to_vec())
+                    .or_default()
+                    .entry(new_dir.to_vec())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    if dir_votes.is_empty() {
+        return Ok(());
+    }
+    // Choose a deterministic representative destination per emptied directory:
+    // highest vote count, tie-breaking by lexicographic path bytes ASC.
+    let mut renamed_dirs: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for (old_dir, targets) in dir_votes {
+        if let Some((best_new, _)) = targets
+            .into_iter()
+            .max_by(|(p1, c1), (p2, c2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
+        {
+            renamed_dirs.insert(old_dir, best_new);
+        }
+    }
+
+    for (path, entry) in other {
+        planner.source.checkpoint()?;
+        if entry.mode == 0o040000 || base.contains_key(path) {
+            continue;
+        }
+        let mut anc = parent(path);
+        while !anc.is_empty() {
+            if let Some(new_dir) = renamed_dirs.get(anc) {
+                return Err(RenameRefusal::DirectoryRenameAddedFile {
+                    old_dir: anc.to_vec(),
+                    new_dir: new_dir.clone(),
+                    added_path: path.clone(),
+                }
+                .into());
+            }
+            anc = parent(anc);
+        }
+    }
+    Ok(())
+}
+
+fn join_similarity<S: MergeObjectSource>(
+    planner: &Planner<'_, S>,
+    base: &Flat,
+    ours: &Flat,
+    theirs: &Flat,
+    left: &Moves,
+    right: &Moves,
+    budget: &mut PathBudget,
+) -> Result<Moves, PreparationError> {
+    let mut moves = Moves::new();
+    let mut destinations: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for (from, to) in left.iter().chain(right) {
+        planner.source.checkpoint()?;
+        if moves.contains_key(from) {
+            continue;
+        }
+        if moves.len() == MAX_RENAMES {
+            return Err(PreparationError::Budget("renames"));
+        }
+        if let (Some(l), Some(r)) = (left.get(from), right.get(from))
+            && l != r
+        {
+            return Err(RenameRefusal::Divergent {
+                from: from.clone(),
+                target: l.clone(),
+                source: r.clone(),
+            }
+            .into());
+        }
+        if destinations.insert(to.clone(), from.clone()).is_some() {
+            return Err(RenameRefusal::RenameOntoExisting {
+                from: from.clone(),
+                to: to.clone(),
+                occupied: to.clone(),
+            }
+            .into());
+        }
+        for (flat, detected) in [(ours, left), (theirs, right)] {
+            planner.source.checkpoint()?;
+            if !detected.contains_key(from) {
+                let Some(entry) = flat.get(from) else {
+                    return Err(RenameRefusal::RenameDelete {
+                        from: from.clone(),
+                        to: to.clone(),
+                    }
+                    .into());
+                };
+                if !regular(entry) {
+                    return Err(RenameRefusal::UnsupportedEntry { path: from.clone() }.into());
+                }
+                if flat.contains_key(to) {
+                    return Err(RenameRefusal::RenameOntoExisting {
+                        from: from.clone(),
+                        to: to.clone(),
+                        occupied: to.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        for flat in [base, ours, theirs] {
+            let mut ancestor = parent(to);
+            while !ancestor.is_empty() {
+                planner.source.checkpoint()?;
+                if flat
+                    .get(ancestor)
+                    .is_some_and(|entry| entry.mode != 0o040000)
+                {
+                    return Err(RenameRefusal::RenameOntoExisting {
+                        from: from.clone(),
+                        to: to.clone(),
+                        occupied: ancestor.to_vec(),
+                    }
+                    .into());
+                }
+                ancestor = parent(ancestor);
+            }
+        }
+        budget.charge(2 * (from.len() + to.len()))?;
+        moves.insert(from.clone(), to.clone());
+    }
+    for (to, from) in &destinations {
+        let mut ancestor = parent(to);
+        while !ancestor.is_empty() {
+            planner.source.checkpoint()?;
+            if destinations.contains_key(ancestor) {
+                return Err(RenameRefusal::RenameOntoExisting {
+                    from: from.clone(),
+                    to: to.clone(),
+                    occupied: ancestor.to_vec(),
+                }
+                .into());
+            }
+            ancestor = parent(ancestor);
+        }
+    }
+    Ok(moves)
 }
 
 /// Sequence construction retains earlier immutable candidates as parents.

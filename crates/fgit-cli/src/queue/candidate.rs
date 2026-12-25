@@ -132,6 +132,7 @@ pub(super) fn finish(
         quote(match preparation.profile {
             MergeProfile::PathMergeV1 => "path-v1",
             MergeProfile::ExactRenamesV1 => "exact-renames-v1",
+            MergeProfile::SimilarityRenamesV1 => "similarity-renames-v1",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",

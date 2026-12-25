@@ -62,6 +62,7 @@ const fn kind_name(kind: ChangeKind) -> &'static str {
         ChangeKind::Modified => "modified",
         ChangeKind::ModeChanged => "mode_changed",
         ChangeKind::TypeChanged => "type_changed",
+        ChangeKind::Renamed => "renamed",
     }
 }
 fn content(value: &ReviewContent) -> Value {
@@ -221,12 +222,38 @@ fn validate(
         let expected_kind = match (entry.before, entry.after) {
             (None, Some(_)) => ChangeKind::Added,
             (Some(_), None) => ChangeKind::Deleted,
+            (Some(a), Some(b))
+                if entry.kind == ChangeKind::Renamed
+                    && matches!(a.mode, 0o100644 | 0o100755)
+                    && matches!(b.mode, 0o100644 | 0o100755) =>
+            {
+                let Some(prev) = entry.previous_path.as_deref() else {
+                    return Err(invalid());
+                };
+                if !valid_path(prev)
+                    || prev == entry.path.as_slice()
+                    || (!query.options.paths.is_empty()
+                        && !query.options.paths.iter().any(|prefix| under(prev, prefix)))
+                    || !entry
+                        .similarity_percent
+                        .is_some_and(|score| (1..=100).contains(&score))
+                {
+                    return Err(invalid());
+                }
+                charge(&mut bytes, prev.len(), limits.max_output_bytes)?;
+                ChangeKind::Renamed
+            }
             (Some(a), Some(b)) if a.mode & 0o170000 != b.mode & 0o170000 => ChangeKind::TypeChanged,
             (Some(a), Some(b)) if a.mode != b.mode => ChangeKind::ModeChanged,
             (Some(_), Some(_)) => ChangeKind::Modified,
             _ => return Err(invalid()),
         };
-        if entry.kind != expected_kind || entry.before == entry.after {
+        if entry.kind != expected_kind
+            || (entry.kind != ChangeKind::Renamed
+                && (entry.before == entry.after
+                    || entry.previous_path.is_some()
+                    || entry.similarity_percent.is_some()))
+        {
             return Err(invalid());
         }
         let lengths = match &entry.content {
@@ -308,13 +335,21 @@ pub(super) fn render(
         .entries
         .iter()
         .map(|entry| {
-            object([
-                ("path_hex", text(hex(&entry.path))),
-                ("before", identity(entry.before)),
-                ("after", identity(entry.after)),
-                ("change", text(kind_name(entry.kind))),
-                ("content", content(&entry.content)),
-            ])
+            let mut fields = Object::new();
+            fields.insert("path_hex".into(), text(hex(&entry.path)));
+            if entry.kind == ChangeKind::Renamed {
+                if let Some(prev) = entry.previous_path.as_deref() {
+                    fields.insert("previous_path_hex".into(), text(hex(prev)));
+                }
+                if let Some(score) = entry.similarity_percent {
+                    fields.insert("similarity_percent".into(), json::number(u64::from(score)));
+                }
+            }
+            fields.insert("before".into(), identity(entry.before));
+            fields.insert("after".into(), identity(entry.after));
+            fields.insert("change".into(), text(kind_name(entry.kind)));
+            fields.insert("content".into(), content(&entry.content));
+            Value::Object(fields)
         })
         .collect();
     let Value::Object(fields) = object([

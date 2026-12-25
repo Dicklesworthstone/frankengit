@@ -118,6 +118,8 @@ impl CommitDiffOptions {
             mode: super::ComparisonMode::Direct,
             paths: self.paths.clone(),
             context_lines: self.context_lines,
+            detect_renames: !self.paths_only,
+            rename_similarity_percent: fgit_diff::DEFAULT_SIMILARITY_THRESHOLD_PERCENT,
             limits: self.limits.review,
         }
     }
@@ -191,6 +193,7 @@ pub fn compare_commit_first_parent<S: MergeObjectSource>(
         source,
         format,
         options: &review_options,
+        pending: Vec::new(),
         entries: Vec::new(),
         trees: 0,
         text_files: 0,
@@ -202,14 +205,7 @@ pub fn compare_commit_first_parent<S: MergeObjectSource>(
         total_diff_lines: 0,
     };
     walker.directory(before_tree, Some(commit_input.tree), &[], 0)?;
-    walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
-    if walker
-        .entries
-        .windows(2)
-        .any(|pair| pair[0].path == pair[1].path)
-    {
-        return Err(ReviewError::InvalidTree);
-    }
+    walker.finalize()?;
     if options.paths_only {
         debug_assert!(
             walker

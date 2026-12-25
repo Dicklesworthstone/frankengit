@@ -488,6 +488,7 @@ fn preparation_identity(
         MergeProfile::RecursivePathMergeV1 => 4,
         MergeProfile::CompactPathMergeV1 => 5,
         MergeProfile::BuiltinAttributesCompactV2 => 6,
+        MergeProfile::SimilarityRenamesV1 => 7,
     }]);
     hash.update(&(entries.len() as u64).to_be_bytes());
     for (entry, step) in entries.iter().zip(&plan.steps) {

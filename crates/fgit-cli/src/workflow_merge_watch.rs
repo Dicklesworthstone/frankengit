@@ -185,13 +185,14 @@ pub fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, String> {
         {
             "path" => MergeProfile::PathMergeV1,
             "exact-renames" => MergeProfile::ExactRenamesV1,
+            "similarity-renames-v1" => MergeProfile::SimilarityRenamesV1,
             "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
             "builtin-attributes-compact-v2" => MergeProfile::BuiltinAttributesCompactV2,
             "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
             "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
             _ => {
                 return Err(
-                "--merge-profile must be path, exact-renames, builtin-attributes-v1, builtin-attributes-compact-v2, recursive-path-merge-v1 or compact-path-merge-v1".into(),
+                "--merge-profile must be path, exact-renames, similarity-renames-v1, builtin-attributes-v1, builtin-attributes-compact-v2, recursive-path-merge-v1 or compact-path-merge-v1".into(),
             );
             }
         };

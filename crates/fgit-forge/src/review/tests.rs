@@ -389,3 +389,132 @@ fn ambiguous_or_unrelated_histories_never_choose_an_arbitrary_base() {
             .is_empty()
     );
 }
+
+#[test]
+fn review_detects_exact_and_edited_renames_with_scores_in_both_hash_domains() {
+    let base_body: Vec<u8> = (1..=20)
+        .map(|i| format!("review line {i:02}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let mut edited_body = base_body.clone();
+    edited_body.extend_from_slice(b"review line 21 added\n");
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut source = Source::default();
+        let exact_id = source.blob_id(format, b"exact rename content\n");
+        let old_id = source.blob_id(format, &base_body);
+        let new_id = source.blob_id(format, &edited_body);
+        let unrel_del = source.blob_id(format, b"totally different old content\n");
+        let unrel_add = source.blob_id(format, b"completely unrelated brand new content\n");
+        let t1 = source.tree_id(
+            format,
+            &[
+                (b"exact_old.txt", 0o100644, exact_id),
+                (b"old.rs", 0o100644, old_id),
+                (b"removed.txt", 0o100644, unrel_del),
+            ],
+        );
+        let t2 = source.tree_id(
+            format,
+            &[
+                (b"added.txt", 0o100644, unrel_add),
+                (b"exact_new.txt", 0o100644, exact_id),
+                (b"moved.rs", 0o100644, new_id),
+            ],
+        );
+        let c1 = source.commit_id(format, t1, &[], "before");
+        let c2 = source.commit_id(format, t2, &[c1], "after");
+
+        let report = compare_source(&source, format, c1, c2, &ReviewOptions::default()).unwrap();
+        assert_eq!(report.entries.len(), 4);
+
+        let exact = report
+            .entries
+            .iter()
+            .find(|e| e.path == b"exact_new.txt")
+            .unwrap();
+        assert_eq!(exact.kind, ChangeKind::Renamed);
+        assert_eq!(
+            exact.previous_path.as_deref(),
+            Some(b"exact_old.txt".as_slice())
+        );
+        assert_eq!(exact.similarity_percent, Some(100));
+        assert_eq!(exact.content, ReviewContent::Identical);
+
+        let edited = report
+            .entries
+            .iter()
+            .find(|e| e.path == b"moved.rs")
+            .unwrap();
+        assert_eq!(edited.kind, ChangeKind::Renamed);
+        assert_eq!(edited.previous_path.as_deref(), Some(b"old.rs".as_slice()));
+        let score = edited.similarity_percent.unwrap();
+        assert!((50..100).contains(&score), "expected 50..100, got {score}");
+        let ReviewContent::Text {
+            additions,
+            deletions,
+            hunks,
+            ..
+        } = &edited.content
+        else {
+            panic!("expected text hunks for edited rename");
+        };
+        assert_eq!((*additions, *deletions), (1, 0));
+        assert_eq!(apply_hunks(&base_body, hunks), edited_body);
+
+        // Unrelated files remain distinct Added and Deleted entries.
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .find(|e| e.path == b"added.txt")
+                .unwrap()
+                .kind,
+            ChangeKind::Added
+        );
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .find(|e| e.path == b"removed.txt")
+                .unwrap()
+                .kind,
+            ChangeKind::Deleted
+        );
+
+        // Disabling rename detection restores separate Added/Deleted entries.
+        let disabled = compare_source(
+            &source,
+            format,
+            c1,
+            c2,
+            &ReviewOptions {
+                detect_renames: false,
+                ..ReviewOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(disabled.entries.len(), 6);
+        assert!(
+            disabled
+                .entries
+                .iter()
+                .all(|e| e.kind != ChangeKind::Renamed)
+        );
+
+        // Invalid threshold refuses cleanly.
+        assert!(matches!(
+            compare_source(
+                &source,
+                format,
+                c1,
+                c2,
+                &ReviewOptions {
+                    rename_similarity_percent: 0,
+                    ..ReviewOptions::default()
+                },
+            ),
+            Err(ReviewError::InvalidOptions)
+        ));
+    }
+}

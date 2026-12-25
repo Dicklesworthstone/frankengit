@@ -234,3 +234,41 @@ test('candidate inspection keeps its distinct identity and empty-comparison word
   assert.match(parent.textContent, /Inspected candidate/); assert.match(parent.textContent, /commit identity is still significant/);
   assert.doesNotMatch(parent.textContent, /PR #1 changes/);
 });
+test('PR diff validates and displays renamed files with previous path and similarity score', async () => {
+  const raw = diff('sha256');
+  raw.entries = [entry('sha256', {
+    path_hex: hex('new/module.rs'),
+    previous_path_hex: hex('old/module.rs'),
+    similarity_percent: 87,
+    kind: 'renamed',
+    content: {
+      kind: 'text',
+      algorithm: 'MyersTrace',
+      additions: 1,
+      deletions: 1,
+      before_bytes: 5,
+      after_bytes: 5,
+      hunks: [{
+        old: { byte_start: 0, byte_end: 5, line_start: 0, line_count: 1 },
+        new: { byte_start: 0, byte_end: 5, line_start: 0, line_count: 1 },
+        before_hex: hex('old1\n'),
+        after_hex: hex('new1\n'),
+      }],
+    },
+  })];
+  raw.entry_count = 1;
+  const { client, selected } = await setup(() => json(raw), 'sha256');
+  const result = await client.diff(1, selected);
+  assert.equal(result.comparison.entries[0].kind, 'renamed');
+  assert.equal(result.comparison.entries[0].similarity_percent, 87);
+  const doc = await documentFixture(), parent = new Element();
+  renderPullDiff(doc, parent, result);
+  assert.match(parent.textContent, /renamed \(87%\): old\/module\.rs → new\/module\.rs/);
+  assert.match(parent.textContent, /Similarity: 87%/);
+
+  // Refusal: invalid similarity score (0) fails closed.
+  const bad = structuredClone(raw);
+  bad.entries[0].similarity_percent = 0;
+  const { client: c2, selected: s2 } = await setup(() => json(bad), 'sha256');
+  await assert.rejects(() => c2.diff(1, s2), /rename similarity percent/);
+});

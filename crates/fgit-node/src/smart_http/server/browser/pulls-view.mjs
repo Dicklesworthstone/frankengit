@@ -105,8 +105,13 @@ function renderComparison(doc, parent, comparison, kind, comments = null, budget
     : 'No changed paths in this complete selected comparison. This does not establish mergeability or approval.');
   for (const [entryIndex, entry] of comparison.entries.entries()) {
     const section = element(doc, 'section'); parent.append(section);
-    item(doc, section, 'h4', `${entry.kind}: ${displayBytes(entry.path_hex)}`);
-    item(doc, section, 'pre', `Path bytes: ${entry.path_hex}\nBefore: ${identity(entry.before)}\nAfter: ${identity(entry.after)}`);
+    if (entry.kind === 'renamed') {
+      item(doc, section, 'h4', `renamed (${entry.similarity_percent}%): ${displayBytes(entry.previous_path_hex)} → ${displayBytes(entry.path_hex)}`);
+      item(doc, section, 'pre', `Previous path bytes: ${entry.previous_path_hex}\nPath bytes: ${entry.path_hex}\nSimilarity: ${entry.similarity_percent}%\nBefore: ${identity(entry.before)}\nAfter: ${identity(entry.after)}`);
+    } else {
+      item(doc, section, 'h4', `${entry.kind}: ${displayBytes(entry.path_hex)}`);
+      item(doc, section, 'pre', `Path bytes: ${entry.path_hex}\nBefore: ${identity(entry.before)}\nAfter: ${identity(entry.after)}`);
+    }
     const content = entry.content;
     if (content.type !== 'text') {
       item(doc, section, 'p', content.type === 'binary' ? `Binary change: ${content.before_bytes} → ${content.after_bytes} bytes; bodies omitted.`

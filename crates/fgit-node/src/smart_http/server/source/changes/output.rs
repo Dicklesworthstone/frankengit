@@ -362,11 +362,32 @@ pub(super) fn inspection(
             ChangeKind::Modified => "modified",
             ChangeKind::ModeChanged => "mode_changed",
             ChangeKind::TypeChanged => "type_changed",
+            ChangeKind::Renamed => "renamed",
+        };
+        let rename_extra = if row.kind == ChangeKind::Renamed {
+            let Some(prev) = row.previous_path.as_deref() else {
+                return Err(ApiError::unavailable());
+            };
+            let Some(score) = row
+                .similarity_percent
+                .filter(|score| (1..=100).contains(score))
+            else {
+                return Err(ApiError::unavailable());
+            };
+            if prev.is_empty() || prev.len() > 4096 || prev == row.path.as_slice() {
+                return Err(ApiError::unavailable());
+            }
+            format!(
+                ",\"previous_path_hex\":{},\"similarity_percent\":{score}",
+                quote(&hex(prev))
+            )
+        } else {
+            String::new()
         };
         append(
             &mut out,
             &format!(
-                "{}{{\"path_hex\":{},\"kind\":{},\"before\":{},\"after\":{},\"content\":",
+                "{}{{\"path_hex\":{},\"kind\":{}{rename_extra},\"before\":{},\"after\":{},\"content\":",
                 if index == 0 { "" } else { "," },
                 quote(&hex(&row.path)),
                 quote(kind),

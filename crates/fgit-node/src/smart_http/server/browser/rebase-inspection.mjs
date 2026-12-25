@@ -47,10 +47,18 @@ function comparison(reply, expected, budget, check) {
     if (r.path_hex <= previous) fail('Diff paths are duplicate or unordered.'); previous = r.path_hex;
     charge(budget, 'bytes', r.path_hex.length / 2, INSPECT_OPTIONS.max_output_bytes);
     const a = entry(r.before, scope.format), b = entry(r.after, scope.format);
-    const kind = !a && b ? 'added' : a && !b ? 'deleted' : a && b
+    const regularFile = side => side !== null && ['100644', '100755'].includes(side.mode);
+    const kind = r.kind === 'renamed' && regularFile(a) && regularFile(b) ? 'renamed'
+      : !a && b ? 'added' : a && !b ? 'deleted' : a && b
       ? (Number.parseInt(a.mode, 8) & 0o170000) !== (Number.parseInt(b.mode, 8) & 0o170000) ? 'type_changed'
         : a.mode !== b.mode ? 'mode_changed' : a.object_id !== b.object_id ? 'modified' : null : null;
     if (r.kind !== kind || kind === null) fail('Diff entry contradicts its identities or mode.');
+    if (kind === 'renamed') {
+      sourcePath(r.previous_path_hex);
+      if (r.previous_path_hex === r.path_hex) fail('Rename previous path must differ from path.');
+      integer(r.similarity_percent, 'rename similarity percent', 1, 100);
+      charge(budget, 'bytes', r.previous_path_hex.length / 2, INSPECT_OPTIONS.max_output_bytes);
+    }
     const content = record(r.content), blob = e => e && ['100644', '100755', '120000'].includes(e.mode);
     if (content.kind === 'identical') {
       keys(content, ['kind']);

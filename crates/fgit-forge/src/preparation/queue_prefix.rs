@@ -198,6 +198,16 @@ pub fn prepare_queue_prefix<S: MergeObjectSource>(
                 let retained = planner.objects.keys().copied().collect();
                 renames::merge_retaining(&mut planner, base_tree, our_tree, their_tree, &retained)?
             }
+            MergeProfile::SimilarityRenamesV1 => {
+                let retained = planner.objects.keys().copied().collect();
+                renames::merge_similarity_retaining(
+                    &mut planner,
+                    base_tree,
+                    our_tree,
+                    their_tree,
+                    &retained,
+                )?
+            }
             MergeProfile::BuiltinAttributesV1 | MergeProfile::BuiltinAttributesCompactV2 => planner
                 .directory_context(Some(base_tree), our_tree, their_tree, &[], 0, &attributes)?,
         };

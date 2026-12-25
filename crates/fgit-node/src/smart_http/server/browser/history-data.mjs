@@ -393,12 +393,26 @@ export function comparisonPage(reply, selection, query, check = () => {}) {
   const charge = amount => { payload += amount; if (payload > COMPARISON_LIMITS.max_output_bytes) fail('Comparison payload limit exceeded.'); };
   const entries = [];
   for (const entry of reply.entries) {
-    check(); comparisonFields(entry, ['path_hex', 'kind', 'before', 'after', 'content']); bytePath(entry.path_hex);
+    check();
+    const isRenamed = entry?.kind === 'renamed';
+    comparisonFields(entry, isRenamed
+      ? ['path_hex', 'previous_path_hex', 'similarity_percent', 'kind', 'before', 'after', 'content']
+      : ['path_hex', 'kind', 'before', 'after', 'content']);
+    bytePath(entry.path_hex);
     if (entry.path_hex <= previous || (query.path_prefixes_hex.length && !query.path_prefixes_hex.some(prefix =>
       entry.path_hex === prefix || entry.path_hex.startsWith(`${prefix}2f`)))) fail('Comparison path order or filter changed.');
     previous = entry.path_hex; charge(entry.path_hex.length / 2);
+    if (isRenamed) {
+      bytePath(entry.previous_path_hex);
+      if (entry.previous_path_hex === entry.path_hex || (query.path_prefixes_hex.length && !query.path_prefixes_hex.some(prefix =>
+        entry.previous_path_hex === prefix || entry.previous_path_hex.startsWith(`${prefix}2f`)))) fail('Rename previous path order or filter changed.');
+      integer(entry.similarity_percent, 'rename similarity percent', 1, 100);
+      charge(entry.previous_path_hex.length / 2);
+    }
     const a = comparisonIdentity(entry.before, algorithm), b = comparisonIdentity(entry.after, algorithm);
-    const kind = a === null && b !== null ? 'added' : a !== null && b === null ? 'deleted' : a && b
+    const regularFile = side => side !== null && ['100644', '100755'].includes(side.mode);
+    const kind = isRenamed && regularFile(a) && regularFile(b) ? 'renamed'
+      : a === null && b !== null ? 'added' : a !== null && b === null ? 'deleted' : a && b
       ? (Number.parseInt(a.mode, 8) & 0o170000) !== (Number.parseInt(b.mode, 8) & 0o170000) ? 'type_changed'
         : a.mode !== b.mode ? 'mode_changed' : a.object_id !== b.object_id ? 'modified' : null : null;
     if (kind === null || entry.kind !== kind) fail('Comparison change kind contradicts entry identities.');

@@ -186,6 +186,7 @@ impl PullRequestMergeWatchConfig {
         match self.profile() {
             MergeProfile::PathMergeV1 => "path",
             MergeProfile::ExactRenamesV1 => "exact-renames",
+            MergeProfile::SimilarityRenamesV1 => "similarity-renames-v1",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",

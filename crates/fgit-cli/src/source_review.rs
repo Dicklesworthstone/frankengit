@@ -35,7 +35,8 @@ Branch diff defaults to direct; PR diff defaults to unique merge-base versus rec
 PR tips do not float when branches move. All ranges are half-open bytes and zero-based lines.
 JSON carries exact hunk bytes as hex, plus text only when valid UTF-8. Binary changes and
 submodules are explicit identity records. Directories are entries, not regular-file counts.
-No rename guesses, attribute/textconv drivers, external Git, approval or mutation occurs.
+Regular-file renames are paired by exact prefix-filtered similarity with score and previous path.
+No attribute/textconv drivers, external Git, approval or mutation occurs.
 Exit 0 means a complete selected-scope report; exit 2 means no successful review returned.";
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 
@@ -342,8 +343,19 @@ pub fn render_entry(entry: &ReviewedEntry) -> String {
             )
         }
     };
+    let rename_fields = if entry.kind == fgit_forge::review::ChangeKind::Renamed {
+        let prev = entry.previous_path.as_deref().unwrap_or(&[]);
+        let score = entry.similarity_percent.unwrap_or(0);
+        format!(
+            ",\"previous_path_hex\":{},\"previous_path_text\":{},\"similarity_percent\":{score}",
+            quote(&hex(prev)),
+            text(prev),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"path_hex\":{},\"path_text\":{},\"change\":{},\"before\":{},\"after\":{},\"content\":{content}}}",
+        "{{\"path_hex\":{},\"path_text\":{},\"change\":{}{rename_fields},\"before\":{},\"after\":{},\"content\":{content}}}",
         quote(&hex(&entry.path)),
         text(&entry.path),
         quote(&format!("{:?}", entry.kind)),

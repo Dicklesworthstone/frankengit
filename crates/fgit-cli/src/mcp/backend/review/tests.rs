@@ -324,12 +324,14 @@ fn binary_mode_only_and_gitlink_changes_are_explicit_not_empty_text() {
     report.comparison.entries = vec![
         ReviewedEntry {
             path: b"a".to_vec(),
+            previous_path: None,
             before: Some(file),
             after: Some(EntryIdentity {
                 oid: oid(format, 6),
                 ..file
             }),
             kind: ChangeKind::Modified,
+            similarity_percent: None,
             content: ReviewContent::Binary {
                 before_bytes: 10,
                 after_bytes: 12,
@@ -337,22 +339,26 @@ fn binary_mode_only_and_gitlink_changes_are_explicit_not_empty_text() {
         },
         ReviewedEntry {
             path: b"b".to_vec(),
+            previous_path: None,
             before: Some(file),
             after: Some(EntryIdentity {
                 mode: 0o100755,
                 ..file
             }),
             kind: ChangeKind::ModeChanged,
+            similarity_percent: None,
             content: ReviewContent::Identical,
         },
         ReviewedEntry {
             path: b"c".to_vec(),
+            previous_path: None,
             before: None,
             after: Some(EntryIdentity {
                 mode: 0o160000,
                 oid: oid(format, 7),
             }),
             kind: ChangeKind::Added,
+            similarity_percent: None,
             content: ReviewContent::ObjectOnly,
         },
     ];

@@ -151,12 +151,41 @@ fn validate_entries(
         let kind = match (entry.before, entry.after) {
             (None, Some(_)) => ChangeKind::Added,
             (Some(_), None) => ChangeKind::Deleted,
+            (Some(a), Some(b))
+                if entry.kind == ChangeKind::Renamed
+                    && matches!(a.mode, 0o100644 | 0o100755)
+                    && matches!(b.mode, 0o100644 | 0o100755) =>
+            {
+                let Some(prev) = entry.previous_path.as_deref() else {
+                    return Err(ApiError::unavailable());
+                };
+                if prev.is_empty()
+                    || prev.len() > 4096
+                    || prev.contains(&0)
+                    || prev == entry.path.as_slice()
+                    || prev
+                        .split(|b| *b == b'/')
+                        .any(|part| part.is_empty() || part == b"." || part == b"..")
+                    || (!options.paths.is_empty()
+                        && !options.paths.iter().any(|prefix| under(prev, prefix)))
+                    || !entry
+                        .similarity_percent
+                        .is_some_and(|score| (1..=100).contains(&score))
+                {
+                    return Err(ApiError::unavailable());
+                }
+                count(&mut payload, prev.len(), options.limits.max_output_bytes)?;
+                ChangeKind::Renamed
+            }
             (Some(a), Some(b)) if a.mode & 0o170000 != b.mode & 0o170000 => ChangeKind::TypeChanged,
             (Some(a), Some(b)) if a.mode != b.mode => ChangeKind::ModeChanged,
             (Some(a), Some(b)) if a.oid != b.oid => ChangeKind::Modified,
             _ => return Err(ApiError::unavailable()),
         };
-        if entry.kind != kind {
+        if entry.kind != kind
+            || (entry.kind != ChangeKind::Renamed
+                && (entry.previous_path.is_some() || entry.similarity_percent.is_some()))
+        {
             return Err(ApiError::unavailable());
         }
         match &entry.content {
@@ -254,10 +283,25 @@ fn render_entry(
         ChangeKind::Modified => "modified",
         ChangeKind::ModeChanged => "mode_changed",
         ChangeKind::TypeChanged => "type_changed",
+        ChangeKind::Renamed => "renamed",
     };
     out.append("{\"path_hex\":")?;
     out.hex(&entry.path, live)?;
-    out.append(&format!(",\"kind\":{},\"before\":", quote(kind)))?;
+    out.append(&format!(",\"kind\":{}", quote(kind)))?;
+    if entry.kind == ChangeKind::Renamed {
+        let prev = entry
+            .previous_path
+            .as_deref()
+            .ok_or_else(ApiError::unavailable)?;
+        let score = entry
+            .similarity_percent
+            .filter(|score| (1..=100).contains(score))
+            .ok_or_else(ApiError::unavailable)?;
+        out.append(",\"previous_path_hex\":")?;
+        out.hex(prev, live)?;
+        out.append(&format!(",\"similarity_percent\":{score}"))?;
+    }
+    out.append(",\"before\":")?;
     entry_identity(out, entry.before)?;
     out.append(",\"after\":")?;
     entry_identity(out, entry.after)?;
@@ -507,12 +551,14 @@ mod tests {
         let id = GitOid::from_hex(format, &"a".repeat(40)).unwrap();
         let mut entry = ReviewedEntry {
             path: b"dir".to_vec(),
+            previous_path: None,
             before: None,
             after: Some(EntryIdentity {
                 mode: 0o040000,
                 oid: id,
             }),
             kind: ChangeKind::Added,
+            similarity_percent: None,
             content: ReviewContent::ObjectOnly,
         };
         let mut options = ReviewOptions::default();
@@ -536,5 +582,40 @@ mod tests {
             .is_err()
         );
         assert!(validate_entries(&[entry], &options, format, &mut || false).is_err());
+    }
+    #[test]
+    fn renamed_entries_validate_previous_path_and_similarity_score() {
+        let format = GitHashAlgorithm::Sha1;
+        let id = GitOid::from_hex(format, &"b".repeat(40)).unwrap();
+        let renamed = ReviewedEntry {
+            path: b"new/file.rs".to_vec(),
+            previous_path: Some(b"old/file.rs".to_vec()),
+            before: Some(EntryIdentity {
+                mode: 0o100644,
+                oid: id,
+            }),
+            after: Some(EntryIdentity {
+                mode: 0o100644,
+                oid: id,
+            }),
+            kind: ChangeKind::Renamed,
+            similarity_percent: Some(100),
+            content: ReviewContent::Identical,
+        };
+        let options = ReviewOptions::default();
+        validate_entries(&[renamed.clone()], &options, format, &mut || true).unwrap();
+        let mut out = Output::new(4096);
+        render_entry(&mut out, &renamed, &mut || true).unwrap();
+        assert!(out.body.contains("\"kind\":\"renamed\""));
+        assert!(
+            out.body
+                .contains("\"previous_path_hex\":\"6f6c642f66696c652e7273\"")
+        );
+        assert!(out.body.contains("\"similarity_percent\":100"));
+
+        // Refusal: missing score or out-of-range score fails closed.
+        let mut bad = renamed;
+        bad.similarity_percent = Some(0);
+        assert!(validate_entries(&[bad], &options, format, &mut || true).is_err());
     }
 }

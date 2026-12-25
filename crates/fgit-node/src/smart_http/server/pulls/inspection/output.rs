@@ -119,10 +119,25 @@ fn entry<C: FnMut() -> bool>(out: &mut Json<'_, C>, value: &ReviewedEntry) -> Re
         ChangeKind::Modified => "modified",
         ChangeKind::ModeChanged => "mode_changed",
         ChangeKind::TypeChanged => "type_changed",
+        ChangeKind::Renamed => "renamed",
     };
+    out.put(&format!(",\"kind\":{}", quote(kind)))?;
+    if value.kind == ChangeKind::Renamed {
+        let Some(previous) = value.previous_path.as_deref() else {
+            return Err(ApiError::unavailable());
+        };
+        let Some(score) = value.similarity_percent.filter(|s| (1..=100).contains(s)) else {
+            return Err(ApiError::unavailable());
+        };
+        if previous.is_empty() || previous.len() > 4096 || previous == value.path.as_slice() {
+            return Err(ApiError::unavailable());
+        }
+        out.put(",\"previous_path_hex\":")?;
+        out.hex(previous)?;
+        out.put(&format!(",\"similarity_percent\":{score}"))?;
+    }
     out.put(&format!(
-        ",\"kind\":{},\"before\":{},\"after\":{},\"content\":",
-        quote(kind),
+        ",\"before\":{},\"after\":{},\"content\":",
         id(value.before),
         id(value.after)
     ))?;
@@ -326,9 +341,11 @@ mod tests {
                 &mut out,
                 &ReviewedEntry {
                     path: b"x\xff".to_vec(),
+                    previous_path: None,
                     before: None,
                     after: None,
                     kind: ChangeKind::Modified,
+                    similarity_percent: None,
                     content,
                 },
             )

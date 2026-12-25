@@ -71,6 +71,10 @@ pub enum MergeProfile {
     /// Unique content-identical regular-file moves, including cross-directory
     /// moves. No similarity scores, copy detection or directory-rename inference.
     ExactRenamesV1,
+    /// Exact, basename, and prefix-filtered content-similarity renames (50%
+    /// threshold, Git 64-byte line chunks) paired with built-in `.gitattributes`
+    /// rules, V2 compact-trimmed limits, and typed directory-rename conflicts.
+    SimilarityRenamesV1,
     /// Exact-path merges using stable, repository-owned attribute rules and
     /// built-in text/binary decisions. Never runs filters or external drivers.
     /// Keeps its original 1 MiB / 16,384-line / full-width Myers limits so
@@ -100,6 +104,7 @@ impl MergeProfile {
             Self::BuiltinAttributesV1 => "builtin-attributes-v1",
             Self::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
             Self::ExactRenamesV1 => "exact-renames-v1",
+            Self::SimilarityRenamesV1 => "similarity-renames-v1",
             Self::RecursivePathMergeV1 => "recursive-path-merge-v1",
             Self::CompactPathMergeV1 => "compact-path-merge-v1",
         }
@@ -123,6 +128,7 @@ impl MergeProfile {
             Some("builtin-attributes-v1") => Some(Self::BuiltinAttributesV1),
             Some("builtin-attributes-compact-v2") => Some(Self::BuiltinAttributesCompactV2),
             Some("exact-renames-v1") => Some(Self::ExactRenamesV1),
+            Some("similarity-renames-v1") => Some(Self::SimilarityRenamesV1),
             Some("recursive-path-merge-v1") => Some(Self::RecursivePathMergeV1),
             Some("compact-path-merge-v1") => Some(Self::CompactPathMergeV1),
             Some(_) => None,
@@ -547,6 +553,64 @@ impl std::fmt::Display for PreparationError {
         if let Some(detail) = self.resource_limit_detail() {
             return write!(f, "native merge preparation refused: {detail}");
         }
+        if let Self::Rename(refusal) = self {
+            return match refusal {
+                renames::RenameRefusal::AmbiguousIdentity { side, oid } => write!(
+                    f,
+                    "native merge preparation refused: ambiguous exact rename identity on {side:?} for object {oid}"
+                ),
+                renames::RenameRefusal::Divergent {
+                    from,
+                    target,
+                    source,
+                } => write!(
+                    f,
+                    "native merge preparation refused: divergent rename conflict from '{}' to target '{}' and source '{}'",
+                    format_display_path(from),
+                    format_display_path(target),
+                    format_display_path(source),
+                ),
+                renames::RenameRefusal::RenameDelete { from, to } => write!(
+                    f,
+                    "native merge preparation refused: rename/delete conflict between '{}' and '{}'",
+                    format_display_path(from),
+                    format_display_path(to),
+                ),
+                renames::RenameRefusal::DestinationOccupied { path } => write!(
+                    f,
+                    "native merge preparation refused: rename destination '{}' is already occupied",
+                    format_display_path(path),
+                ),
+                renames::RenameRefusal::RenameOntoExisting { from, to, occupied } => write!(
+                    f,
+                    "native merge preparation refused: rename/add conflict moving '{}' onto existing path '{}' (occupied at '{}')",
+                    format_display_path(from),
+                    format_display_path(to),
+                    format_display_path(occupied),
+                ),
+                renames::RenameRefusal::DirectoryRenameAddedFile {
+                    old_dir,
+                    new_dir,
+                    added_path,
+                } => write!(
+                    f,
+                    "native merge preparation refused: directory rename conflict ('{}' moved to '{}') with file '{}' added under the old directory",
+                    format_display_path(old_dir),
+                    format_display_path(new_dir),
+                    format_display_path(added_path),
+                ),
+                renames::RenameRefusal::UnsupportedEntry { path } => write!(
+                    f,
+                    "native merge preparation refused: unsupported non-regular entry at rename path '{}'",
+                    format_display_path(path),
+                ),
+                renames::RenameRefusal::AttributesRequireDriver { path } => write!(
+                    f,
+                    "native merge preparation refused: attribute context at '{}' requires an explicit driver",
+                    format_display_path(path),
+                ),
+            };
+        }
         if let Self::Content { path, error } = self {
             return write!(
                 f,
@@ -806,6 +870,9 @@ pub fn prepare_merge_with_options<S: MergeObjectSource>(
         MergeProfile::ExactRenamesV1 => {
             renames::merge(&mut planner, base_tree, our_tree, their_tree)?
         }
+        MergeProfile::SimilarityRenamesV1 => {
+            renames::merge_similarity(&mut planner, base_tree, our_tree, their_tree)?
+        }
         MergeProfile::BuiltinAttributesV1 | MergeProfile::BuiltinAttributesCompactV2 => planner
             .directory_context(
                 Some(base_tree),
@@ -977,16 +1044,18 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
 
     const fn content_profile_limits(&self) -> ContentProfileLimits {
         match self.profile {
-            MergeProfile::BuiltinAttributesCompactV2 => ContentProfileLimits {
-                diff_profile: DiffProfile::MyersCompactTrimmed,
-                max_text_bytes: self.limits.max_text_bytes,
-                max_units: V2_MAX_DIFF_UNITS,
-                max_work: V2_MAX_DIFF_WORK,
-                max_trace_cells: V2_MAX_TRACE_CELLS,
-                max_hunks: V2_MAX_HUNKS,
-                max_work_steps: V2_MAX_WORK_STEPS,
-                compact_trace: true,
-            },
+            MergeProfile::BuiltinAttributesCompactV2 | MergeProfile::SimilarityRenamesV1 => {
+                ContentProfileLimits {
+                    diff_profile: DiffProfile::MyersCompactTrimmed,
+                    max_text_bytes: self.limits.max_text_bytes,
+                    max_units: V2_MAX_DIFF_UNITS,
+                    max_work: V2_MAX_DIFF_WORK,
+                    max_trace_cells: V2_MAX_TRACE_CELLS,
+                    max_hunks: V2_MAX_HUNKS,
+                    max_work_steps: V2_MAX_WORK_STEPS,
+                    compact_trace: true,
+                }
+            }
             MergeProfile::CompactPathMergeV1 => ContentProfileLimits {
                 diff_profile: DiffProfile::MyersCompact,
                 max_text_bytes: if self.limits.max_text_bytes < LEGACY_MAX_TEXT_BYTES {

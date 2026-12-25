@@ -126,6 +126,7 @@ pub(super) fn properties(operation: &str) -> Object {
                 Value::Array(vec![
                     text("path-merge-v1"),
                     text("exact-renames-v1"),
+                    text("similarity-renames-v1"),
                     text("builtin-attributes-v1"),
                     text("builtin-attributes-compact-v2"),
                     text("recursive-path-merge-v1"),

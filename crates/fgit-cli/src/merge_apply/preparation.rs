@@ -18,7 +18,7 @@ use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
 
 use super::super::publication_support::{quote, set_once};
 
-pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local [--profile path-v1|exact-renames-v1|builtin-attributes-v1|builtin-attributes-compact-v2|recursive-path-merge-v1|compact-path-merge-v1] --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
+pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local [--profile path-v1|exact-renames-v1|similarity-renames-v1|builtin-attributes-v1|builtin-attributes-compact-v2|recursive-path-merge-v1|compact-path-merge-v1] --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct Options {
@@ -223,6 +223,7 @@ const fn profile_name(profile: MergeProfile) -> &'static str {
     match profile {
         MergeProfile::PathMergeV1 => "path-v1",
         MergeProfile::ExactRenamesV1 => "exact-renames-v1",
+        MergeProfile::SimilarityRenamesV1 => "similarity-renames-v1",
         MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
         MergeProfile::BuiltinAttributesCompactV2 => "builtin-attributes-compact-v2",
         MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
@@ -308,12 +309,13 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     match value.as_str() {
                         "path-v1" => MergeProfile::PathMergeV1,
                         "exact-renames-v1" => MergeProfile::ExactRenamesV1,
+                        "similarity-renames-v1" => MergeProfile::SimilarityRenamesV1,
                         "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
                         "builtin-attributes-compact-v2" => MergeProfile::BuiltinAttributesCompactV2,
                         "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
                         "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
                         _ => return Err(
-                            "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1, builtin-attributes-compact-v2, recursive-path-merge-v1 or compact-path-merge-v1"
+                            "--profile must be path-v1, exact-renames-v1, similarity-renames-v1, builtin-attributes-v1, builtin-attributes-compact-v2, recursive-path-merge-v1 or compact-path-merge-v1"
                                 .to_owned(),
                         ),
                     };
