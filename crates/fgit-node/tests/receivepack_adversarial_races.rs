@@ -25,7 +25,8 @@ use fgit_crypto::{GitObjectFormat, GitObjectKind, git_object_id, sha1_digest, sh
 use fgit_git_object::ParseLimits;
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
+    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RefusalCode, RepositoryId,
+    TenantId,
 };
 use fgit_wire::receive::{ReceiveCommandStatus, ReceiveContext, ReceiveLimits, SignedPushProfile};
 use fgit_wire::{Capabilities, Packet, WireLimits, encode_packets};
@@ -244,6 +245,39 @@ fn push_commit_pack(
         .expect("non-delete pack reaches durable admission")
 }
 
+fn assert_typed_race_loser(loser: &AdmissionResult, label: &str) {
+    match loser.commands[0].terminal.outcome {
+        DecisionOutcome::Refused {
+            code: RefusalCode::ExpectedOldRefMismatch,
+            ..
+        } => {
+            assert_eq!(
+                loser.command_statuses(),
+                vec![ReceiveCommandStatus::Rejected {
+                    message: b"stale info".to_vec(),
+                }],
+                "{label}: ExpectedOldRefMismatch loser must report `stale info` on wire"
+            );
+        }
+        DecisionOutcome::Refused {
+            code: RefusalCode::AuthorityReceiptStale,
+            ..
+        } => {
+            assert_eq!(
+                loser.command_statuses(),
+                vec![ReceiveCommandStatus::Rejected {
+                    message: b"admission refused".to_vec(),
+                }],
+                "{label}: AuthorityReceiptStale basis-bound loser must report `admission refused` on wire"
+            );
+        }
+        ref other => panic!(
+            "{label}: expected typed ExpectedOldRefMismatch or AuthorityReceiptStale refusal, got {other:?} (wire={:?})",
+            loser.command_statuses()
+        ),
+    }
+}
+
 fn init_serving_node(
     scratch: &ScratchDir,
     name: &str,
@@ -371,10 +405,10 @@ fn seeded_concurrent_non_delete_update_races_yield_one_winner_and_typed_loser_in
                 res_b.commands[0].terminal.outcome
             );
 
-            let (winner, winner_fix, loser) = if a_won {
-                (&res_a, &fix_a, &res_b)
+            let (winner, winner_fix, loser, loser_fix) = if a_won {
+                (&res_a, &fix_a, &res_b, &fix_b)
             } else {
-                (&res_b, &fix_b, &res_a)
+                (&res_b, &fix_b, &res_a, &fix_a)
             };
 
             assert_eq!(
@@ -382,20 +416,7 @@ fn seeded_concurrent_non_delete_update_races_yield_one_winner_and_typed_loser_in
                 vec![ReceiveCommandStatus::Ok],
                 "seed={seed:#x}: winner must report Accepted on wire"
             );
-            assert_eq!(
-                loser.command_statuses(),
-                vec![ReceiveCommandStatus::Rejected {
-                    message: b"stale info".to_vec(),
-                }],
-                "seed={seed:#x}: loser must report typed stale-info rejection on wire"
-            );
-            assert!(
-                matches!(
-                    loser.commands[0].terminal.outcome,
-                    DecisionOutcome::Refused { .. }
-                ),
-                "seed={seed:#x}: loser must record a typed Refused terminal"
-            );
+            assert_typed_race_loser(loser, &format!("seed={seed:#x} ({})", algorithm.as_str()));
 
             // Both transactions resolve unambiguously (zero stuck intermediates).
             for tx_id in [winner.session.tx_ids[0], loser.session.tx_ids[0]] {
@@ -427,6 +448,9 @@ fn seeded_concurrent_non_delete_update_races_yield_one_winner_and_typed_loser_in
             assert!(admitted_objects.contains(&winner_fix.commit_oid));
             assert!(admitted_objects.contains(&winner_fix.tree_oid));
             assert!(admitted_objects.contains(&winner_fix.blob_oid));
+            assert!(!admitted_objects.contains(&loser_fix.commit_oid));
+            assert!(!admitted_objects.contains(&loser_fix.tree_oid));
+            assert!(!admitted_objects.contains(&loser_fix.blob_oid));
             reopened.shutdown().expect("shutdown reopened node");
         }
     }
@@ -497,15 +521,9 @@ fn seeded_three_way_non_delete_branch_creation_race_yields_one_winner_and_two_lo
                     assert_eq!(res.command_statuses(), vec![ReceiveCommandStatus::Ok]);
                     winners.push(fixtures[idx].commit_oid);
                 } else {
-                    assert!(matches!(
-                        res.commands[0].terminal.outcome,
-                        DecisionOutcome::Refused { .. }
-                    ));
-                    assert_eq!(
-                        res.command_statuses(),
-                        vec![ReceiveCommandStatus::Rejected {
-                            message: b"stale info".to_vec(),
-                        }]
+                    assert_typed_race_loser(
+                        res,
+                        &format!("seed={seed:#x} ({}) contender={idx}", algorithm.as_str()),
                     );
                     losers += 1;
                 }
