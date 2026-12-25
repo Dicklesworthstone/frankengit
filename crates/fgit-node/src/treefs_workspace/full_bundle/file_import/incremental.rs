@@ -419,7 +419,7 @@ impl OneNode {
             }
         };
         let mut captured = plan.take_received_pack();
-        let staging = ReceiveStaging::default();
+        let staging = ReceiveStaging::rereading(self.max_object_bytes);
         let prepared = (|| {
             checkpoint(live)?;
             if plan.header().raw_bytes() != header.raw_bytes() {

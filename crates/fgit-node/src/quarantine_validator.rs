@@ -1271,13 +1271,18 @@ impl StagingBatch {
     /// Choose the representation before staging. Batches outside the
     /// narrower Tier 0 limits keep the existing loose receive envelope.
     fn fits_segment(&self) -> bool {
-        (SEGMENT_BATCH_MIN_OBJECTS..=BATCH_SEGMENT_MAX_RECORDS).contains(&self.objects.len())
-            && self.bytes as u64 <= BATCH_SEGMENT_MAX_PAYLOAD_BYTES
-            && self
-                .objects
-                .iter()
-                .all(|object| object.payload().len() <= BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES)
+        fits_segment(&self.objects, self.bytes)
     }
+}
+
+/// Whether `objects`, holding `bytes` of payload together, can be staged as one
+/// segment file: enough of them to be worth it, and within the segment limits.
+pub fn fits_segment(objects: &[FabricObject], bytes: usize) -> bool {
+    (SEGMENT_BATCH_MIN_OBJECTS..=BATCH_SEGMENT_MAX_RECORDS).contains(&objects.len())
+        && bytes as u64 <= BATCH_SEGMENT_MAX_PAYLOAD_BYTES
+        && objects
+            .iter()
+            .all(|object| object.payload().len() <= BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES)
 }
 
 /// One placement refusal vocabulary for single and batched staging.

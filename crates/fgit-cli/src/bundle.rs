@@ -13,6 +13,7 @@ use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
 const USAGE: &str =
@@ -155,6 +156,38 @@ pub fn run_serve_atp(args: &[String]) -> Result<u8, String> {
 
 pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
     atp::run_fetch_atp(args)
+}
+
+/// How often a bundle command asks whether a termination signal has arrived.
+const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// The answer to "may this command go on?" for the long bundle commands.
+///
+/// Inflate asks before every decode step, tens of millions of times for an
+/// ordinary repository, and every look at the signals registers and removes a
+/// waiter. Asking each time made a file-backed import more than ten times
+/// slower than the same import from memory. The deadline is therefore checked
+/// at every call and the signals at most once per [`SIGNAL_POLL_INTERVAL`].
+/// The first call always looks at them. Once stopped, it stays stopped.
+fn command_live(
+    mut signal_requested: impl FnMut() -> bool,
+    started: Instant,
+    timeout: Duration,
+) -> impl FnMut() -> bool {
+    let mut stopped = false;
+    let mut next_signal_poll = started;
+    move || {
+        if stopped {
+            return false;
+        }
+        let now = Instant::now();
+        stopped = now.duration_since(started) >= timeout;
+        if !stopped && now >= next_signal_poll {
+            stopped = signal_requested();
+            next_signal_poll = now + SIGNAL_POLL_INTERVAL;
+        }
+        !stopped
+    }
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {
@@ -415,6 +448,49 @@ mod tests {
         ];
         args.extend(extra.iter().map(|s| (*s).into()));
         args
+    }
+    #[test]
+    fn a_million_liveness_checks_look_at_the_signals_only_once_per_interval() {
+        let polls = std::cell::Cell::new(0_u128);
+        let started = Instant::now();
+        let mut live = command_live(
+            || {
+                polls.set(polls.get() + 1);
+                false
+            },
+            started,
+            Duration::from_secs(3600),
+        );
+        for _ in 0..1_000_000 {
+            assert!(live());
+        }
+        let intervals = started.elapsed().as_nanos() / SIGNAL_POLL_INTERVAL.as_nanos();
+        assert!(
+            (1..=intervals + 1).contains(&polls.get()),
+            "{} looks at the signals in {intervals} intervals",
+            polls.get()
+        );
+    }
+    #[test]
+    fn a_signal_or_the_deadline_stops_a_command_for_good() {
+        let requested = std::cell::Cell::new(false);
+        let mut live = command_live(
+            || requested.replace(false),
+            Instant::now(),
+            Duration::from_secs(3600),
+        );
+        assert!(live());
+        requested.set(true);
+        std::thread::sleep(SIGNAL_POLL_INTERVAL * 2);
+        assert!(!live(), "the signal is seen after one interval");
+        std::thread::sleep(SIGNAL_POLL_INTERVAL * 2);
+        assert!(!live(), "and it is not forgotten");
+        assert!(!command_live(
+            || true,
+            Instant::now(),
+            Duration::from_secs(3600)
+        )());
+        assert!(!command_live(|| false, Instant::now(), Duration::ZERO)());
     }
     #[test]
     fn explicit_credentials_and_one_exact_key_are_required_only_for_import() {

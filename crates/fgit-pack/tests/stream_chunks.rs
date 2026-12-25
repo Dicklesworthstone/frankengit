@@ -333,3 +333,43 @@ fn aggregate_blob_work_sink_and_cancellation_bounds_are_independent() {
     );
     assert_eq!(begin, 1);
 }
+
+/// The deadline of a command reads a clock and looks for signals. Asked for
+/// every Huffman bit, it cost more than the decoding (frankengit-uin3l).
+#[test]
+fn decoding_asks_the_deadline_far_less_than_once_per_bit() {
+    // Letters without repetition: Huffman codes, hardly a match, no stored block.
+    let mut state = 0x9e37_79b9_u32;
+    let body: Vec<u8> = (0..64 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b'0' + (state >> 24) as u8 % 48
+        })
+        .collect();
+    let entry = member(3, &body);
+    let bits = entry.len() * 8;
+    assert!(bits > 4 * body.len(), "the body must not collapse");
+    let bytes = pack(ObjectFormat::Sha1, &[entry]);
+    let limits = PackLimits::default();
+    let mut asked = 0_usize;
+    read_streamed_pack_chunks(
+        &mut Cursor::new(&bytes),
+        ObjectFormat::Sha1,
+        &limits,
+        body.len(),
+        &mut || {
+            asked += 1;
+            true
+        },
+        |_| Ok::<_, Infallible>(()),
+    )
+    .unwrap();
+    assert!(
+        asked < bits / 16,
+        "{asked} questions for {bits} bits of compressed input"
+    );
+    // It is still asked while one entry is being decoded, not only around it.
+    assert!(asked > bits / 256, "{asked} questions for {bits} bits");
+}

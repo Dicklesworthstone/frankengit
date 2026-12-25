@@ -238,11 +238,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
             global.min(options.query.timeout)
         });
     let started = Instant::now();
-    let mut stopped = false;
-    let mut live = || {
-        stopped |= signals.requested() || started.elapsed() >= timeout;
-        !stopped
-    };
+    let mut live = super::command_live(|| signals.requested(), started, timeout);
     if !live() {
         return Err("streaming export stopped before staging; publication_state=staged bundle_created=false".into());
     }

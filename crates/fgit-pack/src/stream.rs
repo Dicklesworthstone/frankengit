@@ -9,8 +9,9 @@ use std::fmt;
 use std::io::{self, BufRead};
 
 use fgit_crypto::{DigestHasher, Sha256Hasher};
-use fgit_deflate::{BoundedStreamProgress, CancellationProbe, Inflater};
+use fgit_deflate::{BoundedStreamProgress, Inflater};
 
+use crate::reader::DeadlineProbe;
 use crate::verify::NativeHasher;
 use crate::{
     Deadline, EntryKind, ObjectFormat, ObjectId, PackEntryHeader, PackError, PackHeader,
@@ -400,7 +401,7 @@ where
             .push_with_bounded_output(
                 &buffer[..supplied],
                 STREAM_PACK_CHUNK_BYTES,
-                &mut Probe(deadline),
+                &mut DeadlineProbe::new(deadline),
             )
             .map_err(PackError::Inflate)?;
         loop {
@@ -429,7 +430,11 @@ where
                 break;
             }
             progress = inflater
-                .push_with_bounded_output(&[], STREAM_PACK_CHUNK_BYTES, &mut Probe(deadline))
+                .push_with_bounded_output(
+                    &[],
+                    STREAM_PACK_CHUNK_BYTES,
+                    &mut DeadlineProbe::new(deadline),
+                )
                 .map_err(PackError::Inflate)?;
         }
         let consumed = if progress == BoundedStreamProgress::Finished {
@@ -484,13 +489,6 @@ fn append_output(output: &mut Vec<u8>, fresh: &[u8], declared: usize) -> Result<
     }
     output.extend_from_slice(fresh);
     Ok(())
-}
-
-struct Probe<'a, D>(&'a mut D);
-impl<D: Deadline> CancellationProbe for Probe<'_, D> {
-    fn is_cancelled(&mut self) -> bool {
-        !self.0.checkpoint()
-    }
 }
 
 struct Input<'a, R: ?Sized> {

@@ -52,6 +52,8 @@ pub const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
 #[derive(Default)]
 pub struct ReceiveStaging {
     state: Mutex<State>,
+    /// Set by [`Self::rereading`]: the largest payload a batch may hold.
+    reread_within: Option<u64>,
 }
 
 #[derive(Default)]
@@ -108,6 +110,35 @@ impl std::fmt::Debug for ReceiveStaging {
 }
 
 impl ReceiveStaging {
+    /// An owner that reads every synced batch and segment back, and checks it
+    /// against its original commitments, before it links it. Streamed blobs
+    /// always get this check; a file-backed import groups its small blobs and
+    /// must not lose it for them (frankengit-uin3l).
+    pub(crate) fn rereading(maximum_payload_bytes: u64) -> Self {
+        Self {
+            state: Mutex::default(),
+            reread_within: Some(maximum_payload_bytes),
+        }
+    }
+
+    fn reread(
+        &self,
+        fabric: &LocalFilesystemFabric,
+        batch: &SyncedBatch,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StoreRefusal> {
+        let Some(maximum) = self.reread_within else {
+            return Ok(());
+        };
+        for identity in batch.identities() {
+            if !live() {
+                return Err(StoreRefusal::RuntimeCheckpointRejected);
+            }
+            batch.read_object_bounded(fabric, *identity, maximum)?;
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| {
             let mut state = poisoned.into_inner();
@@ -338,7 +369,13 @@ impl ReceiveStaging {
         }
         let mut batches = std::mem::take(&mut state.batches).into_iter();
         while let Some((ledger, batch)) = batches.next() {
-            let outcome = fabric.publish_synced_batch(batch, live);
+            let outcome = match self.reread(fabric, &batch, live) {
+                Ok(()) => fabric.publish_synced_batch(batch, live),
+                Err(refusal) => {
+                    let _abandoned = batch.abandon();
+                    Err(refusal)
+                }
+            };
             let failure = if ledger.close().is_quiescent() {
                 outcome.err().map(Failure::Store)
             } else {
@@ -362,7 +399,18 @@ impl ReceiveStaging {
         }
         let mut segments = std::mem::take(&mut state.segments).into_iter();
         while let Some((ledger, segment)) = segments.next() {
-            let outcome = fabric.publish_synced_segment(segment, live);
+            let reread = if self.reread_within.is_some() {
+                segment.reread(fabric)
+            } else {
+                Ok(())
+            };
+            let outcome = match reread {
+                Ok(()) => fabric.publish_synced_segment(segment, live),
+                Err(refusal) => {
+                    let _abandoned = segment.abandon();
+                    Err(refusal)
+                }
+            };
             let failure = if ledger.close().is_quiescent() {
                 outcome.err().map(Failure::Store)
             } else {

@@ -178,6 +178,20 @@ impl SyncedSegment {
         Ok(None)
     }
 
+    /// Reads the whole private `.seg` file back and checks it against the
+    /// digest it was built with. An owner that calls this right before
+    /// publication never gives a permanent name to a file that has changed
+    /// since it was staged. Members that were already present are not in the
+    /// file; [`LocalFilesystemFabric::publish_synced_segment`] checks them.
+    pub fn reread(&self, fabric: &LocalFilesystemFabric) -> Result<(), StoreRefusal> {
+        match (&self.stage, &self.segment_digest_hex) {
+            (Some(stage), Some(digest_hex)) => {
+                fabric.verify_batch_segment_file_matches(stage.path(), digest_hex)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Removes the private staged `.seg` file (if any) without linking it and
     /// aborts every reserved placement obligation cleanly.
     pub fn abandon(mut self) -> Result<(), StoreRefusal> {
@@ -1053,7 +1067,7 @@ impl LocalFilesystemFabric {
 
     fn verify_batch_segment_file_matches(
         &self,
-        path: &PathBuf,
+        path: &Path,
         expected_digest_hex: &str,
     ) -> Result<(), StoreRefusal> {
         let meta = fs::symlink_metadata(path)

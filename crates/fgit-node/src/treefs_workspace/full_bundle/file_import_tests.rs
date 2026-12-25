@@ -493,6 +493,183 @@ fn bad_tail_typed_graph_prerequisites_and_external_bases_never_borrow_destinatio
     }
 }
 
+/// One commit whose tree holds `sizes.len()` blobs of these sizes, as raw records.
+fn many_blobs(format: GitHashAlgorithm, sizes: &[usize]) -> (Vec<u8>, Vec<(GitOid, Vec<u8>)>) {
+    let mut records = Vec::new();
+    let mut blobs = Vec::new();
+    let mut tree = Vec::new();
+    for (index, size) in sizes.iter().enumerate() {
+        let mut body = format!("{index} ").into_bytes();
+        body.resize(*size, b'.');
+        let id = git_object_id(format, GitObjectKind::Blob, &body);
+        tree.extend_from_slice(format!("100644 f{index:05}\0").as_bytes());
+        tree.extend_from_slice(id.as_bytes());
+        records.push(record(3, &body, b""));
+        blobs.push((id, body));
+    }
+    let tree_id = git_object_id(format, GitObjectKind::Tree, &tree);
+    let commit = format!(
+        "tree {tree_id}\nauthor Native <native@example.test> 1 +0000\ncommitter Native <native@example.test> 1 +0000\n\nmany files\n"
+    );
+    let tip = git_object_id(format, GitObjectKind::Commit, commit.as_bytes());
+    records.push(record(2, &tree, b""));
+    records.push(record(1, commit.as_bytes(), b""));
+    (
+        native_bundle(format, "refs/heads/main", tip, &records),
+        blobs,
+    )
+}
+
+#[test]
+fn small_blobs_share_synced_groups_and_only_larger_ones_are_synced_alone() {
+    use crate::receive_staging::ReceiveStaging;
+    use crate::source_retrieval::integrity::bundle_verify::prepare_full_bundle_reader_capturing;
+
+    const SMALL: usize = 256 * 1024;
+    // 1,063 small blobs, one tree and one commit: a full group of 1,024, which
+    // is one segment file, and 41 more, too few for another segment.
+    let mut sizes = vec![0, 1, SMALL, SMALL + 1];
+    sizes.extend((0..1_060).map(|index| 10 + index));
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (bytes, blobs) = many_blobs(format, &sizes);
+        let root = Scratch::new();
+        let node = empty_node(&root, format);
+        let limits = StreamBundleImportQuery::default().limits;
+        let mut plan = prepare_full_bundle_reader_capturing(
+            &mut Cursor::new(&bytes),
+            format,
+            &root.0.join("staged-by-hand"),
+            None,
+            &limits,
+            node.received_pack_cache(),
+            &mut || true,
+        )
+        .unwrap();
+        for maximum in [limits.max_streamed_blob_bytes, SMALL + 1] {
+            let staging = ReceiveStaging::default();
+            super::super::file_import::stage_selected(
+                &node,
+                &mut plan,
+                &staging,
+                maximum,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+            let seen = format!("{staging:?}");
+            assert!(seen.contains("batches: 1,"), "{seen}");
+            assert!(seen.contains("segments: 1,"), "{seen}");
+            assert!(seen.contains("streamed_blobs: 1,"), "{seen}");
+            assert!(
+                seen.contains(&format!("staged: {},", sizes.len() + 2)),
+                "{seen}"
+            );
+        }
+        // A blob over the caller's limit is refused whatever its size.
+        let refused = super::super::file_import::stage_selected(
+            &node,
+            &mut plan,
+            &ReceiveStaging::default(),
+            SMALL - 1,
+            None,
+            &mut || true,
+        );
+        assert!(refused.is_err());
+        drop(plan);
+        assert_staging_empty(&node);
+
+        let path = root.0.join("many.bundle");
+        fs::write(&path, &bytes).unwrap();
+        committed(file_import(&node, &path, "many", Default::default()));
+        for (id, body) in &blobs {
+            assert_eq!(
+                node.read_git_object(*id).unwrap().payload(),
+                body.as_slice()
+            );
+        }
+        assert_staging_empty(&node);
+        node.shutdown().unwrap();
+    }
+}
+
+/// A group's file can change between its staging and its publication. Whether
+/// the change hits an object or the end of the file, publication refuses it and
+/// nothing gets a permanent name.
+#[test]
+fn a_group_file_that_changed_after_staging_gets_no_permanent_name() {
+    use crate::receive_staging::ReceiveStaging;
+    use crate::source_retrieval::integrity::bundle_verify::prepare_full_bundle_reader_capturing;
+
+    let sizes: Vec<usize> = (0..100).map(|index| 40 + index).collect();
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (bytes, blobs) = many_blobs(format, &sizes);
+        let root = Scratch::new();
+        let node = empty_node(&root, format);
+        let limits = StreamBundleImportQuery::default().limits;
+        let mut plan = prepare_full_bundle_reader_capturing(
+            &mut Cursor::new(&bytes),
+            format,
+            &root.0.join("staged-by-hand"),
+            None,
+            &limits,
+            node.received_pack_cache(),
+            &mut || true,
+        )
+        .unwrap();
+        // The unchanged group comes last: the refused ones must not have left
+        // anything behind that stands in its way.
+        for change in ["object", "end of file", "none"] {
+            let staging = ReceiveStaging::rereading(limits.max_streamed_blob_bytes as u64);
+            super::super::file_import::stage_selected(
+                &node,
+                &mut plan,
+                &staging,
+                limits.max_streamed_blob_bytes,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+            let staged: Vec<PathBuf> = fs::read_dir(node.storage_root().join("staging"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|kind| kind == "stage"))
+                .collect();
+            assert_eq!(staged.len(), 1, "one file for the whole group: {staging:?}");
+            let mut content = fs::read(&staged[0]).unwrap();
+            let body = blobs[50].1.as_slice();
+            let at = match change {
+                "object" => content
+                    .windows(body.len())
+                    .position(|window| window == body)
+                    .expect("the staged file holds the plain body"),
+                _ => content.len() - 1,
+            };
+            if change != "none" {
+                content[at] ^= 1;
+                fs::write(&staged[0], &content).unwrap();
+            }
+            let published = staging.publish(&node.fabric, &mut || true);
+            assert_eq!(
+                published.is_ok(),
+                change == "none",
+                "{change}: {published:?}"
+            );
+            for (id, body) in &blobs {
+                if change == "none" {
+                    let read = node.read_git_object(*id).unwrap();
+                    assert_eq!(read.payload(), body.as_slice());
+                } else {
+                    assert_missing(&node, *id);
+                }
+            }
+            drop(staging);
+            assert_staging_empty(&node);
+        }
+        drop(plan);
+        node.shutdown().unwrap();
+    }
+}
+
 struct LargeFixture {
     node: OneNode,
     tip: GitOid,

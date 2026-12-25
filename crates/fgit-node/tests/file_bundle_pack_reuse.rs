@@ -636,6 +636,19 @@ fn changed_private_blob_cannot_activate_original_file_pack_custody() {
         );
         // Publication failure may leave ordinary unreferenced immutable
         // objects. Their existence is not a ref or cache-activation receipt.
+        // The changed bytes are not among them: a wrong body under a permanent
+        // name would refuse this same bundle for good.
+        assert_committed(
+            &file_import(
+                &node,
+                &path,
+                "after-changed-private-file",
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let (_, output) = export(&node);
+        assert_eq!(decode(full_raw(&output), format), fixture.objects);
         node.shutdown().unwrap();
     }
 }

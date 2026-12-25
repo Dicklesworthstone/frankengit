@@ -141,9 +141,12 @@ Raising the blob limit does not raise metadata, aggregate bytes, graph work or
 delta resolution work. Existing finite native decoder and resolution budgets
 remain in force. These are independent resource ceilings, not a promise about
 total process RSS or every possible delta layout. Allow disk space for verified
-scratch plus private staged objects during preparation. Blob payloads are
-authenticated through bounded chunks; metadata is retained only within its
-separate limits and bounded staging batches.
+scratch plus private staged objects during preparation. A blob over 256 KiB is
+authenticated through bounded chunks and synced alone. Smaller blobs, commits,
+trees and tags are read whole and synced together in groups of at most 1,024
+objects and 4 MiB; a single larger metadata body forms its own group. A group of
+64 objects or more is one segment file, as for a push. Each group is read back
+and checked against its original commitments before it gets a permanent name.
 
 Embedding callers use `StreamBundleImportQuery` and
 `OneNode::import_full_git_bundle_reader_durable_in`, or its controlled variant

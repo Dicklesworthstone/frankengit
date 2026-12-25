@@ -27,6 +27,7 @@ use fgit_pack::full_bundle::fetch::BundleRefMapping;
 use fgit_pack::full_bundle::{FullBundleHeader, StreamBundleHeaderError};
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
 
+use crate::quarantine_validator::fits_segment;
 use crate::receive_staging::ReceiveStaging;
 use crate::received_pack::placement::PlacementBoundPack;
 use crate::source_retrieval::integrity::bundle_verify::{
@@ -45,8 +46,16 @@ pub(super) mod originals;
 pub use incremental::StreamIncrementalBundleImportQuery;
 
 const MAX_BYTES: u64 = 16_384 * 1024 * 1024;
-const METADATA_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const METADATA_BATCH_OBJECTS: usize = 64;
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// As many objects as an ordinary receive puts into one group.
+const BATCH_OBJECTS: usize = 1024;
+/// Blobs up to this size are read whole and join the groups of commits and
+/// trees. A larger blob is streamed and synced alone, so its size never decides
+/// how much memory an import takes. Most files of a repository are small; one
+/// file and one directory sync for each made an import with 8,000 of them take
+/// minutes, and stopping it took seconds, because every staged file had to be
+/// removed again (frankengit-uin3l).
+const BATCHED_BLOB_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct StreamBundleImportQuery {
@@ -493,7 +502,7 @@ impl OneNode {
             )?
         };
         let mut captured = plan.take_received_pack();
-        let staging = ReceiveStaging::default();
+        let staging = ReceiveStaging::rereading(self.max_object_bytes);
         let prepared = (|| {
             checkpoint(live)?;
             let expected: std::collections::BTreeMap<_, _> = header
@@ -664,7 +673,7 @@ impl OneNode {
     }
 }
 
-fn stage_selected<P: BundleImportObjectPlan>(
+pub(super) fn stage_selected<P: BundleImportObjectPlan>(
     node: &OneNode,
     plan: &mut P,
     staging: &ReceiveStaging,
@@ -680,7 +689,12 @@ fn stage_selected<P: BundleImportObjectPlan>(
         let object = plan
             .object(id)
             .ok_or(BundleVerifyError::ResolutionIncomplete)?;
-        if object.kind == ObjectType::Blob {
+        // A blob over one of the limits goes to the streaming path, which owns
+        // that refusal.
+        let batched = object.kind != ObjectType::Blob
+            || (object.length <= BATCHED_BLOB_BYTES.min(maximum_blob_bytes)
+                && object.length as u64 <= node.max_object_bytes);
+        if !batched {
             let (screened_id, commitment) =
                 screened_blob_commitment(plan, id, object.length, live)?;
             let gate = RefCell::new(&mut *live);
@@ -702,14 +716,18 @@ fn stage_selected<P: BundleImportObjectPlan>(
             staging.retain_synced_blob(staged)?;
         } else {
             if !pending.is_empty()
-                && (pending.len() == METADATA_BATCH_OBJECTS
-                    || pending_bytes.saturating_add(object.length) > METADATA_BATCH_BYTES)
+                && (pending.len() == BATCH_OBJECTS
+                    || pending_bytes.saturating_add(object.length) > BATCH_BYTES)
             {
-                staging.stage(node, &pending, live)?;
+                stage_group(node, staging, &pending, pending_bytes, live)?;
                 pending.clear();
                 pending_bytes = 0;
             }
-            let body = plan.read_metadata(id, live)?;
+            let body = if object.kind == ObjectType::Blob {
+                read_small_blob(plan, id, object.length, live)?
+            } else {
+                plan.read_metadata(id, live)?
+            };
             let verified = node.verified_git_object(object.kind, body)?;
             if verified.envelope().object_identity() != id {
                 return Err(BundleVerifyError::SourceChanged.into());
@@ -718,14 +736,60 @@ fn stage_selected<P: BundleImportObjectPlan>(
                 captured.observe(id, verified.envelope().payload_commitment());
             }
             pending_bytes = pending_bytes.checked_add(object.length).ok_or(
-                StreamBundleImportRefusal::InvalidQuery("metadata batch overflow"),
+                StreamBundleImportRefusal::InvalidQuery("object batch overflow"),
             )?;
             pending.push(verified);
         }
         checkpoint(live)?;
     }
-    staging.stage(node, &pending, live)?;
+    stage_group(node, staging, &pending, pending_bytes, live)?;
     checkpoint(live)
+}
+
+/// Stages one group the way a receive does: as a single segment file if it is
+/// large enough for one, and as one file per object otherwise.
+fn stage_group(
+    node: &OneNode,
+    staging: &ReceiveStaging,
+    group: &[VerifiedObject],
+    bytes: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<(), NodeRefusal> {
+    if fits_segment(group, bytes) {
+        staging.stage_segment(node, group, live)
+    } else {
+        staging.stage(node, group, live)
+    }
+}
+
+/// Reads one blob of at most [`BATCHED_BLOB_BYTES`]. The read goes one byte past
+/// the declared length: only the end of the span checks its commitment.
+fn read_small_blob<P: BundleImportObjectPlan>(
+    plan: &mut P,
+    id: GitOid,
+    length: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<Vec<u8>, StreamBundleImportRefusal> {
+    let mut body = Vec::new();
+    body.try_reserve_exact(length.saturating_add(1))
+        .map_err(|_| {
+            io_error(
+                "allocate original blob",
+                std::io::ErrorKind::OutOfMemory.into(),
+            )
+        })?;
+    let mut reader = plan.open_blob(id, live)?;
+    reader
+        .by_ref()
+        .take((length as u64).saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(|error| io_error("read original blob", error))?;
+    drop(reader);
+    checkpoint(live)?;
+    if body.len() != length {
+        return Err(BundleVerifyError::SourceChanged.into());
+    }
+    Ok(body)
 }
 
 fn screened_blob_commitment<P: BundleImportObjectPlan>(

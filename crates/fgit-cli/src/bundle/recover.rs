@@ -90,13 +90,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         .map_or(options.verification.timeout, |global| {
             global.min(options.verification.timeout)
         });
-    let mut stopped = false;
-    let mut live = || {
-        if !stopped && (signals.requested() || started.elapsed() >= timeout) {
-            stopped = true;
-        }
-        !stopped
-    };
+    let mut live = super::command_live(|| signals.requested(), started, timeout);
     let output = execute(&options, &mut live)?;
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{output}").and_then(|()| stdout.flush())
