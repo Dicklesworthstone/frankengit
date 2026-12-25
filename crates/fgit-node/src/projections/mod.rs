@@ -78,6 +78,18 @@ pub const IVM_FORGE_PROJECTION_FILENAME: &str = "ivm_forge.fsqlite";
 /// failing closed to clean canonical rebuild.
 pub const MAX_INCREMENTAL_FORGE_BATCHES: usize = 2048;
 
+/// Per-phase wall-clock breakdown (microseconds) of one local lexical index
+/// refresh (`frankengit-2fbv`), separating prior-index load, changed-file
+/// selection/read, segment encoding, and durable publication/sync so slow
+/// refreshes immediately show whether time went to encoding or host disk sync.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LexicalRefreshPhaseTimings {
+    pub load_prior_index_us: u64,
+    pub select_changed_files_us: u64,
+    pub encode_segments_us: u64,
+    pub publish_sync_us: u64,
+}
+
 impl From<FileError> for IvmError {
     fn from(error: FileError) -> Self {
         match error {

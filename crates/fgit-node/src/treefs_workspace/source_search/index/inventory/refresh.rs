@@ -3,6 +3,8 @@
 //! previous index nor a caller supplies the new tree's membership or grants.
 mod scoped;
 
+use std::time::Instant;
+
 use super::super::super::{search_error, workspace_request_live};
 use super::super::{index_error, live};
 use super::{
@@ -10,6 +12,7 @@ use super::{
     ObjectSource, ObjectSourceError, SearchCompletion, SearchError, SearchLimits, SourceQuery,
     SourceSearchReport, TreeCapability, check, discover, discover_selected, native,
 };
+use crate::projections::LexicalRefreshPhaseTimings;
 use crate::source_retrieval::IndexCoverage;
 use crate::{NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_crypto::{Sha1, Sha256};
@@ -668,6 +671,42 @@ fn try_discover_ivm_tree_diff<A: GitHashAlgorithm, S: ObjectSource<A>>(
 }
 
 impl OneNode {
+    /// Same as [`Self::refresh_source_index_local_in`], also returning the
+    /// exact per-phase wall-clock breakdown (`load_prior_index_us`,
+    /// `select_changed_files_us`, `encode_segments_us`, `publish_sync_us`).
+    pub async fn refresh_source_index_with_timings_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            LexicalRefreshStats,
+            LexicalRefreshPhaseTimings,
+        ),
+        NodeWorkspaceRefusal,
+    > {
+        let (source, activation, stats, _, _, timings) = self
+            .refresh_source_index_with_metadata_and_timings_local_in(
+                request,
+                reference,
+                expected_head,
+                expected_commit,
+                predecessor,
+                limits,
+                read_limits,
+                &mut |_| Ok(()),
+            )
+            .await?;
+        Ok((source, activation, stats, timings))
+    }
+
     /// Refresh a complete persistent index while avoiding source reads and
     /// tokenization for unchanged raw-path/native-blob pairs. Trusted local
     /// operator API, never an HTTP read capability or an automatic query effect.
@@ -793,6 +832,43 @@ impl OneNode {
         ),
         NodeWorkspaceRefusal,
     > {
+        self.refresh_source_index_with_metadata_and_timings_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            read_limits,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, stats, coverage, profile, _)| {
+            (source, activation, stats, coverage, profile)
+        })
+    }
+
+    async fn refresh_source_index_with_metadata_and_timings_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            LexicalRefreshStats,
+            IndexCoverage,
+            LexicalTokenProfile,
+            LexicalRefreshPhaseTimings,
+        ),
+        NodeWorkspaceRefusal,
+    > {
         limits.validate().map_err(search_error)?;
         live(request)?;
         admits_staging_intake(self.cell_state()).map_err(NodeWorkspaceRefusal::Cell)?;
@@ -842,6 +918,7 @@ impl OneNode {
                     self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
                 );
         let mut request_live = || workspace_request_live(request);
+        let load_prior_t0 = Instant::now();
         let previous = store
             .select_async(
                 request.authority(),
@@ -867,11 +944,14 @@ impl OneNode {
             )
             .await
             .map_err(index_error)?;
+        let load_prior_index_us =
+            u64::try_from(load_prior_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         drop(previous);
         let query = Request {
             scope: SourceQuery::new(b"index", SearchCase::Exact, &[]).map_err(search_error)?,
             reuse: Reuse::Whole(&reuse),
         };
+        let select_t0 = Instant::now();
         let (head, forge_position_root, mut inventory) = match self.object_format {
             Format::Sha1 => {
                 self.select_source_local_format::<Sha1, _>(
@@ -896,6 +976,8 @@ impl OneNode {
                 .await?
             }
         };
+        let select_changed_files_us =
+            u64::try_from(select_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         live(request)?;
         let source = LexicalSource {
             namespace: self.lexical_namespace(),
@@ -918,6 +1000,7 @@ impl OneNode {
         let omitted_files = inventory.omissions.len();
         let omitted_bytes: usize = inventory.omissions.iter().map(|row| row.source_bytes).sum();
         let omissions = std::mem::take(&mut inventory.omissions);
+        let encode_t0 = Instant::now();
         let (prepared, stats) = reuse
             .prepare_with_omissions(
                 source.clone(),
@@ -927,6 +1010,7 @@ impl OneNode {
                 &mut request_live,
             )
             .map_err(index_error)?;
+        let encode_segments_us = u64::try_from(encode_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         if stats.rebuilt_documents + omitted_files != inventory.source.files_read
             || stats.rebuilt_source_bytes + omitted_bytes != inventory.source.bytes_read
             || stats.rebuilt_documents + stats.reused_documents + omitted_files
@@ -947,6 +1031,7 @@ impl OneNode {
             .map_err(index_error)?;
         live(request)?;
         before_publish(candidate)?; // Checked original identity, before all successor puts.
+        let publish_t0 = Instant::now();
         let _build_fence = self
             .acquire_index_build_fence()
             .map_err(|_| index_error(LexicalError::Invalid("index build fence")))?;
@@ -962,12 +1047,20 @@ impl OneNode {
                 candidate,
                 error: Box::new(error),
             })?;
+        let publish_sync_us = u64::try_from(publish_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let timings = LexicalRefreshPhaseTimings {
+            load_prior_index_us,
+            select_changed_files_us,
+            encode_segments_us,
+            publish_sync_us,
+        };
         Ok((
             source,
             activation,
             stats,
             coverage,
             prepared.token_profile(),
+            timings,
         ))
     }
 }

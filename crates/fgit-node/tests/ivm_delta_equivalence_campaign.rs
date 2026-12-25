@@ -1464,9 +1464,9 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
             assert_eq!(ivm.delta_outcome.subtrees_skipped_unchanged, 64);
 
             let rt0 = Instant::now();
-            let (src, next_act, stats) = node
+            let (src, next_act, stats, timings) = node
                 .runtime()
-                .block_on(node.refresh_source_index_local_in(
+                .block_on(node.refresh_source_index_with_timings_local_in(
                     &refresh_req,
                     &main_ref,
                     None,
@@ -1487,7 +1487,11 @@ fn real_6645_file_dogfood_shape_3_file_edit_refresh_benchmark_sha1_and_sha256() 
             last_changed_files = ivm.delta_outcome.changed_files;
             raw_delta_us_samples.push(delta_us);
             phase_rows.push(format!(
-                "{{\"round\":{round},\"diff_us\":{diff_us},\"refresh_encode_sync_us\":{refresh_us},\"total_us\":{delta_us},\"rebuilt_docs\":{},\"reused_docs\":{},\"prev_payload_bytes\":{},\"build_work_bytes\":{}}}",
+                "{{\"round\":{round},\"diff_us\":{diff_us},\"load_prior_index_us\":{},\"select_changed_files_us\":{},\"encode_segments_us\":{},\"publish_sync_us\":{},\"refresh_total_us\":{refresh_us},\"total_us\":{delta_us},\"rebuilt_docs\":{},\"reused_docs\":{},\"prev_payload_bytes\":{},\"build_work_bytes\":{}}}",
+                timings.load_prior_index_us,
+                timings.select_changed_files_us,
+                timings.encode_segments_us,
+                timings.publish_sync_us,
                 stats.rebuilt_documents,
                 stats.reused_documents,
                 stats.previous_payload_bytes_read,
