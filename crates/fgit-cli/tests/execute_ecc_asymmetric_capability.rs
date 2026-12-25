@@ -96,6 +96,12 @@ mod linux_asymmetric_execute_ecc {
         }
     }
 
+    /// Staging, signing and publishing are done by different parties and never
+    /// fall into the same second (`frankengit-vr0gu`).
+    fn pause_as_a_verifier_would() {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+
     fn hex_lower(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {
@@ -571,6 +577,8 @@ mod linux_asymmetric_execute_ecc {
             .expect("candidate_commit")
             .to_owned();
 
+        pause_as_a_verifier_would();
+
         // 3. Mint root execution token -> attenuate OFFLINE (hop 1: narrow prefix,
         //    max_bytes, expiry, and require independent verifier discharge!).
         let root_tok = scratch.path().join("root.tok");
@@ -688,6 +696,8 @@ mod linux_asymmetric_execute_ecc {
             "--submission-out".into(),
             exec_sub.to_str().unwrap().into(),
         ]);
+
+        pause_as_a_verifier_would();
 
         let base_exec_args = |spec_p: &Path, jdir: &Path, issuer_pk: &str| -> Vec<String> {
             make_private_dir(jdir);
@@ -881,6 +891,7 @@ mod linux_asymmetric_execute_ecc {
             .to_owned();
         let mcp_manifest_path = scratch.path().join("mcp-candidate-manifest.json");
         fs::write(&mcp_manifest_path, mcp_manifest_str.as_bytes()).expect("write mcp manifest");
+        pause_as_a_verifier_would();
         let mcp_verifier_att_path = scratch.path().join("mcp-verifier-att.json");
         run_fg_ok_json(&[
             "agent".into(),
@@ -992,6 +1003,7 @@ mod linux_asymmetric_execute_ecc {
             mcp_sub.to_str().unwrap().into(),
         ]);
         let mcp_sub_hex = hex_lower(&fs::read(&mcp_sub).expect("read mcp.sub"));
+        pause_as_a_verifier_would();
 
         let mcp_j_down = scratch.path().join("j-mcp-downgrade");
         make_private_dir(&mcp_j_down);

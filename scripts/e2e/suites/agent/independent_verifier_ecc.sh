@@ -33,6 +33,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import time
 import zlib
 
 fg_bin = sys.argv[1]
@@ -95,6 +96,20 @@ def run_fg(args: list[str], expect_ok: bool = True) -> subprocess.CompletedProce
     if expect_ok and proc.returncode != 0:
         raise RuntimeError(f"fg {' '.join(args[:5])} failed ({proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}")
     return proc
+
+# Staging, signing and publishing are done by different parties. They never fall
+# into the same second, so the campaign must not let them (frankengit-vr0gu).
+PAUSE_SECONDS = 3
+
+def pause() -> None:
+    time.sleep(PAUSE_SECONDS)
+
+def refused(args: list[str], reason: str) -> None:
+    """The command must fail, and for this reason and not for an earlier one."""
+    proc = run_fg(args, expect_ok=False)
+    said = proc.stdout + proc.stderr
+    assert proc.returncode != 0, f"not refused, expected {reason}: {said}"
+    assert reason in said, f"refused, but not with {reason}: {said}"
 
 def write_private(path: Path, text_data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,10 +247,10 @@ for idx, fmt in enumerate(("sha1", "sha256")):
     stage_json = json.loads(stage_res.stdout)
     assert stage_json["published"] is False, stage_json
     assert manifest_path.exists()
+    pause()
 
     # 2. Negative: execute-ecc WITHOUT --verifier-attestation MUST fail (no self-minting).
-    r_no_att = run_fg(native_base(area / "j-noatt"), expect_ok=False)
-    assert r_no_att.returncode != 0
+    refused(native_base(area / "j-noatt"), "requires >= 1 external Ed25519-signed --verifier-attestation")
 
     # 3. Negative: self-signed by producer key MUST fail.
     self_att = area / "self_att.json"
@@ -246,11 +261,10 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verifier-facts-seed", "5000",
         "--output", str(self_att),
     ])
-    r_self = run_fg(native_base(area / "j-self") + [
+    refused(native_base(area / "j-self") + [
         "--candidate-manifest", str(manifest_path),
         "--verifier-attestation", str(self_att),
-    ], expect_ok=False)
-    assert r_self.returncode != 0, "self-signed producer attestation must be refused"
+    ], "SelfSignedByProducer")
 
     # 4. Negative: signed by sponsor key MUST fail.
     spon_att = area / "spon_att.json"
@@ -261,11 +275,10 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verifier-facts-seed", "6000",
         "--output", str(spon_att),
     ])
-    r_spon = run_fg(native_base(area / "j-spon") + [
+    refused(native_base(area / "j-spon") + [
         "--candidate-manifest", str(manifest_path),
         "--verifier-attestation", str(spon_att),
-    ], expect_ok=False)
-    assert r_spon.returncode != 0, "sponsor-signed attestation must be refused"
+    ], "SignedBySponsor")
 
     # 5. Negative: verdict=rejected MUST fail.
     rej_att = area / "rej_att.json"
@@ -277,28 +290,28 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verdict", "rejected",
         "--output", str(rej_att),
     ])
-    r_rej = run_fg(native_base(area / "j-rej") + [
+    refused(native_base(area / "j-rej") + [
         "--candidate-manifest", str(manifest_path),
         "--verifier-attestation", str(rej_att),
-    ], expect_ok=False)
-    assert r_rej.returncode != 0, "rejected attestation must be refused"
+    ], "VerdictNotUpheld")
 
-    # 6. Negative: expired attestation (expires_at_epoch <= logical_now=10) MUST fail.
+    # 6. Negative: an attestation that was valid when it was signed and expired
+    # before publication MUST fail.
     exp_att = area / "exp_att.json"
     run_fg([
         "agent", "verify-ecc",
         "--verifier-key-file", str(verif_key),
         "--candidate-manifest", str(manifest_path),
         "--verifier-facts-seed", "7000",
-        "--issued-at-epoch", "1",
-        "--expires-at-epoch", "10",
+        "--issued-at-epoch", str(int(time.time()) - 1),
+        "--expires-at-epoch", str(int(time.time()) + 2),
         "--output", str(exp_att),
     ])
-    r_exp = run_fg(native_base(area / "j-exp") + [
+    pause()
+    refused(native_base(area / "j-exp") + [
         "--candidate-manifest", str(manifest_path),
         "--verifier-attestation", str(exp_att),
-    ], expect_ok=False)
-    assert r_exp.returncode != 0, "expired attestation must be refused"
+    ], "VerifierAttestation(Expired")
 
     # 7. Permitted twin: independent external verifier signs & producer publishes!
     valid_att = area / "valid_att.json"
@@ -309,14 +322,92 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verifier-facts-seed", "7000",
         "--output", str(valid_att),
     ]).stdout)
+    pause()
+    publish = ["--candidate-manifest", str(manifest_path), "--verifier-attestation", str(valid_att)]
+
+    # 7a. Negative: a manifest whose times or `ecc_id` were edited.
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for field, value, reason in (
+        ("staged_at_unix", manifest["staged_at_unix"] + 1, "AlteredCandidateManifest"),
+        ("run_expires_at_unix", manifest["run_expires_at_unix"] + 86_400, "AlteredCandidateManifest"),
+        ("ecc_id", "ab" * 32, "OperatorAssertedCheckReceiptRefused"),
+    ):
+        edited = area / f"edited-{field}.json"
+        write_private(edited, json.dumps({**manifest, field: value}))
+        refused(native_base(area / f"j-edited-{field}") + [
+            "--candidate-manifest", str(edited),
+            "--verifier-attestation", str(valid_att),
+        ], reason)
+
+    # 7b. Negative: the node's record of another candidate in the place of this one.
+    def stage(name: str, **changes: object) -> tuple[Path, Path, Path]:
+        spec = area / f"{name}-spec.json"
+        write_private(spec, json.dumps({**spec_obj, **changes}))
+        out = area / f"{name}-manifest.json"
+        base = native_base(area / f"j-{name}-stage")
+        base[base.index("--execution-spec") + 1] = str(spec)
+        before = set((node_dir / "agent-check-receipts").rglob("*.json"))
+        run_fg(base + ["--stage-candidate-only", "--candidate-manifest-out", str(out)])
+        (record,) = set((node_dir / "agent-check-receipts").rglob("*.json")) - before
+        return spec, out, record
+
+    def publish_other(name: str, spec: Path, manifest_file: Path) -> list[str]:
+        att = area / f"{name}-att.json"
+        if not att.exists():
+            run_fg([
+                "agent", "verify-ecc",
+                "--verifier-key-file", str(verif_key),
+                "--candidate-manifest", str(manifest_file),
+                "--output", str(att),
+            ])
+        base = native_base(area / f"j-{name}-{time.monotonic_ns()}")
+        base[base.index("--execution-spec") + 1] = str(spec)
+        return base + ["--candidate-manifest", str(manifest_file), "--verifier-attestation", str(att)]
+
+    other_spec, other_manifest, other_record = stage(
+        "other", run_id=5101 + idx, idempotency_key=f"b7-e2e-{fmt}-other", message="another change\n",
+    )
+    own_record = next(
+        path for path in (node_dir / "agent-check-receipts").rglob("*.json")
+        if json.loads(path.read_text(encoding="utf-8"))["ecc_id"] == manifest["ecc_id"]
+    )
+    kept = own_record.read_bytes()
+    own_record.write_bytes(other_record.read_bytes())
+    refused(native_base(area / "j-foreign-record") + publish, "belongs to another candidate")
+    own_record.write_bytes(kept)
+
+    # 7c. Negative: a lease that ends while the verifier is at work. The caller
+    # asks for a new one of the same length; the one of the staged run counts.
+    lease_spec, lease_manifest, _ = stage(
+        "lease", run_id=5201 + idx, idempotency_key=f"b7-e2e-{fmt}-lease", lease_secs=2,
+    )
+    pause()
+    refused(publish_other("lease", lease_spec, lease_manifest), "LeaseExpired")
+
+    # 7d. Negative: the patch is not the one that was staged and signed.
+    signed_patch = patch_path.read_text(encoding="utf-8")
+    patch_path.write_text(signed_patch.replace("verified-external", "something-else"), encoding="utf-8")
+    refused(native_base(area / "j-other-patch") + publish, "StagedCandidateChanged: the patch")
+    patch_path.write_text(signed_patch, encoding="utf-8")
+
+    # The permitted twin of all of them.
     j_ok = area / "j-ok"
-    ok_res = run_fg(native_base(j_ok) + [
-        "--candidate-manifest", str(manifest_path),
-        "--verifier-attestation", str(valid_att),
-    ])
+    ok_res = run_fg(native_base(j_ok) + publish)
     ok_json = json.loads(ok_res.stdout)
     assert ok_json["outcome"] == "committed", ok_json
     new_commit = ok_json["candidate_commit"]
+
+    # 7e. The reply was lost and the same command runs again: the first decision.
+    again = json.loads(run_fg(native_base(area / "j-again") + publish).stdout)
+    assert (again["outcome"], again["tx_id"], again["candidate_commit"]) == (
+        "committed", ok_json["tx_id"], new_commit,
+    ), again
+
+    # 7f. Negative: the branch moved while the other candidate was being signed.
+    refused(
+        publish_other("other", other_spec, other_manifest),
+        "StagedCandidateChanged: the branch it is based on has moved",
+    )
 
     # 8. GRAPH-007 projects real IntentRun & EffectJournal for OWNER and hides from NON_OWNER!
     g_owner = json.loads(run_fg([
@@ -339,18 +430,7 @@ for idx, fmt in enumerate(("sha1", "sha256")):
     assert g_other["analysis"]["intent_runs"] == 0, g_other["analysis"]
     assert g_other["analysis"]["effect_records"] == 0, g_other["analysis"]
 
-    # 9. Revoke verifier key via `fg agent revoke-capability` with explicit OWNER principal!
-    rev_out = json.loads(run_fg([
-        "agent", "revoke-capability", str(node_dir), TENANT, repo_id,
-        "--trusted-local", "--principal", OWNER,
-        "--expected-incarnation", incarnation,
-        "--object-format", fmt,
-        "--verifier-pubkey", verif_pub,
-    ]).stdout)
-    assert rev_out["complete"] is True
-    assert rev_out["revoker_principal"].lower() == OWNER, rev_out
-
-    # 10. Re-stage on new commit, sign with revoked verifier key -> MUST REFUSE!
+    # The next candidate, on the new commit.
     patch2 = area / "change2.patch"
     patch2.write_text(
         'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn status() -> &\'static str {\n-    "verified-external"\n+    "after-revocation"\n }\n',
@@ -376,6 +456,35 @@ for idx, fmt in enumerate(("sha1", "sha256")):
             "--journal-dir", str(jdir),
         ]
 
+    # 9. Revoke verifier key via `fg agent revoke-capability` with explicit OWNER principal,
+    # after it has signed the next candidate and before that is published.
+    late_manifest = area / "candidate_manifest_late.json"
+    run_fg(native_base2(area / "j-late-stage") + [
+        "--stage-candidate-only",
+        "--candidate-manifest-out", str(late_manifest),
+    ])
+    late_att = area / "late_att.json"
+    run_fg([
+        "agent", "verify-ecc",
+        "--verifier-key-file", str(verif_key),
+        "--candidate-manifest", str(late_manifest),
+        "--output", str(late_att),
+    ])
+    rev_out = json.loads(run_fg([
+        "agent", "revoke-capability", str(node_dir), TENANT, repo_id,
+        "--trusted-local", "--principal", OWNER,
+        "--expected-incarnation", incarnation,
+        "--object-format", fmt,
+        "--verifier-pubkey", verif_pub,
+    ]).stdout)
+    assert rev_out["complete"] is True
+    assert rev_out["revoker_principal"].lower() == OWNER, rev_out
+    refused(native_base2(area / "j-late") + [
+        "--candidate-manifest", str(late_manifest),
+        "--verifier-attestation", str(late_att),
+    ], "RevokedVerifierKey")
+
+    # 10. Re-stage on new commit, sign with revoked verifier key -> MUST REFUSE!
     manifest2 = area / "candidate_manifest2.json"
     run_fg(native_base2(area / "j-stage2") + [
         "--stage-candidate-only",
@@ -389,11 +498,10 @@ for idx, fmt in enumerate(("sha1", "sha256")):
         "--verifier-facts-seed", "7000",
         "--output", str(revoked_att),
     ])
-    r_rev = run_fg(native_base2(area / "j-rev") + [
+    refused(native_base2(area / "j-rev") + [
         "--candidate-manifest", str(manifest2),
         "--verifier-attestation", str(revoked_att),
-    ], expect_ok=False)
-    assert r_rev.returncode != 0, "revoked verifier key attestation must be refused"
+    ], "RevokedVerifierKey")
 
     summary[fmt] = {
         "permitted_committed": True,

@@ -152,11 +152,15 @@ mod linux_crash_stages {
     }
 
     fn single_chain(cap_id: u128, expiry: u64) -> VerifiedCapabilityChain {
+        chain_valid_from(cap_id, 10, expiry)
+    }
+
+    fn chain_valid_from(cap_id: u128, start: u64, expiry: u64) -> VerifiedCapabilityChain {
         let cap = Capability::issue(
             CapabilityId::new(cap_id),
             full_ops(),
             generous_budget(),
-            LogicalTime::new(10),
+            LogicalTime::new(start),
             LogicalTime::new(expiry),
         )
         .expect("issue cap");
@@ -536,6 +540,20 @@ mod linux_crash_stages {
 
         let fresh = reopen_in_service(scratch.path().join("node"), A::OBJECT_FORMAT, inc);
         let fresh_req = cmd_req(&fresh);
+
+        // The effect was recorded at 15. A run may be 3 seconds ahead of the
+        // clock, so an agent that asks at once is answered; an observer from
+        // before the run is not.
+        for (now, answered) in [(11, false), (12, true)] {
+            let observed = fresh.runtime().block_on(fresh.recover_agent_execution_in(
+                &fresh_req,
+                &journal_dir,
+                OWNER,
+                LogicalTime::new(now),
+                false,
+            ));
+            assert_eq!(observed.is_ok(), answered, "recovery at {now}");
+        }
 
         // Passive recovery MUST report undecided with unsettled obligations —
         // absence NEVER proves non-commit and NEVER silently rolls back!
@@ -1011,6 +1029,166 @@ mod linux_crash_stages {
         );
         assert_eq!(marker_count(&marker), 1);
         fresh.shutdown().expect("fresh shutdown");
+    }
+
+    /// A verifier needs time. The candidate that was staged at 10 is published
+    /// at 5000 with a capability that did not exist at 10, and is still the
+    /// candidate that was signed (`frankengit-vr0gu`).
+    fn run_candidate_published_long_after_staging<A: GitHashAlgorithm>() {
+        let scratch = TempDir::new(&format!("late-{}", A::OBJECT_FORMAT.as_str()));
+        let marker = scratch.path().join("exec.log");
+        let (node, seed) = seed_repo_with_workflow(&scratch, A::OBJECT_FORMAT, &marker);
+        let req = cmd_req(&node);
+        let key = b"vr0gu-published-later";
+        let stage_chain = single_chain(1_007, 10_000);
+        let stage_req = default_request(
+            10_007,
+            key,
+            seed.commit,
+            scratch.path().join("stage"),
+            &stage_chain,
+            AgentCheckStrategy::TrustedCandidateWorkflow {
+                workflow_path: b"workflow.yml".to_vec(),
+                read_prefixes: vec![b"src".to_vec(), b"workflow.yml".to_vec()],
+                limits: workflow_limits(),
+            },
+        );
+        let staged = node
+            .runtime()
+            .block_on(node.stage_agent_candidate_for_verification_in::<A>(&req, &stage_req))
+            .expect("stage");
+        assert_eq!(staged.staged_at, LogicalTime::new(10));
+        assert_eq!(staged.run_expires_at, LogicalTime::new(10_000));
+
+        let late_chain = chain_valid_from(2_007, 4_000, 20_000);
+        let late = |journal: &str, now: u64| {
+            let mut request = default_request(
+                10_007,
+                key,
+                seed.commit,
+                scratch.path().join(journal),
+                &late_chain,
+                AgentCheckStrategy::VerifiedExternalReceipt {
+                    expected_report_sha256: staged.check_evidence.report_sha256,
+                    receipt: staged.check_evidence.clone(),
+                    requested_workflow_path: None,
+                },
+            );
+            request.logical_now = LogicalTime::new(now);
+            request.run_expiry = LogicalTime::new(now + 3_600);
+            request
+        };
+        let run = |request: &AgentExecutionRequest<'_>| {
+            node.runtime()
+                .block_on(node.execute_agent_run_trusted_local_in::<A>(&req, request))
+        };
+        let changed = |request: &AgentExecutionRequest<'_>| match run(request) {
+            Err(AgentExecutionRefusal::StagedCandidateChanged { changed }) => changed,
+            other => panic!("expected StagedCandidateChanged, got {other:?}"),
+        };
+
+        // The caller offers a longer lease; the one of the staged run counts.
+        assert!(matches!(
+            run(&late("lease", 10_000)),
+            Err(AgentExecutionRefusal::LeaseExpired {
+                now_unix: 10_000,
+                expires_at_unix: 10_000,
+            })
+        ));
+
+        // Each part of the request that was staged is named when it differs.
+        let mut request = late("patch", 5_000);
+        request.patch_bytes = String::from_utf8(edit_patch())
+            .expect("utf-8 patch")
+            .replace("after_rtqa_crash", "after_rtqa_crash_2")
+            .into_bytes();
+        assert_eq!(changed(&request), "the patch");
+        let mut request = late("message", 5_000);
+        request.metadata.message = b"another message\n".to_vec();
+        assert_eq!(
+            changed(&request),
+            "the commit author, committer, date or message"
+        );
+        let mut request = late("paths", 5_000);
+        request
+            .write_paths
+            .push(TreePath::parse_default(b"src/other.rs").expect("path"));
+        assert_eq!(changed(&request), "the granted paths");
+        let mut request = late("run", 5_000);
+        request.run_id = RunId::new(10_008);
+        assert_eq!(
+            changed(&request),
+            "the run id, principal, operations or budget"
+        );
+        let mut request = late("approval", 5_000);
+        request.expected_approval = PlanApproval::Granted {
+            approval_root: approval_digest(0x56),
+        };
+        assert_eq!(changed(&request), "the plan approval");
+        let mut request = late("target", 5_000);
+        request.target = AgentTargetBranch::CreateNewBranch {
+            source_reference: main_ref(),
+            source_commit: seed.commit,
+            destination_reference: RefName::try_new(b"refs/heads/other").expect("ref"),
+        };
+        assert_eq!(changed(&request), "the target branch");
+
+        // The times in the manifest are for the verifier; edited ones are refused.
+        let times = |staged_at, expires_at| {
+            node.check_candidate_manifest_times(&staged.check_evidence, staged_at, expires_at)
+        };
+        times(Some(10), Some(10_000)).expect("unedited times");
+        for (staged_at, expires_at) in [
+            (Some(11), Some(10_000)),
+            (Some(10), Some(99_000)),
+            (None, None),
+        ] {
+            assert!(matches!(
+                times(staged_at, expires_at),
+                Err(AgentExecutionRefusal::AlteredCandidateManifest(_))
+            ));
+        }
+        assert_eq!(current_main_tip(&node), seed.commit);
+
+        let first = run(&late("first", 5_000)).expect("publish long after staging");
+        assert!(matches!(
+            first.terminal_outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(first.subject_id, staged.ecc_id);
+        assert_eq!(
+            first.candidate_commit.to_string(),
+            staged.candidate_commit_oid
+        );
+        assert!(!first.log.recovered_without_reexecution);
+        assert_eq!(current_main_tip(&node), first.candidate_commit);
+        assert_eq!(marker_count(&marker), 1, "the check ran once, at staging");
+
+        // The same command again, with a new journal directory: the reply of the
+        // first one was lost. The branch has moved, and still the answer is the
+        // first decision.
+        let again = run(&late("again", 6_000)).expect("retry");
+        assert_eq!(again.tx_id, first.tx_id);
+        assert_eq!(again.candidate_commit, first.candidate_commit);
+        assert_eq!(again.terminal_outcome, first.terminal_outcome);
+        assert!(again.log.recovered_without_reexecution);
+        assert_eq!(current_main_tip(&node), first.candidate_commit);
+
+        // Not a retry: the same key with another patch, and another key.
+        let mut request = late("again-patch", 6_000);
+        request.patch_bytes.extend_from_slice(b"\n");
+        assert_eq!(changed(&request), "the patch");
+        let mut request = late("again-key", 6_000);
+        request.idempotency_key = IdempotencyKey::new(b"vr0gu-another-key".to_vec()).expect("key");
+        assert_eq!(changed(&request), "the branch it is based on has moved");
+        assert_eq!(current_main_tip(&node), first.candidate_commit);
+        node.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn candidate_published_long_after_staging_sha1_and_sha256() {
+        run_candidate_published_long_after_staging::<Sha1>();
+        run_candidate_published_long_after_staging::<Sha256>();
     }
 
     #[test]

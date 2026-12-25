@@ -1432,49 +1432,35 @@ def run_ac2_agent_settle(
     manifest_path = settle_area / "manifest.json"
     att_path = settle_area / "att.json"
     j_ok = settle_area / "j_ok"
-    # Warm the fg binary in OS page cache so stage + verify + publish fit comfortably inside 1s.
-    run_cmd([str(fg_bin), "--version"])
-    r_exec: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(10):
-        # `execute-ecc` derives `ecc_id` using whole-second wall-clock `logical_now`,
-        # so align `--stage-candidate-only` and publish right at the start of a fresh Unix second.
-        frac = time.time() % 1.0
-        if frac > 0.05:
-            time.sleep(1.005 - frac)
-        stage_dir = settle_area / f"j_stage_{attempt}"
-        j_ok = settle_area / f"j_ok_{attempt}"
-        r_stage = run_cmd(
-            native_base(stage_dir)
-            + ["--stage-candidate-only", "--candidate-manifest-out", str(manifest_path)]
-        )
-        if r_stage.returncode != 0:
-            raise RuntimeError(f"execute-ecc stage failed: {r_stage.stdout} {r_stage.stderr}")
-        r_att = run_cmd(
-            [
-                str(fg_bin),
-                "agent",
-                "verify-ecc",
-                "--verifier-key-file",
-                str(verif_key),
-                "--candidate-manifest",
-                str(manifest_path),
-                "--verifier-facts-seed",
-                "7000",
-                "--output",
-                str(att_path),
-            ]
-        )
-        if r_att.returncode != 0:
-            raise RuntimeError(f"agent verify-ecc failed: {r_att.stdout} {r_att.stderr}")
-        r_exec = run_cmd(
-            native_base(j_ok)
-            + ["--candidate-manifest", str(manifest_path), "--verifier-attestation", str(att_path)]
-        )
-        if r_exec.returncode == 0:
-            break
-        if "OperatorAssertedCheckReceiptRefused" not in r_exec.stdout:
-            break
-    assert r_exec is not None
+    r_stage = run_cmd(
+        native_base(settle_area / "j_stage")
+        + ["--stage-candidate-only", "--candidate-manifest-out", str(manifest_path)]
+    )
+    if r_stage.returncode != 0:
+        raise RuntimeError(f"execute-ecc stage failed: {r_stage.stdout} {r_stage.stderr}")
+    r_att = run_cmd(
+        [
+            str(fg_bin),
+            "agent",
+            "verify-ecc",
+            "--verifier-key-file",
+            str(verif_key),
+            "--candidate-manifest",
+            str(manifest_path),
+            "--verifier-facts-seed",
+            "7000",
+            "--output",
+            str(att_path),
+        ]
+    )
+    if r_att.returncode != 0:
+        raise RuntimeError(f"agent verify-ecc failed: {r_att.stdout} {r_att.stderr}")
+    # A verifier takes longer than a second. The candidate must keep its identity.
+    time.sleep(1.1)
+    r_exec = run_cmd(
+        native_base(j_ok)
+        + ["--candidate-manifest", str(manifest_path), "--verifier-attestation", str(att_path)]
+    )
     if r_exec.returncode != 0:
         raise RuntimeError(f"execute-ecc publish failed: {r_exec.stdout} {r_exec.stderr}")
     exec_doc = json.loads(r_exec.stdout)

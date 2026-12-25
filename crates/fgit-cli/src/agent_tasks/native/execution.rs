@@ -247,7 +247,7 @@ pub(super) fn execute(
         None
     } else {
         args.candidate_manifest
-            .map(load_check_evidence_from_manifest)
+            .map(|path| load_check_evidence_from_manifest(node, path))
             .transpose()?
     };
 
@@ -781,13 +781,15 @@ fn populate_execution_report(
     report.put("candidate_tree", text(&log.candidate_tree_oid));
     report.put("outcome", text(&log.outcome_label));
     report.put("journal_dir", text(journal_dir.to_string_lossy()));
+    // A retry that returns the first decision writes no envelope of its own.
+    let envelope_path = journal_dir.join(EXECUTION_ENVELOPE_FILENAME);
     report.put(
         "envelope_path",
-        text(
-            journal_dir
-                .join(EXECUTION_ENVELOPE_FILENAME)
-                .to_string_lossy(),
-        ),
+        if envelope_path.exists() {
+            text(envelope_path.to_string_lossy())
+        } else {
+            Value::Null
+        },
     );
     report.put(
         "effect_journal_tail",
@@ -819,7 +821,10 @@ fn populate_execution_report(
 }
 
 #[cfg(target_os = "linux")]
-fn load_check_evidence_from_manifest(path: &Path) -> Result<ExecutedCheckEvidence, String> {
+fn load_check_evidence_from_manifest(
+    node: &OneNode,
+    path: &Path,
+) -> Result<ExecutedCheckEvidence, String> {
     let raw = files::read(path, MAX_VERIFIER_ATTESTATION_BYTES, false)?;
     let parsed = json::parse_with(&raw, SPEC_LIMITS).map_err(|err| err.to_string())?;
     let obj = parsed
@@ -840,7 +845,7 @@ fn load_check_evidence_from_manifest(path: &Path) -> Result<ExecutedCheckEvidenc
         return Err("candidate manifest missing bool check_workspaces_closed".into());
     };
     let containment_note = req_str(obj, "check_containment_note")?.to_owned();
-    Ok(ExecutedCheckEvidence {
+    let evidence = ExecutedCheckEvidence {
         subject_id,
         command_label,
         workflow_blob_hex,
@@ -858,7 +863,14 @@ fn load_check_evidence_from_manifest(path: &Path) -> Result<ExecutedCheckEvidenc
         // only promotes to NodeProduced after matching its own persisted check
         // execution record byte-for-byte.
         provenance: CheckReceiptProvenance::OperatorAsserted,
-    })
+    };
+    node.check_candidate_manifest_times(
+        &evidence,
+        opt_u64(obj, "staged_at_unix")?,
+        opt_u64(obj, "run_expires_at_unix")?,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(evidence)
 }
 
 #[cfg(target_os = "linux")]

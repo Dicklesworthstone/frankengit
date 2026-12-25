@@ -394,7 +394,6 @@ def run_format(fg: str, fg_mcp: str, work: Path, fmt: str) -> dict:
                 "idempotency_key": f"rtqa-e2e-pub-{fmt}",
                 "journal_dir": str(jdir),
                 "settle_ack": True,
-                "observed_at": 120,
             }}),
             ("tools/call", {"name": "frankengit_agent_recover_ecc", "arguments": {
                 "idempotency_key": "missing-key",

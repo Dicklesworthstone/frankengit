@@ -1389,13 +1389,13 @@ def main() -> int:
                 fmt,
                 "--journal-dir",
                 str(j_ok),
-                "--observed-at",
-                "200",
             ],
             expect_ok=False,
         )
-        assert abort_started.returncode != 0, (
-            "abort-reservation MUST refuse on an already-started/committed run"
+        assert abort_started.returncode != 0 and "State(" in abort_started.stdout, (
+            "abort-reservation must refuse a started run because of its state",
+            abort_started.returncode,
+            abort_started.stdout,
         )
 
         j_crashed = area / "j-crashed-reserve"
@@ -1421,8 +1421,6 @@ def main() -> int:
                     fmt,
                     "--journal-dir",
                     str(j_crashed),
-                    "--observed-at",
-                    "201",
                 ],
             ).stdout
         )
@@ -1449,8 +1447,6 @@ def main() -> int:
                     fmt,
                     "--journal-dir",
                     str(j_crashed),
-                    "--observed-at",
-                    "202",
                 ],
             ).stdout
         )

@@ -141,6 +141,18 @@ pub const MAX_UNTRUSTED_INSTRUCTION_BYTES: usize = 64 * 1024;
 /// Durable filename inside the execution journal directory.
 pub const EXECUTION_ENVELOPE_FILENAME: &str = "execution-envelope.fg-exec";
 
+/// How many seconds the steps of a run may lie ahead of the clock. They are
+/// numbered in whole seconds after the staging time, so that their order is
+/// recorded, and publication is the third.
+const RUN_CLOCK_LEAD_SECONDS: u64 = 3;
+
+/// When a recovery that begins at `now` looks at a run. Its journal refuses an
+/// observer who comes before a recorded step, and an agent whose connection
+/// broke asks again at once.
+const fn after_every_step(now: LogicalTime) -> LogicalTime {
+    LogicalTime::new(now.value().saturating_add(RUN_CLOCK_LEAD_SECONDS))
+}
+
 /// Optional model and harness provenance bound into end-to-end execution logs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelHarnessProvenance {
@@ -846,9 +858,130 @@ pub struct StagedAgentCandidate {
     pub candidate_commit_oid: String,
     pub candidate_tree_oid: String,
     pub check_evidence: ExecutedCheckEvidence,
+    /// The time this candidate was fixed at. `ecc_id` is derived from it.
+    pub staged_at: LogicalTime,
+    /// End of the run's lease. The candidate must be published before it.
+    pub run_expires_at: LogicalTime,
+}
+
+/// The two times that are part of a candidate's identity.
+///
+/// Publication derives the candidate again, possibly much later, and has to
+/// arrive at the same `ecc_id`. It therefore uses these times and not its own
+/// clock, and it takes them from the node's record, never from the caller. The
+/// clock at publication decides expiry and revocation, nothing else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CandidateTimes {
+    staged_at: LogicalTime,
+    run_expires_at: LogicalTime,
+}
+
+/// What the node recorded when it staged a candidate.
+struct RecordedCandidate {
+    times: CandidateTimes,
+    base_head_id: String,
+}
+
+/// One part of what the caller chose about a candidate.
+///
+/// The digests are kept in the node's record only, so that publication can say
+/// which part differs from what was staged.
+struct CandidateInput {
+    key: &'static str,
+    description: &'static str,
+    digest: [u8; 32],
+}
+
+type CandidateInputDigests = [CandidateInput; 6];
+
+fn candidate_input_digests(input: &AgentExecutionRequest<'_>) -> CandidateInputDigests {
+    fn part(key: &'static str, description: &'static str, fields: &[&[u8]]) -> CandidateInput {
+        let mut frame = b"frankengit.agent.candidate-input/v1\0".to_vec();
+        for field in std::iter::once(key.as_bytes()).chain(fields.iter().copied()) {
+            frame.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            frame.extend_from_slice(field);
+        }
+        CandidateInput {
+            key,
+            description,
+            digest: sha256_digest(&frame),
+        }
+    }
+
+    let (kind, publication) = match &input.target {
+        AgentTargetBranch::UpdateExisting { reference, .. } => (b"update".as_slice(), reference),
+        AgentTargetBranch::CreateNewBranch {
+            destination_reference,
+            ..
+        } => (b"create".as_slice(), destination_reference),
+    };
+    let mut paths: Vec<&[u8]> = vec![b"read"];
+    paths.extend(input.read_paths.iter().map(TreePath::as_bytes));
+    paths.push(b"write");
+    paths.extend(input.write_paths.iter().map(TreePath::as_bytes));
+    let mut budget = Vec::new();
+    for grade in Grade::ALL {
+        budget.extend_from_slice(&input.run_budget.get(grade).to_be_bytes());
+    }
+    let (approval_kind, approval_root) = match &input.expected_approval {
+        PlanApproval::NotRequired { policy_root } => (b"not-required".as_slice(), policy_root),
+        PlanApproval::Granted { approval_root } => (b"granted".as_slice(), approval_root),
+    };
+    [
+        part(
+            "target",
+            "the target branch",
+            &[
+                kind,
+                input.target.source_reference().as_bytes(),
+                input.target.source_commit().as_bytes(),
+                publication.as_bytes(),
+            ],
+        ),
+        part("patch", "the patch", &[&input.patch_bytes]),
+        part(
+            "commit",
+            "the commit author, committer, date or message",
+            &[
+                input.metadata.author.as_bytes(),
+                input.metadata.committer.as_bytes(),
+                &input.metadata.timestamp.to_be_bytes(),
+                &input.metadata.message,
+            ],
+        ),
+        part("paths", "the granted paths", &paths),
+        part(
+            "run",
+            "the run id, principal, operations or budget",
+            &[
+                &input.run_id.value().to_be_bytes(),
+                input.principal.as_bytes(),
+                &input.allowed_operations.bits().to_be_bytes(),
+                &budget,
+            ],
+        ),
+        part(
+            "approval",
+            "the plan approval",
+            &[approval_kind, approval_root.bytes().as_bytes()],
+        ),
+    ]
 }
 
 impl StagedAgentCandidate {
+    /// The node's own record of a staged candidate: the manifest plus the
+    /// digests of the inputs it was staged from.
+    fn to_node_record(&self, inputs: &CandidateInputDigests) -> String {
+        let mut out = self.to_json();
+        out.pop();
+        out.push_str(",\"candidate_inputs\":{");
+        for (index, input) in inputs.iter().enumerate() {
+            push_kv_str(&mut out, input.key, &hex_bytes(&input.digest), index > 0);
+        }
+        out.push_str("}}");
+        out
+    }
+
     /// Deterministic canonical JSON representation consumed by `fg agent verify-ecc`.
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -960,6 +1093,13 @@ impl StagedAgentCandidate {
             self.check_evidence.provenance.as_str(),
             true,
         );
+        push_kv_u64(&mut out, "staged_at_unix", self.staged_at.value(), true);
+        push_kv_u64(
+            &mut out,
+            "run_expires_at_unix",
+            self.run_expires_at.value(),
+            true,
+        );
         out.push('}');
         out
     }
@@ -1045,6 +1185,12 @@ pub enum AgentExecutionRefusal {
     },
     OperatorAssertedCheckReceiptRefused(&'static str),
     AlteredCandidateManifest(&'static str),
+    /// The node staged this candidate, but something it was staged from is
+    /// different now, so what the verifier signed is no longer what would be
+    /// published. `changed` names the part.
+    StagedCandidateChanged {
+        changed: &'static str,
+    },
     ForgedToolReceipt(&'static str),
     ContainmentIncomplete(&'static str),
     Protocol(Box<ProtocolRefusal>),
@@ -1069,6 +1215,13 @@ pub enum AgentExecutionRefusal {
 
 impl fmt::Display for AgentExecutionRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::StagedCandidateChanged { changed } = self {
+            return write!(
+                f,
+                "agent execution refused: StagedCandidateChanged: {changed}; stage the candidate \
+                 again and have the new one signed"
+            );
+        }
         write!(f, "agent execution refused: {self:?}")
     }
 }
@@ -1940,6 +2093,9 @@ impl OneNode {
 }
 
 struct StagedCandidateParts<A: GitHashAlgorithm> {
+    times: CandidateTimes,
+    /// The caller's clock, never before the candidate was staged.
+    publication_now: LogicalTime,
     run: IntentRun,
     run_commitment: IntentRunCommitment,
     authenticated: fgit_authority::AuthenticatedHead,
@@ -1990,6 +2146,23 @@ impl OneNode {
                 expires_at_unix: input.run_expiry.value(),
             });
         }
+        // A candidate the node already staged keeps the times it was staged
+        // with; otherwise it could never get the `ecc_id` the verifier signed.
+        let recorded = self.recorded_candidate_for(input)?;
+        let times = recorded.as_ref().map_or(
+            CandidateTimes {
+                staged_at: input.logical_now,
+                run_expires_at: input.run_expiry,
+            },
+            |record| record.times,
+        );
+        let publication_now = input.logical_now.max(times.staged_at);
+        if times.run_expires_at <= publication_now {
+            return Err(AgentExecutionRefusal::LeaseExpired {
+                now_unix: publication_now.value(),
+                expires_at_unix: times.run_expires_at.value(),
+            });
+        }
         if let Some(ref untrusted) = input.untrusted_instruction_text {
             validate_untrusted_instruction_text(untrusted)?;
         }
@@ -2023,16 +2196,22 @@ impl OneNode {
         let original_read = authenticated.receipt().clone();
         let authority_receipt = AuthorityReadReceipt::from_authenticated_head(
             &authenticated,
-            input.logical_now,
+            times.staged_at,
             sha256_digest(AGENT_EXECUTION_PROFILE.as_bytes()),
         )
         .map_err(|err| AgentExecutionRefusal::Protocol(Box::new(err)))?;
+        if let Some(record) = &recorded
+            && record.base_head_id
+                != hex_bytes(&head_digest_bytes(&authority_receipt.authority_head_id())?)
+        {
+            return Err(self.refusal_for_moved_head_in(request, input).await);
+        }
         let run = IntentRun::new_authenticated(
             input.run_id,
             authority_receipt.clone(),
             input.allowed_operations,
             input.run_budget,
-            input.run_expiry,
+            times.run_expires_at,
         )
         .map_err(|err| AgentExecutionRefusal::Planning(err.to_string()))?;
         let run_commitment = run
@@ -2041,10 +2220,10 @@ impl OneNode {
 
         // 2. Enforce live canonical capability revocations across the ENTIRE chain
         // (including every ancestor capability) BEFORE workspace/check execution!
-        let max_age = input
-            .run_expiry
+        let max_age = times
+            .run_expires_at
             .value()
-            .checked_sub(input.logical_now.value())
+            .checked_sub(publication_now.value())
             .filter(|age| *age > 0)
             .ok_or(AgentExecutionRefusal::InvalidInput(
                 "invalid run expiry window",
@@ -2055,7 +2234,7 @@ impl OneNode {
             self.tenant_id,
             &self.head_key,
             &run,
-            input.logical_now,
+            publication_now,
             max_age,
             fgit_agent::MAX_CAPABILITY_REVOCATIONS,
             1_024,
@@ -2084,7 +2263,7 @@ impl OneNode {
         // 3. Collect live 10-component generation-bound situation via sjzo collector.
         let mut sit_req = AgentSituationCollectionRequest::new(
             &run,
-            LogicalTime::new(input.logical_now.value().saturating_add(1)),
+            LogicalTime::new(times.staged_at.value().saturating_add(1)),
             input.target.source_reference().clone(),
         );
         sit_req.principal = Some(input.principal);
@@ -2103,7 +2282,7 @@ impl OneNode {
             input.write_paths.clone(),
         );
         let visibility = RefVisibility::new();
-        let patch_now_time = LogicalTime::new(input.logical_now.value().saturating_add(1));
+        let patch_now_time = LogicalTime::new(times.staged_at.value().saturating_add(1));
         let patch_input = AgentWorkspacePatchInput {
             run: &run,
             reference: input.target.source_reference(),
@@ -2143,10 +2322,14 @@ impl OneNode {
             let sit_digest = sha256_digest(situation.to_json_log_line().as_bytes());
             let packet = ContextPacket::build(
                 authority_receipt.clone(),
+                // The capability is deliberately not part of the packet. The one
+                // used for publication may be narrowed to this very `ecc_id`, so
+                // the `ecc_id` cannot depend on it. The broker binds the chain to
+                // the effect, and the envelope and the log name it.
                 ContextControl::new(
                     *situation.receipt.situation_id().as_bytes(),
                     ClassSet::from_classes(&[OperationClass::ReadCanonicalObject]),
-                    cap_chain_digest,
+                    sha256_digest(b"frankengit.agent.execution.exact-situation-context/v1\0"),
                     vec![],
                     vec![],
                 ),
@@ -2248,6 +2431,13 @@ impl OneNode {
                     ));
                 }
                 let base_head_id = head_digest_bytes(&authority_receipt.authority_head_id())?;
+                // Inputs and authority head are the recorded ones, so only what
+                // the node itself observed can differ here.
+                if recorded.is_some() && receipt.subject_id != *subject.subject_id() {
+                    return Err(AgentExecutionRefusal::StagedCandidateChanged {
+                        changed: "the situation the node observed",
+                    });
+                }
                 let verified_receipt = self.authenticate_external_check_receipt(
                     receipt,
                     expected_report_sha256,
@@ -2263,6 +2453,8 @@ impl OneNode {
         };
 
         Ok(Box::new(StagedCandidateParts {
+            times,
+            publication_now,
             run,
             run_commitment,
             authenticated,
@@ -2297,6 +2489,8 @@ impl OneNode {
     ) -> Result<Box<PreparedAgentExecution<A>>, AgentExecutionRefusal> {
         let parts = Box::pin(self.stage_candidate_and_run_check_in::<A>(request, input)).await?;
         let StagedCandidateParts {
+            times,
+            publication_now,
             run,
             run_commitment,
             authenticated,
@@ -2323,17 +2517,17 @@ impl OneNode {
         let enforce_real_clock_expiry = input.require_signed_verifier_attestations
             && input.logical_now.value() >= 1_700_000_000;
         let effective_now = if enforce_real_clock_expiry {
-            input
-                .logical_now
+            publication_now
                 .value()
                 .max(current_authority_unix_seconds())
         } else {
-            input.logical_now.value()
+            publication_now.value()
         };
-        if input.run_expiry.value() <= effective_now {
+        let lease_end = times.run_expires_at.min(input.run_expiry);
+        if lease_end.value() <= effective_now {
             return Err(AgentExecutionRefusal::LeaseExpired {
                 now_unix: effective_now,
-                expires_at_unix: input.run_expiry.value(),
+                expires_at_unix: lease_end.value(),
             });
         }
         let base_head_id = head_digest_bytes(&authority_receipt.authority_head_id())?;
@@ -2488,8 +2682,8 @@ impl OneNode {
                 sha256_digest_typed(situation.receipt.situation_id().as_bytes()),
             ),
         ];
-        let observed_at = LogicalTime::new(input.logical_now.value().saturating_add(2));
-        let recon_at = LogicalTime::new(input.logical_now.value().saturating_add(1));
+        let observed_at = LogicalTime::new(times.staged_at.value().saturating_add(2));
+        let recon_at = LogicalTime::new(times.staged_at.value().saturating_add(1));
         let reconciliation = RunReconciliationReport::build(&run, broker.records(), recon_at)
             .map_err(|err| AgentExecutionRefusal::Planning(err.to_string()))?;
         let transaction = candidate
@@ -2589,7 +2783,9 @@ impl OneNode {
             target_ref,
             enforce_real_clock_expiry,
             provenance: input.provenance.clone(),
-            logical_now: LogicalTime::new(input.logical_now.value().saturating_add(3)),
+            // The broker checks lease and capability against the time of the
+            // publication, not against the time of the candidate.
+            logical_now: after_every_step(times.staged_at).max(LogicalTime::new(effective_now)),
             logical_tick: input.logical_tick,
         }))
     }
@@ -2642,6 +2838,7 @@ impl OneNode {
         // Persist pre-submission envelope durably BEFORE irreversible start so a
         // crash at start/CAS/ACK is 100% recoverable in a fresh process.
         write_execution_envelope_atomic(&prepared.journal_dir, &prepared.envelope)?;
+        self.persist_candidate_publication(&prepared.check_evidence, &prepared.envelope)?;
 
         let clock = self
             .trusted_local_agent_publication_clock(prepared.logical_now, prepared.logical_tick)
@@ -2710,6 +2907,7 @@ impl OneNode {
         let obligations_outstanding = u64::from(!close_report.is_quiescent());
         prepared.envelope.effect_journal_tail = final_tail;
         write_execution_envelope_atomic(&prepared.journal_dir, &prepared.envelope)?;
+        self.persist_candidate_publication(&prepared.check_evidence, &prepared.envelope)?;
 
         let mut containment = prepared.check_evidence.containment.clone();
         containment.obligations_outstanding = obligations_outstanding;
@@ -2718,10 +2916,7 @@ impl OneNode {
                 format!("broker_close_containment_failure:{close_report:?}");
         }
 
-        let outcome_label = match &terminal_outcome.outcome {
-            DecisionOutcome::Committed { .. } => "committed".to_owned(),
-            DecisionOutcome::Refused { code, .. } => format!("refused:{code:?}"),
-        };
+        let outcome_label = outcome_label(&terminal_outcome.outcome);
         let log = AgentExecutionLog {
             profile: AGENT_EXECUTION_PROFILE,
             action: "execute",
@@ -2802,9 +2997,11 @@ impl OneNode {
             candidate_commit_oid: parts.candidate.candidate().candidate_commit.to_string(),
             candidate_tree_oid: parts.candidate.candidate().root_tree.to_string(),
             check_evidence: parts.check_evidence,
+            staged_at: parts.times.staged_at,
+            run_expires_at: parts.times.run_expires_at,
         };
         if staged.check_evidence.provenance == CheckReceiptProvenance::NodeProduced {
-            self.persist_node_check_receipt(&staged)?;
+            self.persist_node_check_receipt(&staged, &candidate_input_digests(input))?;
         }
         Ok(staged)
     }
@@ -2818,6 +3015,9 @@ impl OneNode {
         request: &NodeRequestContext,
         input: &AgentExecutionRequest<'_>,
     ) -> Result<Box<AgentExecutionReceipt>, AgentExecutionRefusal> {
+        if let Some(first) = Box::pin(self.first_decision_for_candidate_in(request, input)).await? {
+            return Ok(first);
+        }
         let prepared = Box::pin(self.prepare_and_check_agent_run_in::<A>(request, input)).await?;
         Box::pin(self.publish_prepared_agent_run_in(request, prepared, input.capability_chain))
             .await
@@ -2855,6 +3055,7 @@ impl OneNode {
             ));
         }
         let effect_id = fgit_agent::EffectId::new(envelope.effect_id);
+        let observed_at = after_every_step(observed_at);
 
         let (recovered_journal, observed_transaction, settlement_applied) = if settle_ack {
             match Box::pin(
@@ -2925,64 +3126,26 @@ impl OneNode {
         let reconciliation = recovered_journal
             .reconciliation_report(observed_at)
             .map_err(AgentExecutionRefusal::Journal)?;
-        let outcome_label = match &observed_transaction {
-            Some(obs) => match &obs.terminal().outcome {
-                DecisionOutcome::Committed { .. } => "committed".to_owned(),
-                DecisionOutcome::Refused { code, .. } => format!("refused:{code:?}"),
-            },
-            None => "undecided".to_owned(),
-        };
+        let outcome_label = observed_transaction.as_ref().map_or_else(
+            || "undecided".to_owned(),
+            |obs| outcome_label(&obs.terminal().outcome),
+        );
         let obligations_outstanding = u64::from(reconciliation.counts().unsettled());
-        let log = AgentExecutionLog {
-            profile: AGENT_EXECUTION_PROFILE,
-            action: "recover",
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            incarnation_id: self.repository_incarnation_id(),
-            source_head_id: envelope.source_head_hex.clone(),
-            source_commit_oid: envelope.source_commit_hex.clone(),
-            candidate_commit_oid: envelope.candidate_commit_hex.clone(),
-            candidate_tree_oid: envelope.candidate_tree_hex.clone(),
-            target_ref: String::from_utf8_lossy(&envelope.target_ref).into_owned(),
-            run_id: envelope.run_id,
-            run_commitment_hex: hex_bytes(&envelope.run_commitment),
-            situation_id_hex: String::new(),
-            observed_situation_components: 0,
-            capability_chain_digest_hex: hex_bytes(&envelope.capability_chain_digest),
-            provenance: envelope.provenance.clone(),
-            check_command: "recovered_without_reexecution".to_owned(),
-            check_exit_code: envelope.check_exit_code,
-            check_report_sha256_hex: hex_bytes(&envelope.check_report_sha256),
-            check_receipt_provenance: CheckReceiptProvenance::NodeProduced.as_str(),
-            budget_reserved_bytes: recovered_journal
-                .original_run()
-                .resource_budget()
-                .get(Grade::Bytes),
-            budget_reserved_cpu_micros: recovered_journal
-                .original_run()
-                .resource_budget()
-                .get(Grade::CpuMicros),
-            budget_consumed_bytes: 0,
-            budget_consumed_objects: 0,
-            containment: ContainmentEvidence {
+        let budget = recovered_journal.original_run().resource_budget();
+        let log = self.log_from_envelope(
+            "recover",
+            &envelope,
+            (budget.get(Grade::Bytes), budget.get(Grade::CpuMicros)),
+            ContainmentEvidence {
                 processes_reaped: 0,
                 workspaces_closed: true,
                 obligations_outstanding,
                 secrets_revoked: true,
                 containment_note: "passive_recovery_started_no_processes".to_owned(),
             },
-            ecc_subject_id_hex: hex_bytes(&envelope.subject_id),
-            ecc_binding_id_hex: hex_bytes(&envelope.publication_binding_id),
-            verifier_classifications: Vec::new(),
-            deciding_verifier_keys: Vec::new(),
-            deciding_rule: "passive_recovery_from_canonical_decision".to_owned(),
-            unestablished_dimensions: Vec::new(),
-            effect_id_hex: format!("{:032x}", envelope.effect_id),
-            tx_id: envelope.tx_id,
-            journal_tail: envelope.effect_journal_tail,
+            "passive_recovery_from_canonical_decision",
             outcome_label,
-            recovered_without_reexecution: true,
-        };
+        );
 
         Ok(Box::new(RecoveredAgentExecution {
             envelope,
@@ -3028,7 +3191,7 @@ impl OneNode {
                 envelope.effect_journal_tail,
                 fgit_agent::EffectId::new(envelope.effect_id),
                 expected_principal,
-                observed_at,
+                after_every_step(observed_at),
             )
             .await
             .map_err(|err| AgentExecutionRefusal::AbortReservation(Box::new(err)))?;
@@ -3373,6 +3536,13 @@ fn push_kv_i64(out: &mut String, key: &str, value: i64, comma: bool) {
     let _ = write!(out, "{value}");
 }
 
+fn outcome_label(outcome: &DecisionOutcome) -> String {
+    match outcome {
+        DecisionOutcome::Committed { .. } => "committed".to_owned(),
+        DecisionOutcome::Refused { code, .. } => format!("refused:{code:?}"),
+    }
+}
+
 fn head_digest_bytes(head: &RepositoryAuthorityHeadId) -> Result<[u8; 32], AgentExecutionRefusal> {
     <[u8; 32]>::try_from(head.as_internal_object_id().digest().as_bytes()).map_err(|_| {
         AgentExecutionRefusal::Authority("authority head identity digest must be 32 bytes".into())
@@ -3396,9 +3566,384 @@ impl OneNode {
             .join(format!("{key_hex}.json"))
     }
 
+    /// Where the envelope of one publication attempt for a staged candidate is
+    /// kept, so that a retry finds the first decision without the journal
+    /// directory of the first attempt.
+    fn candidate_publication_dir(
+        &self,
+        subject_id: &[u8; 32],
+        workflow_path: &str,
+        principal: PrincipalId,
+        idempotency_key: &[u8],
+    ) -> PathBuf {
+        let mut attempt = b"frankengit/agent-candidate-publication/v1\0".to_vec();
+        attempt.extend_from_slice(principal.as_bytes());
+        attempt.extend_from_slice(idempotency_key);
+        self.node_check_receipt_path(subject_id, workflow_path)
+            .with_extension(format!(
+                "{}.publication",
+                hex_bytes(&sha256_digest(&attempt))
+            ))
+    }
+
+    /// Keeps a copy of the envelope next to the node's record of the candidate.
+    /// Candidates the node did not stage have no record and need no copy.
+    fn persist_candidate_publication(
+        &self,
+        check: &ExecutedCheckEvidence,
+        envelope: &AgentExecutionEnvelope,
+    ) -> Result<(), AgentExecutionRefusal> {
+        if self
+            .read_node_check_receipt(&check.subject_id, &check.command_label)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        write_execution_envelope_atomic(
+            &self.candidate_publication_dir(
+                &check.subject_id,
+                &check.command_label,
+                envelope.principal,
+                &envelope.idempotency_key,
+            ),
+            envelope,
+        )
+    }
+
+    /// Reads the node's own record of a staged candidate, and refuses a file
+    /// that belongs to another candidate, repository or workflow.
+    fn read_node_check_receipt(
+        &self,
+        subject_id: &[u8; 32],
+        workflow_path: &str,
+    ) -> Result<Option<fgit_schema::json::Object>, AgentExecutionRefusal> {
+        let raw = match fs::read(self.node_check_receipt_path(subject_id, workflow_path)) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(AgentExecutionRefusal::EnvelopeIo("read node check receipt")),
+        };
+        let limits = fgit_schema::json::Limits {
+            input: 64 * 1024,
+            depth: 16,
+            nodes: 4_096,
+            items: 256,
+            string: 16_384,
+        };
+        let parsed = fgit_schema::json::parse_with(&raw, limits).map_err(|_| {
+            AgentExecutionRefusal::AlteredCandidateManifest(
+                "node persisted check receipt could not be parsed",
+            )
+        })?;
+        let record = parsed
+            .object()
+            .ok_or(AgentExecutionRefusal::AlteredCandidateManifest(
+                "node persisted check receipt must be a JSON object",
+            ))?;
+        let names = |key: &str, expected: &str| {
+            record.get(key).and_then(fgit_schema::json::Value::text) == Some(expected)
+        };
+        if !names("tenant_id", &hex_bytes(self.tenant_id.as_bytes()))
+            || !names("repository_id", &hex_bytes(self.repository_id.as_bytes()))
+            || !names("hash_algorithm", self.object_format.as_str())
+            || !names("ecc_id", &hex_bytes(subject_id))
+            || !names("check_command_label", workflow_path)
+        {
+            return Err(AgentExecutionRefusal::AlteredCandidateManifest(
+                "node persisted check receipt belongs to another candidate",
+            ));
+        }
+        Ok(Some(record.clone()))
+    }
+
+    /// The node's record of the candidate the caller wants to publish, after
+    /// checking that the caller still asks for the same candidate.
+    ///
+    /// `None` when the check runs as part of this call, or when the node never
+    /// staged a candidate with that `ecc_id`; such a receipt is judged by
+    /// [`Self::authenticate_external_check_receipt`].
+    fn recorded_candidate_for(
+        &self,
+        input: &AgentExecutionRequest<'_>,
+    ) -> Result<Option<RecordedCandidate>, AgentExecutionRefusal> {
+        let receipt = match &input.check_strategy {
+            #[cfg(target_os = "linux")]
+            AgentCheckStrategy::TrustedCandidateWorkflow { .. } => return Ok(None),
+            AgentCheckStrategy::VerifiedExternalReceipt { receipt, .. } => receipt,
+        };
+        let Some(record) =
+            self.read_node_check_receipt(&receipt.subject_id, &receipt.command_label)?
+        else {
+            return Ok(None);
+        };
+        let time = |key: &str| {
+            record
+                .get(key)
+                .and_then(fgit_schema::json::Value::unsigned)
+                .map(LogicalTime::new)
+        };
+        let (Some(staged_at), Some(run_expires_at), Some(inputs), Some(base_head_id)) = (
+            time("staged_at_unix"),
+            time("run_expires_at_unix"),
+            record
+                .get("candidate_inputs")
+                .and_then(fgit_schema::json::Value::object),
+            record
+                .get("base_head_id")
+                .and_then(fgit_schema::json::Value::text),
+        ) else {
+            return Err(AgentExecutionRefusal::StagedCandidateChanged {
+                changed: "it was staged by an older fg that did not record its time",
+            });
+        };
+        for part in candidate_input_digests(input) {
+            if inputs
+                .get(part.key)
+                .and_then(fgit_schema::json::Value::text)
+                != Some(hex_bytes(&part.digest).as_str())
+            {
+                return Err(AgentExecutionRefusal::StagedCandidateChanged {
+                    changed: part.description,
+                });
+            }
+        }
+        Ok(Some(RecordedCandidate {
+            times: CandidateTimes {
+                staged_at,
+                run_expires_at,
+            },
+            base_head_id: base_head_id.to_owned(),
+        }))
+    }
+
+    /// Checks the times in a caller's candidate manifest against the node's
+    /// record.
+    ///
+    /// They are there for the verifier to read. Publication never uses them, but
+    /// a manifest in which they were edited is not the one that was signed for.
+    pub fn check_candidate_manifest_times(
+        &self,
+        receipt: &ExecutedCheckEvidence,
+        staged_at_unix: Option<u64>,
+        run_expires_at_unix: Option<u64>,
+    ) -> Result<(), AgentExecutionRefusal> {
+        let Some(record) =
+            self.read_node_check_receipt(&receipt.subject_id, &receipt.command_label)?
+        else {
+            return Ok(());
+        };
+        let time = |key: &str| record.get(key).and_then(fgit_schema::json::Value::unsigned);
+        if time("staged_at_unix") != staged_at_unix
+            || time("run_expires_at_unix") != run_expires_at_unix
+        {
+            return Err(AgentExecutionRefusal::AlteredCandidateManifest(
+                "the times in the candidate manifest differ from the node-produced check receipt",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Names the reason why a staged candidate no longer fits the repository.
+    ///
+    /// Any new authority head ends a staged candidate. A verifier key that was
+    /// revoked and a branch that moved are the reasons a caller can act on, so
+    /// they are reported first.
+    async fn refusal_for_moved_head_in(
+        &self,
+        request: &NodeRequestContext,
+        input: &AgentExecutionRequest<'_>,
+    ) -> AgentExecutionRefusal {
+        if input.require_signed_verifier_attestations {
+            let pubkeys: Vec<[u8; 32]> = input
+                .signed_verifiers
+                .iter()
+                .map(|envelope| envelope.payload.verifier_pubkey)
+                .collect();
+            if let Err(refusal) = self
+                .reverify_enrolled_verifiers_at_final_basis_in(
+                    request,
+                    &pubkeys,
+                    input.target.publication_reference(),
+                    None,
+                    false,
+                )
+                .await
+            {
+                return refusal;
+            }
+        }
+        if !request.is_live() {
+            return AgentExecutionRefusal::Cancelled;
+        }
+        let changed = match Box::pin(self.materialize_admission_in(request)).await {
+            Ok(current)
+                if current.snapshot().refs.get(input.target.source_reference())
+                    != Some(&input.target.source_commit()) =>
+            {
+                "the branch it is based on has moved"
+            }
+            Ok(_) => "the repository has a newer state",
+            Err(err) => return AgentExecutionRefusal::Authority(err.to_string()),
+        };
+        AgentExecutionRefusal::StagedCandidateChanged { changed }
+    }
+
+    /// The decision of an earlier publication of the same staged candidate by
+    /// the same principal with the same idempotency key, if there is one.
+    ///
+    /// A successful publication moves the branch, so a caller who lost the reply
+    /// and repeats the command could not derive the candidate a second time.
+    async fn first_decision_for_candidate_in(
+        &self,
+        request: &NodeRequestContext,
+        input: &AgentExecutionRequest<'_>,
+    ) -> Result<Option<Box<AgentExecutionReceipt>>, AgentExecutionRefusal> {
+        if !request.is_live() {
+            return Err(AgentExecutionRefusal::Cancelled);
+        }
+        let receipt = match &input.check_strategy {
+            #[cfg(target_os = "linux")]
+            AgentCheckStrategy::TrustedCandidateWorkflow { .. } => return Ok(None),
+            AgentCheckStrategy::VerifiedExternalReceipt { receipt, .. } => receipt,
+        };
+        let path = self
+            .candidate_publication_dir(
+                &receipt.subject_id,
+                &receipt.command_label,
+                input.principal,
+                input.idempotency_key.as_bytes(),
+            )
+            .join(EXECUTION_ENVELOPE_FILENAME);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(AgentExecutionRefusal::EnvelopeIo(
+                    "read recorded candidate publication",
+                ));
+            }
+        };
+        let envelope = decode_execution_envelope(&raw)?;
+        if envelope.tenant_id != self.tenant_id
+            || envelope.repository_id != self.repository_id
+            || envelope.incarnation_id != self.repository_incarnation_id()
+            || envelope.principal != input.principal
+            || envelope.idempotency_key != input.idempotency_key.as_bytes()
+            || envelope.subject_id != receipt.subject_id
+        {
+            return Err(AgentExecutionRefusal::CorruptEnvelope(
+                "recorded candidate publication does not match its request",
+            ));
+        }
+        // The same key with another patch or another target is not a retry.
+        if self.recorded_candidate_for(input)?.is_none() {
+            return Ok(None);
+        }
+        let fgit_authority::OutcomeLookup::Decided(terminal_outcome) =
+            fgit_authority::resolve_outcome_async(
+                &self.authority,
+                request.authority(),
+                &self.head_key,
+                self.tenant_id,
+                self.repository_id,
+                envelope.tx_id,
+            )
+            .await
+            .map_err(|err| AgentExecutionRefusal::Authority(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let oid = |hex: &str| {
+            GitOid::from_hex(self.object_format, hex).map_err(|_| {
+                AgentExecutionRefusal::CorruptEnvelope(
+                    "recorded candidate publication names an invalid object",
+                )
+            })
+        };
+        let containment = ContainmentEvidence {
+            processes_reaped: 0,
+            workspaces_closed: true,
+            obligations_outstanding: 0,
+            secrets_revoked: true,
+            containment_note: "first_decision_returned_journal_of_that_run_not_examined".to_owned(),
+        };
+        let log = self.log_from_envelope(
+            "retry",
+            &envelope,
+            (0, 0),
+            containment.clone(),
+            "first_decision_of_the_same_idempotency_key",
+            outcome_label(&terminal_outcome.outcome),
+        );
+        Ok(Some(Box::new(AgentExecutionReceipt {
+            tx_id: envelope.tx_id,
+            effect_id: fgit_agent::EffectId::new(envelope.effect_id),
+            candidate_commit: oid(&envelope.candidate_commit_hex)?,
+            candidate_tree: oid(&envelope.candidate_tree_hex)?,
+            subject_id: envelope.subject_id,
+            publication_binding_id: envelope.publication_binding_id,
+            journal_tail: envelope.effect_journal_tail,
+            envelope,
+            admission: None,
+            terminal_outcome,
+            containment,
+            log,
+        })))
+    }
+
+    /// The log line of a run that is known only from its stored envelope.
+    fn log_from_envelope(
+        &self,
+        action: &'static str,
+        envelope: &AgentExecutionEnvelope,
+        (budget_reserved_bytes, budget_reserved_cpu_micros): (u64, u64),
+        containment: ContainmentEvidence,
+        deciding_rule: &str,
+        outcome_label: String,
+    ) -> AgentExecutionLog {
+        AgentExecutionLog {
+            profile: AGENT_EXECUTION_PROFILE,
+            action,
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            incarnation_id: self.repository_incarnation_id(),
+            source_head_id: envelope.source_head_hex.clone(),
+            source_commit_oid: envelope.source_commit_hex.clone(),
+            candidate_commit_oid: envelope.candidate_commit_hex.clone(),
+            candidate_tree_oid: envelope.candidate_tree_hex.clone(),
+            target_ref: String::from_utf8_lossy(&envelope.target_ref).into_owned(),
+            run_id: envelope.run_id,
+            run_commitment_hex: hex_bytes(&envelope.run_commitment),
+            situation_id_hex: String::new(),
+            observed_situation_components: 0,
+            capability_chain_digest_hex: hex_bytes(&envelope.capability_chain_digest),
+            provenance: envelope.provenance.clone(),
+            check_command: "recovered_without_reexecution".to_owned(),
+            check_exit_code: envelope.check_exit_code,
+            check_report_sha256_hex: hex_bytes(&envelope.check_report_sha256),
+            check_receipt_provenance: CheckReceiptProvenance::NodeProduced.as_str(),
+            budget_reserved_bytes,
+            budget_reserved_cpu_micros,
+            budget_consumed_bytes: 0,
+            budget_consumed_objects: 0,
+            containment,
+            ecc_subject_id_hex: hex_bytes(&envelope.subject_id),
+            ecc_binding_id_hex: hex_bytes(&envelope.publication_binding_id),
+            verifier_classifications: Vec::new(),
+            deciding_verifier_keys: Vec::new(),
+            deciding_rule: deciding_rule.to_owned(),
+            unestablished_dimensions: Vec::new(),
+            effect_id_hex: format!("{:032x}", envelope.effect_id),
+            tx_id: envelope.tx_id,
+            journal_tail: envelope.effect_journal_tail,
+            outcome_label,
+            recovered_without_reexecution: true,
+        }
+    }
+
     fn persist_node_check_receipt(
         &self,
         staged: &StagedAgentCandidate,
+        inputs: &CandidateInputDigests,
     ) -> Result<(), AgentExecutionRefusal> {
         let path =
             self.node_check_receipt_path(&staged.ecc_id, &staged.check_evidence.command_label);
@@ -3406,7 +3951,7 @@ impl OneNode {
             .parent()
             .ok_or(AgentExecutionRefusal::EnvelopeIo("node check receipt dir"))?;
         ensure_private_dir(dir)?;
-        let payload = staged.to_json();
+        let payload = staged.to_node_record(inputs);
         let tmp = dir.join(format!(
             ".{}.tmp",
             path.file_name()
@@ -3441,27 +3986,9 @@ impl OneNode {
         expected_closure_root: &[u8; 32],
         ecc_policy: &EccPolicy,
     ) -> Result<ExecutedCheckEvidence, AgentExecutionRefusal> {
-        let path = self.node_check_receipt_path(expected_subject_id, &receipt.command_label);
-        if path.exists() {
-            let raw = fs::read(&path)
-                .map_err(|_| AgentExecutionRefusal::EnvelopeIo("read node check receipt"))?;
-            let limits = fgit_schema::json::Limits {
-                input: 64 * 1024,
-                depth: 16,
-                nodes: 4_096,
-                items: 256,
-                string: 16_384,
-            };
-            let parsed = fgit_schema::json::parse_with(&raw, limits).map_err(|_| {
-                AgentExecutionRefusal::AlteredCandidateManifest(
-                    "node persisted check receipt could not be parsed",
-                )
-            })?;
-            let obj = parsed
-                .object()
-                .ok_or(AgentExecutionRefusal::AlteredCandidateManifest(
-                    "node persisted check receipt must be a JSON object",
-                ))?;
+        if let Some(obj) =
+            self.read_node_check_receipt(expected_subject_id, &receipt.command_label)?
+        {
             let get_str = |k: &str| {
                 obj.get(k).and_then(fgit_schema::json::Value::text).ok_or(
                     AgentExecutionRefusal::AlteredCandidateManifest(
@@ -3469,13 +3996,9 @@ impl OneNode {
                     ),
                 )
             };
-            let matches = get_str("tenant_id")? == hex_bytes(self.tenant_id.as_bytes())
-                && get_str("repository_id")? == hex_bytes(self.repository_id.as_bytes())
-                && get_str("hash_algorithm")? == self.object_format.as_str()
-                && get_str("ecc_id")? == hex_bytes(expected_subject_id)
-                && get_str("base_head_id")? == hex_bytes(expected_base_head_id)
+            // The reader already compared repository, `ecc_id` and workflow.
+            let matches = get_str("base_head_id")? == hex_bytes(expected_base_head_id)
                 && get_str("proposed_closure_root")? == hex_bytes(expected_closure_root)
-                && get_str("check_command_label")? == receipt.command_label
                 && get_str("check_workflow_blob_hex")? == receipt.workflow_blob_hex
                 && get_str("check_report_sha256")? == hex_bytes(&receipt.report_sha256)
                 && get_str("check_report_sha256")? == hex_bytes(expected_report_sha256)

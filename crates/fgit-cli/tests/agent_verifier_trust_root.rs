@@ -128,6 +128,12 @@ mod linux_verifier_trust_root {
         }
     }
 
+    /// Staging, signing and publishing are done by different parties and never
+    /// fall into the same second (`frankengit-vr0gu`).
+    fn pause_as_a_verifier_would() {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+
     fn hex_lower(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {
@@ -1253,6 +1259,7 @@ mod linux_verifier_trust_root {
         // AC 2: Near-identical permitted twin publishes cleanly on CLI!
         // =====================================================================
         let valid_att_3 = sign_with(&verif_key_path, &staged_manifest_3, "valid-att-3.json", &[]);
+        pause_as_a_verifier_would();
         let ok_out = run_cli_exec(
             &pass_spec,
             &staged_manifest_3,
@@ -1307,7 +1314,7 @@ mod linux_verifier_trust_root {
                 ),
                 (
                     "read_paths",
-                    Value::Array(vec![text("src"), text("pass.yml")]),
+                    Value::Array(vec![text("src"), text("fail.yml"), text("pass.yml")]),
                 ),
                 ("write_paths", Value::Array(vec![text("src/lib.rs")])),
                 ("workflow_path", text("pass.yml")),
@@ -1336,7 +1343,9 @@ mod linux_verifier_trust_root {
             .expect("mcp staged manifest");
         let mcp_m_path = scratch.path().join("mcp-manifest.json");
         write_private_0600(&mcp_m_path, mcp_m_str.as_bytes());
+        pause_as_a_verifier_would();
         let mcp_att_path = sign_with(&verif_key_path, &mcp_m_path, "mcp-valid-att.json", &[]);
+        pause_as_a_verifier_would();
         let mcp_att_str = fs::read_to_string(&mcp_att_path).expect("read mcp att");
         let mcp_exec_j = scratch.path().join("j-mcp-ok");
         make_private_dir(&mcp_exec_j);
@@ -1361,7 +1370,7 @@ mod linux_verifier_trust_root {
                 ),
                 (
                     "read_paths",
-                    Value::Array(vec![text("src"), text("pass.yml")]),
+                    Value::Array(vec![text("src"), text("fail.yml"), text("pass.yml")]),
                 ),
                 ("write_paths", Value::Array(vec![text("src/lib.rs")])),
                 ("workflow_path", text("pass.yml")),
@@ -1507,6 +1516,7 @@ mod linux_verifier_trust_root {
                 },
                 read_paths: vec![
                     TreePath::parse_default(b"src").unwrap(),
+                    TreePath::parse_default(b"fail.yml").unwrap(),
                     TreePath::parse_default(b"pass.yml").unwrap(),
                 ],
                 write_paths: vec![TreePath::parse_default(b"src/lib.rs").unwrap()],
@@ -1798,40 +1808,53 @@ mod linux_verifier_trust_root {
             "--output".into(),
             att_path.display().to_string(),
         ]);
+        pause_as_a_verifier_would();
         let exec_j = scratch.path().join("j-ac8-exec");
         make_private_dir(&exec_j);
-        let first = run_fg_ok_json(&[
-            "agent".into(),
-            "task".into(),
-            "native".into(),
-            "execute-ecc".into(),
-            storage.display().to_string(),
-            TENANT.to_string(),
-            REPO.to_string(),
-            task_dir.display().to_string(),
-            "--trusted-local".into(),
-            "--sponsor".into(),
-            OWNER.to_string(),
-            "--expected-incarnation".into(),
-            inc.to_string(),
-            "--object-format".into(),
-            format.as_str().into(),
-            "--execution-spec".into(),
-            spec_path.display().to_string(),
-            "--patch-file".into(),
-            patch_path.display().to_string(),
-            "--journal-dir".into(),
-            exec_j.display().to_string(),
-            "--candidate-manifest".into(),
-            m_path.display().to_string(),
-            "--verifier-attestation".into(),
-            att_path.display().to_string(),
-            "--producer-pubkey".into(),
-            pubkey_hex(PRODUCER_SEED),
-            "--sponsor-pubkey".into(),
-            pubkey_hex(SPONSOR_SEED),
-        ]);
+        let publish_into = |journal: &Path| -> Vec<String> {
+            vec![
+                "agent".into(),
+                "task".into(),
+                "native".into(),
+                "execute-ecc".into(),
+                storage.display().to_string(),
+                TENANT.to_string(),
+                REPO.to_string(),
+                task_dir.display().to_string(),
+                "--trusted-local".into(),
+                "--sponsor".into(),
+                OWNER.to_string(),
+                "--expected-incarnation".into(),
+                inc.to_string(),
+                "--object-format".into(),
+                format.as_str().into(),
+                "--execution-spec".into(),
+                spec_path.display().to_string(),
+                "--patch-file".into(),
+                patch_path.display().to_string(),
+                "--journal-dir".into(),
+                journal.display().to_string(),
+                "--candidate-manifest".into(),
+                m_path.display().to_string(),
+                "--verifier-attestation".into(),
+                att_path.display().to_string(),
+                "--producer-pubkey".into(),
+                pubkey_hex(PRODUCER_SEED),
+                "--sponsor-pubkey".into(),
+                pubkey_hex(SPONSOR_SEED),
+            ]
+        };
+        let first = run_fg_ok_json(&publish_into(&exec_j));
         let first_tx = str_field(&first, "tx_id").to_owned();
+        let retry_j = scratch.path().join("j-ac8-retry");
+        make_private_dir(&retry_j);
+        let retried = run_fg_ok_json(&publish_into(&retry_j));
+        assert_eq!(str_field(&retried, "tx_id"), first_tx);
+        assert_eq!(str_field(&retried, "outcome"), "committed");
+        assert_eq!(
+            str_field(&retried, "candidate_commit"),
+            str_field(&first, "candidate_commit")
+        );
         let recovered = run_fg_ok_json(&[
             "agent".into(),
             "task".into(),
@@ -2104,7 +2127,13 @@ mod linux_verifier_trust_root {
 
         // Unconfigured canonical autonomous policy also refuses with exit 3 (`DisabledByDefault`).
         let unconf_out = run_fg(&base_auto_args);
-        assert_eq!(unconf_out.status.code(), Some(3));
+        assert_eq!(
+            unconf_out.status.code(),
+            Some(3),
+            "stdout={}, stderr={}",
+            String::from_utf8_lossy(&unconf_out.stdout),
+            String::from_utf8_lossy(&unconf_out.stderr)
+        );
         let unconf_obj = parse_json(&unconf_out.stdout);
         assert_eq!(str_field(&unconf_obj, "status"), "refused");
         assert!(

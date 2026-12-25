@@ -639,8 +639,26 @@ server-observed party facts:
 - Caller-written candidate manifests (`--candidate-manifest`) are labelled
   `operator_asserted` and cannot satisfy required independent or executed checks
   unless matched byte-for-byte against a node-produced workflow execution record.
-- Expiry is evaluated against the real authority clock (UNIX seconds); pre-change
-  schema v1 attestations remain readable for audit and always count as unverified.
+- A candidate is fixed when it is staged. `ecc_id` is derived from the staging
+  time and the end of the run's lease, and the node records both next to its
+  check receipt. Publication takes them from that record, never from the
+  manifest or the execution spec, so a verifier can take as long as the lease
+  allows. The manifest shows them as `staged_at_unix` and
+  `run_expires_at_unix`; an edited value is refused.
+- The capability is not part of `ecc_id`, because the one used for publication
+  may be narrowed to that very `ecc_id`. The broker binds the capability chain
+  to the effect, and the execution envelope and the log name it.
+- The real authority clock (UNIX seconds) at publication decides expiry of the
+  lease, the attestation and the capability, and revocation. Asking for a new
+  lease at publication does not extend the one of the staged run.
+- A staged candidate that no longer fits is refused with
+  `StagedCandidateChanged` (MCP: `staged_candidate_changed`), which names the
+  part that differs. This includes any newer repository state: a push to
+  another branch while the verifier is at work also means staging again.
+- Repeating a successful publication with the same principal, idempotency key
+  and candidate returns the first decision, even with a new journal directory.
+- Pre-change schema v1 attestations remain readable for audit and always count
+  as unverified.
 
 The reconciliation report must name the same complete run and authenticated
 authority receipt, contain no unresolved effects, and precede the preparation

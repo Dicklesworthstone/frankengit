@@ -835,7 +835,6 @@ mod linux_mcp_orchestrator {
                                 ("idempotency_key", text("rtqa-mcp-publish-key")),
                                 ("journal_dir", text(journal_dir.to_string_lossy())),
                                 ("settle_ack", Value::Bool(true)),
-                                ("observed_at", number(99)),
                             ]),
                         ),
                     ]),

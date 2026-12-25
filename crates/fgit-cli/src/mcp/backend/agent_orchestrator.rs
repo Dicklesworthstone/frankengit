@@ -38,18 +38,19 @@ use fgit_crypto::{
 use fgit_forge::patch::PatchLimits;
 #[cfg(target_os = "linux")]
 use fgit_forge::preparation::MergeMetadata;
-#[cfg(target_os = "linux")]
-use fgit_node::NodeCapabilityAdmissionExpectation;
-use fgit_node::agent_execution::{AGENT_EXECUTION_PROFILE, AgentExecutionRefusal};
+use fgit_node::agent_execution::{
+    AGENT_EXECUTION_PROFILE, AgentExecutionRefusal, current_authority_unix_seconds,
+};
 #[cfg(target_os = "linux")]
 use fgit_node::agent_execution::{
     AgentCheckStrategy, AgentExecutionRequest, AgentTargetBranch, CheckReceiptProvenance,
     ContainmentEvidence, ExecutedCheckEvidence, ModelHarnessProvenance,
-    current_authority_unix_seconds,
 };
 use fgit_node::agent_situation::{
     AgentSituationCollectionRequest, AgentSituationDisclosurePolicy, ComponentDisclosureLevel,
 };
+#[cfg(target_os = "linux")]
+use fgit_node::{NodeCapabilityAdmissionExpectation, OneNode};
 use fgit_resource::{Grade, ResourceVector};
 use fgit_schema::json::number;
 #[cfg(target_os = "linux")]
@@ -512,7 +513,7 @@ pub(super) fn call_execute(backend: &NodeTools, args: &Object) -> Result<Value, 
         None
     } else {
         string(args, "candidate_manifest_json")?
-            .map(parse_check_evidence_from_manifest_json)
+            .map(|raw| parse_check_evidence_from_manifest_json(&backend.node, raw))
             .transpose()?
     };
 
@@ -986,7 +987,8 @@ pub(super) fn call_recover(backend: &NodeTools, args: &Object) -> Result<Value, 
     let _key = common::key(args)?;
     let journal_dir = PathBuf::from(req_str(args, "journal_dir")?);
     let settle_ack = opt_bool(args, "settle_ack")?.unwrap_or(true);
-    let observed_at = opt_u64(args, "observed_at")?.unwrap_or(50);
+    // A run records the real time, and a recovery from before it is refused.
+    let observed_at = opt_u64(args, "observed_at")?.unwrap_or_else(current_authority_unix_seconds);
 
     let request = backend.command_context();
     if !request.is_live() {
@@ -1079,6 +1081,9 @@ fn map_exec_refusal(err: AgentExecutionRefusal) -> ToolError {
         }
         AgentExecutionRefusal::AlteredCandidateManifest(_) => {
             ToolError::failed("altered_candidate_manifest")
+        }
+        AgentExecutionRefusal::StagedCandidateChanged { .. } => {
+            ToolError::failed("staged_candidate_changed")
         }
         AgentExecutionRefusal::VerifierAttestation(ref inner) => match inner {
             VerifierAttestationRefusal::VerifierKeyNotEnrolled { .. } => {
@@ -1217,7 +1222,10 @@ fn parse_signed_verifiers(args: &Object) -> Result<Vec<VerifierAttestationEnvelo
 }
 
 #[cfg(target_os = "linux")]
-fn parse_check_evidence_from_manifest_json(raw: &str) -> Result<ExecutedCheckEvidence, ToolError> {
+fn parse_check_evidence_from_manifest_json(
+    node: &OneNode,
+    raw: &str,
+) -> Result<ExecutedCheckEvidence, ToolError> {
     if raw.len() > MAX_VERIFIER_ATTESTATION_BYTES {
         return Err(ToolError::invalid("invalid_argument"));
     }
@@ -1254,7 +1262,7 @@ fn parse_check_evidence_from_manifest_json(raw: &str) -> Result<ExecutedCheckEvi
         return Err(ToolError::invalid("invalid_argument"));
     };
     let containment_note = req_str(obj, "check_containment_note")?.to_owned();
-    Ok(ExecutedCheckEvidence {
+    let evidence = ExecutedCheckEvidence {
         subject_id,
         command_label,
         workflow_blob_hex,
@@ -1269,5 +1277,12 @@ fn parse_check_evidence_from_manifest_json(raw: &str) -> Result<ExecutedCheckEvi
             containment_note,
         },
         provenance: CheckReceiptProvenance::OperatorAsserted,
-    })
+    };
+    node.check_candidate_manifest_times(
+        &evidence,
+        opt_u64(obj, "staged_at_unix")?,
+        opt_u64(obj, "run_expires_at_unix")?,
+    )
+    .map_err(map_exec_refusal)?;
+    Ok(evidence)
 }
