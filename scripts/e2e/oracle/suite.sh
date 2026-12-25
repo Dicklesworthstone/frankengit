@@ -65,7 +65,10 @@ oracle_suite() {
     file=$CARGO_TARGET_DIR/release/fgit-benchmark
     [[ -n ${FG_BENCH_DRIVER_BINARY:-} || ! -x $file ]] || FG_BENCH_DRIVER_BINARY=$file
   fi
-  for name in FG_BIN OLD_FG_BIN FG_BENCH_FG_BINARY FG_BENCH_DRIVER_BINARY FGE_NODE FGE_CHROME; do
+  if [[ -z ${FG_MCP_BIN:-} && -n ${FG_BIN:-} && -x "$(dirname "$FG_BIN")/fg-mcp" ]]; then
+    FG_MCP_BIN="$(dirname "$FG_BIN")/fg-mcp"
+  fi
+  for name in FG_BIN FG_MCP_BIN OLD_FG_BIN FG_BENCH_FG_BINARY FG_BENCH_DRIVER_BINARY FGE_NODE FGE_CHROME; do
     [[ -n ${!name:-} ]] || continue
     file=$(realpath -ms -- "${!name}")
     if [[ -f $file && -x $file ]]; then

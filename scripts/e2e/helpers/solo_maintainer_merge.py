@@ -28,6 +28,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -218,7 +219,15 @@ def encode_multipart(command_form: str, bundle: bytes, boundary: str = "fg-solo-
     return f"multipart/form-data; boundary={boundary}", b"".join(parts)
 
 
-def mcp_call(fg_mcp: str, node: pathlib.Path, repo_id: str, obj_fmt: str, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+def read_incarnation(fg_bin: str, node: pathlib.Path, repo_id: str) -> str:
+    rc, out, err, _ = run_cmd([fg_bin, "doctor", str(node), TENANT, repo_id])
+    assert rc == 0, f"fg doctor failed ({rc}): stdout={out} stderr={err}"
+    m = re.search(r"repository_incarnation=([0-9a-f]{32})", out)
+    assert m, f"could not parse repository_incarnation from fg doctor output: {out!r}"
+    return m.group(1)
+
+
+def mcp_call(fg_mcp: str, node: pathlib.Path, repo_id: str, incarnation: str, obj_fmt: str, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
     lines = [
         json.dumps(
             {
@@ -250,11 +259,13 @@ def mcp_call(fg_mcp: str, node: pathlib.Path, repo_id: str, obj_fmt: str, calls:
             "--trusted-local",
             "--principal",
             OWNER,
+            "--expected-incarnation",
+            incarnation,
             "--object-format",
             obj_fmt,
+            "--allow-source",
             "--allow-pulls",
             "--allow-pull-writes",
-            "--allow-candidate-preparation",
             "--allow-reviewed-merges",
         ],
         stdin_text="\n".join(lines) + "\n",
@@ -282,22 +293,8 @@ def run_format(fg_bin: str, fg_mcp: str, git_bin: str, node_bin: str, work: path
     assert run_cmd([fg_bin, "init", str(node_http), TENANT, REPO_HTTP, obj_fmt])[0] == 0
     assert run_cmd([fg_bin, "import", str(node_http), TENANT, REPO_HTTP, OWNER, f"seed-{obj_fmt}", str(seed["git_dir"])])[0] == 0
 
-    rc_h, hdr_out, hdr_err, _ = run_cmd(
-        [
-            fg_bin,
-            "serve-http",
-            str(node_http),
-            TENANT,
-            REPO_HTTP,
-            "127.0.0.1:0",
-            "--trusted-local",
-            "--object-format",
-            obj_fmt,
-            "--print-credentials-header",
-        ]
-    )
-    assert rc_h == 0, f"print-credentials-header failed: {hdr_err}"
-    header_line = hdr_out.strip()
+    http_incarnation = read_incarnation(fg_bin, node_http, REPO_HTTP)
+    header_line = f"frankengit-http-credentials-v1 {TENANT} {REPO_HTTP} {http_incarnation}"
     creds_file = area / "http-grants"
     creds_lines = [
         header_line,
@@ -325,8 +322,6 @@ def run_format(fg_bin: str, fg_mcp: str, git_bin: str, node_bin: str, work: path
             "--continuous",
             "--stop-file",
             str(stop_file),
-            "--object-format",
-            obj_fmt,
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -334,8 +329,18 @@ def run_format(fg_bin: str, fg_mcp: str, git_bin: str, node_bin: str, work: path
     )
     try:
         assert server.stdout is not None
-        ready = json.loads(server.stdout.readline())
-        url = ready["url"]
+        ready_line = server.stdout.readline().strip()
+        url = ""
+        if ready_line.startswith("{"):
+            try:
+                url = str(json.loads(ready_line).get("url", ""))
+            except json.JSONDecodeError:
+                url = ""
+        if not url:
+            m = re.search(r"(https?://\S+)", ready_line)
+            if m:
+                url = m.group(1)
+        assert url, f"could not parse serve-http readiness URL from: {ready_line!r}"
         parsed = urllib.parse.urlparse(url)
         host, port = parsed.hostname or "127.0.0.1", parsed.port or 80
         base_route = parsed.path.rstrip("/")
@@ -397,7 +402,8 @@ def run_format(fg_bin: str, fg_mcp: str, git_bin: str, node_bin: str, work: path
                         "committer": "Solo <solo@example.invalid>",
                         "timestamp": "10",
                         "empty": "stop",
-                        "merge_profile": "path-merge/v1",
+                        "profile": "path-v1",
+                        "merge_profile": "path-merge-v1",
                     }
                 ).encode("utf-8")
             else:
@@ -416,7 +422,7 @@ def run_format(fg_bin: str, fg_mcp: str, git_bin: str, node_bin: str, work: path
                         "timestamp": "10",
                         "message": f"solo {method}\n",
                         "method": method,
-                        "profile": "path-merge/v1",
+                        "profile": "path-merge-v1",
                     }
                 ).encode("utf-8")
             st_p, raw_p, hdr_p = http_req(
@@ -424,8 +430,12 @@ def run_format(fg_bin: str, fg_mcp: str, git_bin: str, node_bin: str, work: path
             )
             assert st_p == 200, f"prepare {method} failed ({st_p}): {raw_p!r}"
             meta, bundle = parse_multipart_bundle(hdr_p["content-type"], raw_p)
-            merge_base = meta.get("merge_base") or meta.get("upstream")
-            cand_commit = meta["candidate_commit"]
+            if method == "rebase":
+                merge_base = meta["merge_base"]
+                cand_commit = meta["candidate_commit"]
+            else:
+                merge_base = meta["candidate"]["merge_base"]
+                cand_commit = meta["candidate"]["commit"]
 
             # Merge omitting required_reviewer completely!
             merge_form = urllib.parse.urlencode(
@@ -520,7 +530,7 @@ await client.prepareAndInspect(4, {{
   target_ref: row.data.target_ref,
   source_tip: row.data.source_tip,
   target_tip: row.data.target_tip,
-}}, {{ author: 'Solo <solo@example.invalid>', committer: 'Solo <solo@example.invalid>', timestamp: 20, message: 'browser solo merge\\n' }}, 'merge-commit', 'path-merge/v1');
+}}, {{ author: 'Solo <solo@example.invalid>', committer: 'Solo <solo@example.invalid>', timestamp: 20, message: 'browser solo merge\\n' }}, 'merge-commit', 'path-merge-v1');
 await client.stageMerge([]);
 const res = await client.send();
 if (res.outcome !== 'committed' || !String(res.reviewPolicyNote || '').startsWith('no review required by policy ')) {{
@@ -575,15 +585,17 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
                 "timestamp": "30",
                 "message": "protected merge\n",
                 "method": "merge-commit",
-                "profile": "path-merge/v1",
+                "profile": "path-merge-v1",
             }
         ).encode("utf-8")
         st_p5, raw_p5, hdr_p5 = http_req(
             host, port, "POST", f"{base_route}/api/v1/pulls/5/prepare", TOKEN_OWNER,
             body=prep5, content_type="application/x-www-form-urlencoded",
         )
-        assert st_p5 == 200
+        assert st_p5 == 200, f"prepare PR 5 failed ({st_p5}): {raw_p5!r}"
         meta5, bundle5 = parse_multipart_bundle(hdr_p5["content-type"], raw_p5)
+        meta5_merge_base = meta5["candidate"]["merge_base"]
+        meta5_cand_commit = meta5["candidate"]["commit"]
 
         # Install 1-approval branch protection on main (epoch 1 -> 2)
         rc_pr, _, err_pr, _ = run_cmd(
@@ -628,8 +640,8 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
                 "target_ref": "refs/heads/main",
                 "source_tip": seed["topics"]["topic-protected"],
                 "target_tip": current_main,
-                "merge_base": meta5["merge_base"],
-                "candidate_commit": meta5["candidate_commit"],
+                "merge_base": meta5_merge_base,
+                "candidate_commit": meta5_cand_commit,
                 "method": "merge-commit",
             }
         )
@@ -660,8 +672,8 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
                 "target_ref": "refs/heads/main",
                 "source_tip": seed["topics"]["topic-protected"],
                 "target_tip": current_main,
-                "merge_base": meta5["merge_base"],
-                "candidate_commit": meta5["candidate_commit"],
+                "merge_base": meta5_merge_base,
+                "candidate_commit": meta5_cand_commit,
                 "method": "merge-commit",
             }
         )
@@ -680,8 +692,8 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
                 "target_ref": "refs/heads/main",
                 "source_tip": seed["topics"]["topic-protected"],
                 "target_tip": current_main,
-                "merge_base": meta5["merge_base"],
-                "candidate_commit": meta5["candidate_commit"],
+                "merge_base": meta5_merge_base,
+                "candidate_commit": meta5_cand_commit,
                 "expected_version": "0",
                 "reason": "self approval attempt",
             }
@@ -732,6 +744,7 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
     node_mcp = area / "node-mcp"
     assert run_cmd([fg_bin, "init", str(node_mcp), TENANT, REPO_MCP, obj_fmt])[0] == 0
     assert run_cmd([fg_bin, "import", str(node_mcp), TENANT, REPO_MCP, OWNER, f"seed-mcp-{obj_fmt}", str(seed["git_dir"])])[0] == 0
+    mcp_incarnation = read_incarnation(fg_bin, node_mcp, REPO_MCP)
     mcp_ok = True
     cur_mcp_main = seed["main"]
     for pr_num, (branch, method) in enumerate(
@@ -743,6 +756,7 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
             fg_mcp,
             node_mcp,
             REPO_MCP,
+            mcp_incarnation,
             obj_fmt,
             [
                 (
@@ -764,8 +778,9 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
         assert open_res.get("outcome") == "committed", f"MCP open failed: {open_res}"
 
         if method == "rebase":
-            prep_tool = "frankengit_pull_prepare_rebase"
+            prep_tool = "frankengit_source_candidate"
             prep_args = {
+                "operation": "prepare_pull_rebase",
                 "number": str(pr_num),
                 "expected_version": "1",
                 "source_reference": f"refs/heads/{branch}",
@@ -773,15 +788,17 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
                 "expected_source": seed["topics"][branch],
                 "expected_target": cur_mcp_main,
                 "policy_epoch": "1",
+                "profile": "path-v1",
                 "upstream": seed["base"],
                 "committer": "Solo <solo@example.invalid>",
                 "timestamp": "10",
                 "empty": "stop",
-                "merge_profile": "path-merge/v1",
+                "merge_profile": "path-merge-v1",
             }
         else:
-            prep_tool = "frankengit_pull_prepare_candidate"
+            prep_tool = "frankengit_source_candidate"
             prep_args = {
+                "operation": "prepare_pull_merge",
                 "number": str(pr_num),
                 "expected_version": "1",
                 "source_reference": f"refs/heads/{branch}",
@@ -792,17 +809,17 @@ console.log(JSON.stringify({{ ok: true, outcome: res.outcome, note: res.reviewPo
                 "author": "Solo <solo@example.invalid>",
                 "committer": "Solo <solo@example.invalid>",
                 "timestamp": "10",
-                "message": f"mcp solo {method}\n",
+                "message_hex": f"mcp solo {method}\n".encode("utf-8").hex(),
                 "method": method,
-                "profile": "path-merge/v1",
+                "merge_profile": "path-merge-v1",
             }
-        prep_res = mcp_call(fg_mcp, node_mcp, REPO_MCP, obj_fmt, [(prep_tool, prep_args)])[0]
+        prep_res = mcp_call(fg_mcp, node_mcp, REPO_MCP, mcp_incarnation, obj_fmt, [(prep_tool, prep_args)])[0]
         pub_args = dict(prep_res["publication_arguments"])
         pub_args["idempotency_key"] = f"mcp-solo-{method}"
         # Deliberately OMIT `required_reviewers`!
         pub_args.pop("required_reviewers", None)
         merge_res = mcp_call(
-            fg_mcp, node_mcp, REPO_MCP, obj_fmt, [("frankengit_pull_merge_reviewed", pub_args)]
+            fg_mcp, node_mcp, REPO_MCP, mcp_incarnation, obj_fmt, [("frankengit_pull_merge_reviewed", pub_args)]
         )[0]
         ms = int((time.monotonic() - t0) * 1000)
         ok = (
