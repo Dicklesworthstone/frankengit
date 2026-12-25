@@ -905,13 +905,13 @@ fn omitted_reviewers_cannot_bypass_branch_rule_late_rule_or_self_approval_across
 
             let path = root.0.join("credentials");
             let head = grants(&node, &path);
-            // Token 'a' = OWNER (pulls + merges); Token 's' = SECOND token of SAME account OWNER (reviews-write);
+            // Token 'a' = OWNER (pulls + merges); Token '1' = SECOND token of SAME account OWNER (reviews-write);
             // Token 'b' = REVIEWER (reviews-write); Token 'e' = SECOND (reviews-write).
             replace(
                 &path,
                 &(head
                     + &row('a', OWNER, "pulls-read,pulls-write,merges-write")
-                    + &row('s', OWNER, "reviews-write")
+                    + &row('1', OWNER, "reviews-write")
                     + &row('b', REVIEWER, "reviews-write")
                     + &row('e', SECOND, "reviews-write")),
             );
@@ -950,18 +950,23 @@ fn omitted_reviewers_cannot_bypass_branch_rule_late_rule_or_self_approval_across
                 false,
             )); // 3
 
-            // AC 4: Self-approval using a SECOND token ('s') of the SAME account (OWNER) ->
+            // AC 4: Self-approval using a SECOND token ('1') of the SAME account (OWNER) ->
             // vote may record, but CANNOT satisfy the merge gate -> REFUSED!
             let self_vote = send(
                 &server.client,
                 "reviews/approve",
-                's',
+                '1',
                 "self-approve-second-token",
                 &review_form(&candidate, 0),
                 Some(&candidate.bundle),
                 false,
             ); // 4
-            assert!(self_vote.status == 200 || self_vote.status == 409);
+            assert!(
+                self_vote.status == 200 || self_vote.status == 409,
+                "expected 200 or 409 for self-approval vote with valid second token, got: {} {}",
+                self_vote.status,
+                self_vote.body
+            );
             refused(&send(
                 &server.client,
                 "merge",
