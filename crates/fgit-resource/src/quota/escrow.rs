@@ -263,6 +263,7 @@ pub struct LocalCellEscrow {
     soft_watermark_bps: u16,
     hydrated: bool,
     inflight_transfer_id: Option<u64>,
+    last_applied_transfer_id: u64,
     commit_seq: u64,
 }
 
@@ -294,6 +295,7 @@ impl LocalCellEscrow {
             soft_watermark_bps,
             hydrated: false,
             inflight_transfer_id: None,
+            last_applied_transfer_id: 0,
             commit_seq: 0,
         })
     }
@@ -314,6 +316,29 @@ impl LocalCellEscrow {
         local_used: u64,
         commit_seq: u64,
     ) -> Result<(), EscrowRefusal> {
+        self.hydrate_from_durable_with_transfer(
+            granted_budget,
+            local_used,
+            commit_seq,
+            self.last_applied_transfer_id,
+        )
+    }
+
+    /// Replays durable `(granted_budget, local_used, commit_seq, last_applied_transfer_id)`
+    /// from storage BEFORE enabling `O(1)` local debits, preserving transfer
+    /// idempotency across restarts (`frankengit-k1hfq`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowRefusal::ConservationViolation`] if `local_used > granted_budget`,
+    /// or if `local_used` / `last_applied_transfer_id` regresses after hydration.
+    pub fn hydrate_from_durable_with_transfer(
+        &mut self,
+        granted_budget: u64,
+        local_used: u64,
+        commit_seq: u64,
+        last_applied_transfer_id: u64,
+    ) -> Result<(), EscrowRefusal> {
         if local_used > granted_budget {
             return Err(EscrowRefusal::ConservationViolation {
                 cell_id: self.cell_id,
@@ -321,7 +346,10 @@ impl LocalCellEscrow {
                 granted: granted_budget,
             });
         }
-        if self.hydrated && local_used < self.local_used {
+        if self.hydrated
+            && (local_used < self.local_used
+                || last_applied_transfer_id < self.last_applied_transfer_id)
+        {
             return Err(EscrowRefusal::ConservationViolation {
                 cell_id: self.cell_id,
                 used: local_used,
@@ -331,6 +359,7 @@ impl LocalCellEscrow {
         self.granted_budget = granted_budget;
         self.local_used = local_used;
         self.commit_seq = self.commit_seq.max(commit_seq);
+        self.last_applied_transfer_id = self.last_applied_transfer_id.max(last_applied_transfer_id);
         self.hydrated = true;
         Ok(())
     }
@@ -374,6 +403,19 @@ impl LocalCellEscrow {
     #[must_use]
     pub const fn commit_seq(&self) -> u64 {
         self.commit_seq
+    }
+
+    /// Highest monotonic authority transfer ID applied to this cell (`0` if none).
+    #[must_use]
+    pub const fn last_applied_transfer_id(&self) -> u64 {
+        self.last_applied_transfer_id
+    }
+
+    /// Returns `true` iff `transfer_id` (`> 0`) has already been durably applied
+    /// to this cell so a duplicate retry after a lost reply is a safe no-op.
+    #[must_use]
+    pub const fn has_applied_transfer(&self, transfer_id: u64) -> bool {
+        transfer_id > 0 && transfer_id <= self.last_applied_transfer_id
     }
 
     #[must_use]
@@ -469,22 +511,37 @@ impl LocalCellEscrow {
     }
 
     /// Credits a committed authority lease transfer into this cell's local
-    /// escrow grant.
+    /// escrow grant idempotently.
+    ///
+    /// Authority transfer IDs are strictly monotonic per destination cell
+    /// (`> 0`): re-applying an already-applied `transfer_id <= last_applied_transfer_id`
+    /// (for example after a lost reply) clears any in-flight marker and returns
+    /// `Ok(())` WITHOUT adding `amount` a second time (`frankengit-k1hfq`).
     ///
     /// # Errors
     ///
-    /// Returns [`EscrowRefusal::InvalidQuotaConfig`] on `u64` overflow.
+    /// Returns [`EscrowRefusal::InvalidTransferId`] if `transfer_id == 0`, or
+    /// [`EscrowRefusal::InvalidQuotaConfig`] on `u64` overflow.
     pub fn apply_committed_grant(
         &mut self,
         transfer_id: u64,
         amount: u64,
     ) -> Result<(), EscrowRefusal> {
+        if transfer_id == 0 {
+            return Err(EscrowRefusal::InvalidTransferId { transfer_id });
+        }
+        if transfer_id <= self.last_applied_transfer_id {
+            self.clear_transfer_in_flight(transfer_id);
+            return Ok(());
+        }
         self.granted_budget =
             self.granted_budget
                 .checked_add(amount)
                 .ok_or(EscrowRefusal::InvalidQuotaConfig {
                     reason: "granted_budget overflow",
                 })?;
+        self.last_applied_transfer_id = transfer_id;
+        self.commit_seq = self.commit_seq.saturating_add(1);
         self.clear_transfer_in_flight(transfer_id);
         Ok(())
     }
@@ -512,6 +569,20 @@ impl LocalCellEscrow {
         self.granted_budget -= amount;
         Ok(self.granted_budget)
     }
+}
+
+/// Serializable snapshot of an [`AuthorityEscrowLedger`] used for durable
+/// persistence and crash-recovery hydration (`frankengit-k1hfq`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorityEscrowSnapshot {
+    pub tenant: TenantId,
+    pub policy: EscrowPolicy,
+    pub unallocated: u64,
+    pub cell_grants: BTreeMap<CellId, u64>,
+    pub pending_transfers: BTreeMap<u64, PendingLeaseTransfer>,
+    pub direct_usage: u64,
+    pub next_transfer_id: u64,
+    pub generation: HeadGeneration,
 }
 
 /// Authority-side canonical escrow ledger enforcing exact global quota
@@ -551,6 +622,97 @@ impl AuthorityEscrowLedger {
             next_transfer_id: 1,
             generation,
         })
+    }
+
+    /// Exports an exact snapshot of the authority ledger for durable storage.
+    #[must_use]
+    pub fn snapshot(&self) -> AuthorityEscrowSnapshot {
+        AuthorityEscrowSnapshot {
+            tenant: self.tenant,
+            policy: self.policy,
+            unallocated: self.unallocated,
+            cell_grants: self.cell_grants.clone(),
+            pending_transfers: self.pending_transfers.clone(),
+            direct_usage: self.direct_usage,
+            next_transfer_id: self.next_transfer_id,
+            generation: self.generation,
+        }
+    }
+
+    /// Reconstructs an [`AuthorityEscrowLedger`] from a persisted snapshot,
+    /// failing closed if policy bounds, capacity ceilings, transfer IDs, or
+    /// exact global quota conservation are violated (`frankengit-k1hfq`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowRefusal`] on any invariant or capacity violation.
+    pub fn from_snapshot(snapshot: AuthorityEscrowSnapshot) -> Result<Self, EscrowRefusal> {
+        snapshot.policy.validate()?;
+        if snapshot.cell_grants.len() > MAX_ESCROW_CELLS {
+            return Err(EscrowRefusal::CapacityLimitExceeded {
+                limit: MAX_ESCROW_CELLS,
+            });
+        }
+        if snapshot.pending_transfers.len() > MAX_PENDING_TRANSFERS {
+            return Err(EscrowRefusal::CapacityLimitExceeded {
+                limit: MAX_PENDING_TRANSFERS,
+            });
+        }
+        if snapshot.next_transfer_id == 0 {
+            return Err(EscrowRefusal::InvalidQuotaConfig {
+                reason: "next_transfer_id must be >= 1",
+            });
+        }
+        for (&id, pending) in &snapshot.pending_transfers {
+            if id == 0 || pending.transfer_id != id || id >= snapshot.next_transfer_id {
+                return Err(EscrowRefusal::InvalidTransferId { transfer_id: id });
+            }
+            if pending.amount == 0 {
+                return Err(EscrowRefusal::InvalidQuotaConfig {
+                    reason: "pending transfer amount must be > 0",
+                });
+            }
+        }
+        let ledger = Self {
+            tenant: snapshot.tenant,
+            policy: snapshot.policy,
+            unallocated: snapshot.unallocated,
+            cell_grants: snapshot.cell_grants,
+            pending_transfers: snapshot.pending_transfers,
+            direct_usage: snapshot.direct_usage,
+            next_transfer_id: snapshot.next_transfer_id,
+            generation: snapshot.generation,
+        };
+        if !ledger.is_conserved() {
+            return Err(EscrowRefusal::InvalidQuotaConfig {
+                reason: "authority escrow snapshot violates global quota conservation",
+            });
+        }
+        Ok(ledger)
+    }
+
+    #[must_use]
+    pub const fn next_transfer_id(&self) -> u64 {
+        self.next_transfer_id
+    }
+
+    #[must_use]
+    pub const fn pending_transfers(&self) -> &BTreeMap<u64, PendingLeaseTransfer> {
+        &self.pending_transfers
+    }
+
+    /// Reconstructs the [`ReservedLeaseTransfer`] handle for a currently pending
+    /// transfer (used during crash recovery / ambiguous-reply settlement).
+    #[must_use]
+    pub fn reservation_for_pending(&self, transfer_id: u64) -> Option<ReservedLeaseTransfer> {
+        self.pending_transfers
+            .get(&transfer_id)
+            .map(|p| ReservedLeaseTransfer {
+                transfer_id: p.transfer_id,
+                source: p.source,
+                destination: p.destination,
+                amount: p.amount,
+            })
     }
 
     #[must_use]
@@ -681,6 +843,18 @@ impl AuthorityEscrowLedger {
                 limit: MAX_PENDING_TRANSFERS,
             });
         }
+        // Guarantee strictly monotonic transfer delivery per destination cell so
+        // `last_applied_transfer_id` is an exact duplicate-grant watermark.
+        let dest_pending = self
+            .pending_transfers
+            .values()
+            .filter(|p| p.destination == destination)
+            .count();
+        if dest_pending > 0 {
+            return Err(EscrowRefusal::UnsettledLeaseObligations {
+                outstanding: dest_pending,
+            });
+        }
         if amount > self.unallocated {
             return Err(EscrowRefusal::InsufficientEscrowForTransfer {
                 requested: amount,
@@ -739,6 +913,16 @@ impl AuthorityEscrowLedger {
         if self.pending_transfers.len() >= MAX_PENDING_TRANSFERS {
             return Err(EscrowRefusal::CapacityLimitExceeded {
                 limit: MAX_PENDING_TRANSFERS,
+            });
+        }
+        let dest_pending = self
+            .pending_transfers
+            .values()
+            .filter(|p| p.destination == destination)
+            .count();
+        if dest_pending > 0 {
+            return Err(EscrowRefusal::UnsettledLeaseObligations {
+                outstanding: dest_pending,
             });
         }
         let prior = self.grant_for_cell(source_cell);
@@ -1071,6 +1255,50 @@ mod tests {
         assert!(matches!(
             c.hydrate_from_durable(100, 50, 6),
             Err(EscrowRefusal::ConservationViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn duplicate_grant_is_idempotent_and_snapshot_round_trips_strictly() {
+        let mut cell =
+            LocalCellEscrow::new_unhydrated(TENANT, 1, EscrowMode::EscrowEnabled, 2_000).unwrap();
+        cell.hydrate_from_durable(0, 0, 0).unwrap();
+
+        // Transfer id 0 is refused.
+        assert_eq!(
+            cell.apply_committed_grant(0, 100),
+            Err(EscrowRefusal::InvalidTransferId { transfer_id: 0 })
+        );
+        // Applying transfer 7 twice credits 100 once, never 200.
+        cell.apply_committed_grant(7, 100).unwrap();
+        assert_eq!(cell.granted_budget(), 100);
+        assert!(cell.has_applied_transfer(7));
+        cell.apply_committed_grant(7, 100).unwrap();
+        assert_eq!(cell.granted_budget(), 100);
+        // Paired permitted twin: next monotonic transfer 8 credits 50 -> 150.
+        cell.apply_committed_grant(8, 50).unwrap();
+        assert_eq!(cell.granted_budget(), 150);
+
+        // Authority snapshot round-trip preserves pending transfers and conservation.
+        let mut ledger =
+            AuthorityEscrowLedger::new(TENANT, policy(500), HeadGeneration::FIRST).unwrap();
+        let res = ledger.reserve_from_unallocated(1, 400).unwrap();
+        // Second concurrent reservation to same destination refuses until settled.
+        assert!(matches!(
+            ledger.reserve_from_unallocated(1, 50),
+            Err(EscrowRefusal::UnsettledLeaseObligations { outstanding: 1 })
+        ));
+        let snap = ledger.snapshot();
+        let restored = AuthorityEscrowLedger::from_snapshot(snap.clone()).unwrap();
+        assert_eq!(restored, ledger);
+        assert_eq!(restored.reservation_for_pending(res.transfer_id), Some(res));
+
+        // Corrupt snapshot (violates conservation) fails closed.
+        let mut bad = snap;
+        bad.unallocated += 1;
+        assert!(matches!(
+            AuthorityEscrowLedger::from_snapshot(bad),
+            Err(EscrowRefusal::InvalidQuotaConfig { .. })
         ));
     }
 }

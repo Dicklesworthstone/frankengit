@@ -32,19 +32,36 @@ use fgit_evidence::galaxy_brain::{
     GalaxyBrainRefusal,
 };
 use fgit_resource::quota::escrow::{
-    AuthorityEscrowLedger, CellId, EscrowMode, EscrowRefusal, LeaseState, LocalCellEscrow,
-    LocalDebitReceipt, ReservedLeaseTransfer,
+    AuthorityEscrowLedger, AuthorityEscrowSnapshot, CellId, EscrowMode, EscrowPolicy,
+    EscrowRefusal, LeaseState, LocalCellEscrow, LocalDebitReceipt, MAX_ESCROW_CELLS,
+    MAX_PENDING_TRANSFERS, PendingLeaseTransfer, ReservedLeaseTransfer, TransferSource,
 };
 use fgit_types::{GitHashAlgorithm, HeadGeneration, TenantId};
 use fsqlite_types::cx::Cx as FsqliteCx;
 
-/// Magic header for canonical fixed-width durable cell-escrow records.
-const ESCROW_RECORD_MAGIC: &[u8; 8] = b"FGESC001";
+/// Legacy magic header for v1 durable cell-escrow records (without `last_applied_transfer_id`).
+const ESCROW_RECORD_MAGIC_V1: &[u8; 8] = b"FGESC001";
 
-/// Fixed byte length of one canonical durable cell-escrow record:
+/// Magic header for canonical fixed-width v2 durable cell-escrow records.
+const ESCROW_RECORD_MAGIC_V2: &[u8; 8] = b"FGESC002";
+
+/// Fixed byte length of a v1 durable cell-escrow record (93 bytes).
+const ESCROW_RECORD_LEN_V1: usize = 93;
+
+/// Fixed byte length of a v2 durable cell-escrow record:
 /// 8 (magic) + 16 (tenant) + 4 (cell_id) + 8 (granted) + 8 (local_used)
-/// + 8 (commit_seq) + 8 (head_gen) + 1 (mode) + 32 (sha256) = 93 bytes.
-const ESCROW_RECORD_LEN: usize = 93;
+/// + 8 (commit_seq) + 8 (head_gen) + 1 (mode) + 8 (last_applied_transfer_id)
+/// + 32 (sha256) = 101 bytes.
+const ESCROW_RECORD_LEN: usize = 101;
+
+/// Magic header for canonical durable authority-escrow ledger records.
+const AUTHORITY_ESCROW_MAGIC: &[u8; 8] = b"FGAUT001";
+
+/// Fixed header bytes before variable grant/pending lists in an authority record.
+const AUTHORITY_HEADER_LEN: usize = 83;
+const AUTHORITY_GRANT_ENTRY_LEN: usize = 12;
+const AUTHORITY_PENDING_ENTRY_LEN: usize = 25;
+const SHA256_LEN: usize = 32;
 
 /// Typed fail-closed error for durable escrow persistence and WAN sync.
 #[derive(Debug)]
@@ -116,15 +133,16 @@ pub struct DurableEscrowCheckpoint {
     pub commit_seq: u64,
     pub head_generation: HeadGeneration,
     pub mode: EscrowMode,
+    pub last_applied_transfer_id: u64,
 }
 
 impl DurableEscrowCheckpoint {
-    /// Encodes the checkpoint into a deterministic 93-byte canonical frame with
-    /// a trailing SHA-256 commitment.
+    /// Encodes the checkpoint into a deterministic 101-byte canonical `FGESC002`
+    /// frame with a trailing SHA-256 commitment.
     #[must_use]
     pub fn encode(&self) -> [u8; ESCROW_RECORD_LEN] {
         let mut out = [0u8; ESCROW_RECORD_LEN];
-        out[0..8].copy_from_slice(ESCROW_RECORD_MAGIC);
+        out[0..8].copy_from_slice(ESCROW_RECORD_MAGIC_V2);
         out[8..24].copy_from_slice(self.tenant.as_bytes());
         out[24..28].copy_from_slice(&self.cell_id.to_be_bytes());
         out[28..36].copy_from_slice(&self.granted_budget.to_be_bytes());
@@ -135,12 +153,14 @@ impl DurableEscrowCheckpoint {
             EscrowMode::EscrowEnabled => 1,
             EscrowMode::DirectAuthorityFallback => 2,
         };
-        let digest = sha256_digest(&out[..61]);
-        out[61..93].copy_from_slice(&digest);
+        out[61..69].copy_from_slice(&self.last_applied_transfer_id.to_be_bytes());
+        let digest = sha256_digest(&out[..69]);
+        out[69..101].copy_from_slice(&digest);
         out
     }
 
-    /// Decodes and authenticates a 93-byte durable cell-escrow frame.
+    /// Decodes and authenticates a durable cell-escrow frame (`FGESC002` 101 B
+    /// or backward-compatible `FGESC001` 93 B).
     ///
     /// # Errors
     ///
@@ -148,18 +168,19 @@ impl DurableEscrowCheckpoint {
     /// magic, mode, generation, conservation (`local_used > granted_budget`),
     /// or SHA-256 digest mismatch.
     pub fn decode(bytes: &[u8]) -> Result<Self, EscrowSyncError> {
-        if bytes.len() != ESCROW_RECORD_LEN {
+        let (is_v2, body_len) = if bytes.len() == ESCROW_RECORD_LEN
+            && &bytes[0..8] == ESCROW_RECORD_MAGIC_V2
+        {
+            (true, 69usize)
+        } else if bytes.len() == ESCROW_RECORD_LEN_V1 && &bytes[0..8] == ESCROW_RECORD_MAGIC_V1 {
+            (false, 61usize)
+        } else {
             return Err(EscrowSyncError::CorruptDurableState {
-                reason: "unexpected durable escrow record byte length",
+                reason: "unexpected durable escrow record magic or byte length",
             });
-        }
-        if &bytes[0..8] != ESCROW_RECORD_MAGIC {
-            return Err(EscrowSyncError::CorruptDurableState {
-                reason: "invalid durable escrow magic header",
-            });
-        }
-        let expected = sha256_digest(&bytes[..61]);
-        if bytes[61..93] != expected {
+        };
+        let expected = sha256_digest(&bytes[..body_len]);
+        if bytes[body_len..body_len + SHA256_LEN] != expected {
             return Err(EscrowSyncError::CorruptDurableState {
                 reason: "durable escrow SHA-256 commitment mismatch",
             });
@@ -184,6 +205,11 @@ impl DurableEscrowCheckpoint {
                 });
             }
         };
+        let last_applied_transfer_id = if is_v2 {
+            u64::from_be_bytes(bytes[61..69].try_into().expect("8-byte transfer_id"))
+        } else {
+            0
+        };
         if local_used > granted_budget {
             return Err(EscrowSyncError::CorruptDurableState {
                 reason: "persisted local_used exceeds granted_budget",
@@ -197,8 +223,268 @@ impl DurableEscrowCheckpoint {
             commit_seq,
             head_generation,
             mode,
+            last_applied_transfer_id,
         })
     }
+}
+
+/// Canonical durable snapshot of a tenant's [`AuthorityEscrowLedger`]
+/// (`grants`, `pending_transfers`, `next_transfer_id`, `unallocated`, `direct_usage`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableAuthorityEscrowCheckpoint {
+    pub snapshot: AuthorityEscrowSnapshot,
+    pub head_generation: HeadGeneration,
+}
+
+impl DurableAuthorityEscrowCheckpoint {
+    /// Encodes the authority ledger deterministically with a trailing SHA-256 commitment.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `cell_grants` or `pending_transfers` exceeds configured bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, EscrowSyncError> {
+        let s = &self.snapshot;
+        if s.cell_grants.len() > MAX_ESCROW_CELLS {
+            return Err(EscrowRefusal::CapacityLimitExceeded {
+                limit: MAX_ESCROW_CELLS,
+            }
+            .into());
+        }
+        if s.pending_transfers.len() > MAX_PENDING_TRANSFERS {
+            return Err(EscrowRefusal::CapacityLimitExceeded {
+                limit: MAX_PENDING_TRANSFERS,
+            }
+            .into());
+        }
+        let grant_count = u32::try_from(s.cell_grants.len()).expect("bounded grant count");
+        let pending_count =
+            u32::try_from(s.pending_transfers.len()).expect("bounded pending count");
+        let body_len = AUTHORITY_HEADER_LEN
+            + s.cell_grants.len() * AUTHORITY_GRANT_ENTRY_LEN
+            + s.pending_transfers.len() * AUTHORITY_PENDING_ENTRY_LEN;
+        let mut out = Vec::with_capacity(body_len + SHA256_LEN);
+        out.extend_from_slice(AUTHORITY_ESCROW_MAGIC);
+        out.extend_from_slice(s.tenant.as_bytes());
+        out.push(match s.policy.mode {
+            EscrowMode::EscrowEnabled => 1,
+            EscrowMode::DirectAuthorityFallback => 2,
+        });
+        out.extend_from_slice(&s.policy.soft_watermark_bps.to_be_bytes());
+        out.extend_from_slice(&s.policy.global_quota.to_be_bytes());
+        out.extend_from_slice(&s.policy.refill_chunk.to_be_bytes());
+        out.extend_from_slice(&s.unallocated.to_be_bytes());
+        out.extend_from_slice(&s.direct_usage.to_be_bytes());
+        out.extend_from_slice(&s.next_transfer_id.to_be_bytes());
+        out.extend_from_slice(&self.head_generation.get().to_be_bytes());
+        out.extend_from_slice(&grant_count.to_be_bytes());
+        out.extend_from_slice(&pending_count.to_be_bytes());
+        debug_assert_eq!(out.len(), AUTHORITY_HEADER_LEN);
+        for (&cell_id, &grant) in &s.cell_grants {
+            out.extend_from_slice(&cell_id.to_be_bytes());
+            out.extend_from_slice(&grant.to_be_bytes());
+        }
+        for (&transfer_id, pending) in &s.pending_transfers {
+            out.extend_from_slice(&transfer_id.to_be_bytes());
+            match pending.source {
+                TransferSource::UnallocatedPool => {
+                    out.push(0);
+                    out.extend_from_slice(&0u32.to_be_bytes());
+                }
+                TransferSource::PeerCell(donor) => {
+                    out.push(1);
+                    out.extend_from_slice(&donor.to_be_bytes());
+                }
+            }
+            out.extend_from_slice(&pending.destination.to_be_bytes());
+            out.extend_from_slice(&pending.amount.to_be_bytes());
+        }
+        debug_assert_eq!(out.len(), body_len);
+        let digest = sha256_digest(&out);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
+
+    /// Decodes, authenticates, and conservation-checks a durable authority escrow record.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on magic, bounds, canonical ordering, digest mismatch, or
+    /// quota conservation violation.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EscrowSyncError> {
+        if bytes.len() < AUTHORITY_HEADER_LEN + SHA256_LEN {
+            return Err(EscrowSyncError::CorruptDurableState {
+                reason: "authority escrow record shorter than canonical header + digest",
+            });
+        }
+        if &bytes[0..8] != AUTHORITY_ESCROW_MAGIC {
+            return Err(EscrowSyncError::CorruptDurableState {
+                reason: "invalid durable authority escrow magic header",
+            });
+        }
+        let body_len = bytes.len() - SHA256_LEN;
+        let expected = sha256_digest(&bytes[..body_len]);
+        if bytes[body_len..] != expected {
+            return Err(EscrowSyncError::CorruptDurableState {
+                reason: "durable authority escrow SHA-256 commitment mismatch",
+            });
+        }
+        let tenant = TenantId::from_bytes(bytes[8..24].try_into().expect("16-byte tenant"));
+        let mode = match bytes[24] {
+            1 => EscrowMode::EscrowEnabled,
+            2 => EscrowMode::DirectAuthorityFallback,
+            _ => {
+                return Err(EscrowSyncError::CorruptDurableState {
+                    reason: "unknown escrow mode byte in authority record",
+                });
+            }
+        };
+        let soft_watermark_bps =
+            u16::from_be_bytes(bytes[25..27].try_into().expect("2-byte watermark"));
+        let global_quota = u64::from_be_bytes(bytes[27..35].try_into().expect("8-byte quota"));
+        let refill_chunk = u64::from_be_bytes(bytes[35..43].try_into().expect("8-byte refill"));
+        let unallocated = u64::from_be_bytes(bytes[43..51].try_into().expect("8-byte unalloc"));
+        let direct_usage = u64::from_be_bytes(bytes[51..59].try_into().expect("8-byte direct"));
+        let next_transfer_id = u64::from_be_bytes(bytes[59..67].try_into().expect("8-byte next"));
+        let gen_raw = u64::from_be_bytes(bytes[67..75].try_into().expect("8-byte gen"));
+        let head_generation =
+            HeadGeneration::try_new(gen_raw).map_err(|_| EscrowSyncError::CorruptDurableState {
+                reason: "zero head_generation in authority escrow record",
+            })?;
+        let grant_count =
+            u32::from_be_bytes(bytes[75..79].try_into().expect("4-byte grant_count")) as usize;
+        let pending_count =
+            u32::from_be_bytes(bytes[79..83].try_into().expect("4-byte pending_count")) as usize;
+        if grant_count > MAX_ESCROW_CELLS || pending_count > MAX_PENDING_TRANSFERS {
+            return Err(EscrowSyncError::CorruptDurableState {
+                reason: "authority escrow record entry count exceeds capacity bound",
+            });
+        }
+        let expected_body_len = AUTHORITY_HEADER_LEN
+            + grant_count * AUTHORITY_GRANT_ENTRY_LEN
+            + pending_count * AUTHORITY_PENDING_ENTRY_LEN;
+        if body_len != expected_body_len {
+            return Err(EscrowSyncError::CorruptDurableState {
+                reason: "authority escrow record length disagrees with entry counts",
+            });
+        }
+
+        let mut cursor = AUTHORITY_HEADER_LEN;
+        let mut cell_grants = BTreeMap::new();
+        let mut prev_cell: Option<CellId> = None;
+        for _ in 0..grant_count {
+            let cell_id =
+                u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().expect("4-byte cell"));
+            let grant = u64::from_be_bytes(
+                bytes[cursor + 4..cursor + 12]
+                    .try_into()
+                    .expect("8-byte grant"),
+            );
+            cursor += AUTHORITY_GRANT_ENTRY_LEN;
+            if prev_cell.is_some_and(|p| cell_id <= p) {
+                return Err(EscrowSyncError::CorruptDurableState {
+                    reason: "authority escrow cell_grants not strictly sorted",
+                });
+            }
+            prev_cell = Some(cell_id);
+            cell_grants.insert(cell_id, grant);
+        }
+
+        let mut pending_transfers = BTreeMap::new();
+        let mut prev_tid: Option<u64> = None;
+        for _ in 0..pending_count {
+            let transfer_id = u64::from_be_bytes(
+                bytes[cursor..cursor + 8]
+                    .try_into()
+                    .expect("8-byte transfer_id"),
+            );
+            let source_tag = bytes[cursor + 8];
+            let source_cell = u32::from_be_bytes(
+                bytes[cursor + 9..cursor + 13]
+                    .try_into()
+                    .expect("4-byte source_cell"),
+            );
+            let destination = u32::from_be_bytes(
+                bytes[cursor + 13..cursor + 17]
+                    .try_into()
+                    .expect("4-byte destination"),
+            );
+            let amount = u64::from_be_bytes(
+                bytes[cursor + 17..cursor + 25]
+                    .try_into()
+                    .expect("8-byte amount"),
+            );
+            cursor += AUTHORITY_PENDING_ENTRY_LEN;
+            if prev_tid.is_some_and(|p| transfer_id <= p) {
+                return Err(EscrowSyncError::CorruptDurableState {
+                    reason: "authority escrow pending_transfers not strictly sorted",
+                });
+            }
+            prev_tid = Some(transfer_id);
+            let source = match source_tag {
+                0 if source_cell == 0 => TransferSource::UnallocatedPool,
+                1 => TransferSource::PeerCell(source_cell),
+                _ => {
+                    return Err(EscrowSyncError::CorruptDurableState {
+                        reason: "invalid pending transfer source tag in authority record",
+                    });
+                }
+            };
+            pending_transfers.insert(
+                transfer_id,
+                PendingLeaseTransfer {
+                    transfer_id,
+                    source,
+                    destination,
+                    amount,
+                },
+            );
+        }
+
+        let snapshot = AuthorityEscrowSnapshot {
+            tenant,
+            policy: EscrowPolicy {
+                mode,
+                global_quota,
+                soft_watermark_bps,
+                refill_chunk,
+            },
+            unallocated,
+            cell_grants,
+            pending_transfers,
+            direct_usage,
+            next_transfer_id,
+            generation: head_generation,
+        };
+        // Validate conservation and bounds before returning.
+        let _ = AuthorityEscrowLedger::from_snapshot(snapshot.clone())?;
+        Ok(Self {
+            snapshot,
+            head_generation,
+        })
+    }
+}
+
+fn authority_escrow_head_key(tenant: TenantId) -> Result<HeadKey, EscrowSyncError> {
+    let mut raw = Vec::with_capacity(48);
+    raw.extend_from_slice(b"escrow/authority-head/v1/");
+    raw.extend_from_slice(tenant.as_bytes());
+    HeadKey::new(raw).map_err(|_| EscrowSyncError::CorruptDurableState {
+        reason: "failed to construct canonical authority escrow head key",
+    })
+}
+
+fn authority_escrow_body_key(
+    tenant: TenantId,
+    digest: &[u8; 32],
+) -> Result<ImmutableKey, EscrowSyncError> {
+    let mut raw = Vec::with_capacity(80);
+    raw.extend_from_slice(b"escrow/authority-body/v1/");
+    raw.extend_from_slice(tenant.as_bytes());
+    raw.push(b'/');
+    raw.extend_from_slice(digest);
+    ImmutableKey::new(raw).map_err(|_| EscrowSyncError::CorruptDurableState {
+        reason: "failed to construct canonical authority escrow immutable key",
+    })
 }
 
 fn escrow_head_key(tenant: TenantId, cell_id: CellId) -> Result<HeadKey, EscrowSyncError> {
@@ -304,10 +590,11 @@ impl DurableEscrowCell {
                     });
                 }
                 local.set_mode(mode);
-                local.hydrate_from_durable(
+                local.hydrate_from_durable_with_transfer(
                     checkpoint.granted_budget,
                     checkpoint.local_used,
                     checkpoint.commit_seq,
+                    checkpoint.last_applied_transfer_id,
                 )?;
                 Ok(Self {
                     local,
@@ -388,11 +675,16 @@ impl DurableEscrowCell {
     }
 
     /// Commits a reserved authority lease transfer into this cell's durable
-    /// escrow grant.
+    /// escrow grant idempotently.
+    ///
+    /// Re-applying an already-applied `transfer_id` (e.g. after a lost reply or
+    /// cell restart) is a safe no-op returning `Ok(())` without double-counting
+    /// `amount` (`frankengit-k1hfq`).
     ///
     /// # Errors
     ///
-    /// Returns [`EscrowSyncError`] on overflow or durable commit failure.
+    /// Returns [`EscrowSyncError`] on invalid transfer id (`0`), overflow, or
+    /// durable commit failure.
     pub async fn apply_grant_durable(
         &mut self,
         store: &FsqliteAuthorityStore,
@@ -400,6 +692,13 @@ impl DurableEscrowCell {
         transfer_id: u64,
         amount: u64,
     ) -> Result<(), EscrowSyncError> {
+        if transfer_id == 0 {
+            return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
+        }
+        if self.local.has_applied_transfer(transfer_id) {
+            self.local.clear_transfer_in_flight(transfer_id);
+            return Ok(());
+        }
         let prev = self.local.clone();
         self.local.apply_committed_grant(transfer_id, amount)?;
         if let Err(err) = self.persist_checkpoint(store, cx).await {
@@ -451,6 +750,7 @@ impl DurableEscrowCell {
             commit_seq: self.local.commit_seq(),
             head_generation: next_gen,
             mode: self.local.mode(),
+            last_applied_transfer_id: self.local.last_applied_transfer_id(),
         };
         let encoded = checkpoint.encode();
         let digest = sha256_digest(&encoded);
@@ -700,9 +1000,432 @@ pub fn drive_multi_cell_merkle_sync(
     })
 }
 
-/// Executes a complete two-phase durable escrow replenishment from authority's
-/// `unallocated` reserve into `cell`, aborting cleanly on cancellation or
-/// persistence failure with zero leaked quota!
+/// Outcome of settling a persisted pending transfer against the destination cell
+/// after an authority restart or ambiguous cell response (`frankengit-k1hfq`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingTransferSettlement {
+    /// Destination cell had already durably applied the transfer, so authority
+    /// committed it into `cell_grants`.
+    Committed { new_cell_grant: u64 },
+    /// Destination cell had NOT applied the transfer, so authority safely
+    /// aborted it and returned the reserved units to the source.
+    Aborted,
+}
+
+/// Returns `true` ONLY when `err` proves the cell definitely applied NO effect
+/// (`AGENTS.md §5.2`). Ambiguous authority failures (`AuthorityFailure::Ambiguous`)
+/// return `false` so the reservation stays pending until explicitly settled!
+#[must_use]
+pub const fn error_proves_no_effect(err: &EscrowSyncError) -> bool {
+    match err {
+        EscrowSyncError::Authority(failure) => failure.proves_no_effect(),
+        EscrowSyncError::Escrow(_)
+        | EscrowSyncError::ConcurrentHeadConflict
+        | EscrowSyncError::CorruptDurableState { .. } => true,
+        EscrowSyncError::AntiEntropy(_) | EscrowSyncError::GalaxyBrain(_) => false,
+    }
+}
+
+/// Durable `FsqliteAuthorityStore`-backed wrapper around [`AuthorityEscrowLedger`]
+/// persisting grants, pending transfers, and `next_transfer_id` BEFORE any grant
+/// can reach a cell (`frankengit-k1hfq`).
+#[derive(Debug)]
+pub struct DurableAuthorityEscrowLedger {
+    ledger: AuthorityEscrowLedger,
+    head_key: HeadKey,
+    head_token: Option<AuthorityVersionToken>,
+    head_generation: Option<HeadGeneration>,
+}
+
+impl DurableAuthorityEscrowLedger {
+    /// Opens or recovers the tenant's durable authority escrow ledger from
+    /// [`FsqliteAuthorityStore`].
+    ///
+    /// * If an existing durable head is present, authenticates its immutable
+    ///   body, verifies its SHA-256 digest, generation, tenant binding, and
+    ///   exact quota conservation.
+    /// * If absent, initializes a genesis ledger with `default_policy` and
+    ///   persists it durably before returning.
+    /// * If corrupt or missing body, fails closed with
+    ///   [`EscrowSyncError::CorruptDurableState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on store failure, corruption, or invalid policy.
+    pub async fn open_and_recover(
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        tenant: TenantId,
+        default_policy: EscrowPolicy,
+    ) -> Result<Self, EscrowSyncError> {
+        let head_key = authority_escrow_head_key(tenant)?;
+        match AsyncAuthorityStore::read_head(store, cx, &head_key).await? {
+            HeadRead::Present(head) => {
+                let body_digest: [u8; 32] =
+                    head.body()
+                        .try_into()
+                        .map_err(|_| EscrowSyncError::CorruptDurableState {
+                            reason: "durable authority escrow head body is not a 32-byte digest",
+                        })?;
+                let body_key = authority_escrow_body_key(tenant, &body_digest)?;
+                let raw_record = match AsyncAuthorityStore::read_immutable(store, cx, &body_key)
+                    .await?
+                {
+                    ImmutableRead::Present(bytes) => bytes,
+                    ImmutableRead::Absent => {
+                        return Err(EscrowSyncError::CorruptDurableState {
+                            reason: "durable authority escrow body missing for authenticated head",
+                        });
+                    }
+                };
+                if sha256_digest(&raw_record) != body_digest {
+                    return Err(EscrowSyncError::CorruptDurableState {
+                        reason: "durable authority escrow body digest disagrees with head pointer",
+                    });
+                }
+                let checkpoint = DurableAuthorityEscrowCheckpoint::decode(&raw_record)?;
+                if checkpoint.snapshot.tenant != tenant {
+                    return Err(EscrowSyncError::CorruptDurableState {
+                        reason: "durable authority escrow tenant mismatch",
+                    });
+                }
+                if checkpoint.head_generation != head.generation() {
+                    return Err(EscrowSyncError::CorruptDurableState {
+                        reason: "durable authority escrow generation disagrees with head",
+                    });
+                }
+                let ledger = AuthorityEscrowLedger::from_snapshot(checkpoint.snapshot)?;
+                Ok(Self {
+                    ledger,
+                    head_key,
+                    head_token: Some(head.token()),
+                    head_generation: Some(head.generation()),
+                })
+            }
+            HeadRead::Absent => {
+                let ledger =
+                    AuthorityEscrowLedger::new(tenant, default_policy, HeadGeneration::FIRST)?;
+                let mut durable = Self {
+                    ledger,
+                    head_key,
+                    head_token: None,
+                    head_generation: None,
+                };
+                durable.persist_checkpoint(store, cx).await?;
+                Ok(durable)
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn ledger(&self) -> &AuthorityEscrowLedger {
+        &self.ledger
+    }
+
+    #[must_use]
+    pub const fn head_generation(&self) -> Option<HeadGeneration> {
+        self.head_generation
+    }
+
+    /// Durably reserves `amount` from `unallocated` for `destination` BEFORE
+    /// any grant can be transmitted to the cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on insufficient quota, pending obligation on
+    /// `destination`, or persistence failure (rolling back memory on failure).
+    pub async fn reserve_from_unallocated_durable(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        destination: CellId,
+        amount: u64,
+    ) -> Result<ReservedLeaseTransfer, EscrowSyncError> {
+        let prev = self.ledger.clone();
+        let reservation = self.ledger.reserve_from_unallocated(destination, amount)?;
+        if let Err(err) = self.persist_checkpoint(store, cx).await {
+            self.ledger = prev;
+            return Err(err);
+        }
+        Ok(reservation)
+    }
+
+    /// Durably reserves `amount` reclaimed from `source_cell` for `destination`
+    /// BEFORE any grant reaches `destination`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on invalid transfer, conservation error, or
+    /// persistence failure.
+    pub async fn reserve_from_peer_cell_durable(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        source_cell: CellId,
+        destination: CellId,
+        amount: u64,
+        source_surrendered_new_grant: u64,
+    ) -> Result<ReservedLeaseTransfer, EscrowSyncError> {
+        let prev = self.ledger.clone();
+        let reservation = self.ledger.reserve_from_peer_cell(
+            source_cell,
+            destination,
+            amount,
+            source_surrendered_new_grant,
+        )?;
+        if let Err(err) = self.persist_checkpoint(store, cx).await {
+            self.ledger = prev;
+            return Err(err);
+        }
+        Ok(reservation)
+    }
+
+    /// Durably commits a reserved transfer into `cell_grants`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on unknown transfer or persistence failure.
+    pub async fn commit_transfer_durable(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        reservation: ReservedLeaseTransfer,
+    ) -> Result<u64, EscrowSyncError> {
+        let prev = self.ledger.clone();
+        let new_grant = self.ledger.commit_transfer(reservation)?;
+        if let Err(err) = self.persist_checkpoint(store, cx).await {
+            self.ledger = prev;
+            return Err(err);
+        }
+        Ok(new_grant)
+    }
+
+    /// Durably aborts a reserved transfer, returning its units to source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on unknown transfer or persistence failure.
+    pub async fn abort_transfer_durable(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        reservation: ReservedLeaseTransfer,
+    ) -> Result<(), EscrowSyncError> {
+        let prev = self.ledger.clone();
+        self.ledger.abort_transfer(reservation)?;
+        if let Err(err) = self.persist_checkpoint(store, cx).await {
+            self.ledger = prev;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Durably records a synchronous direct-authority quota debit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on quota exhaustion or persistence failure.
+    pub async fn debit_direct_synchronous_durable(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        cell_id: CellId,
+        cost: u64,
+    ) -> Result<u64, EscrowSyncError> {
+        let prev = self.ledger.clone();
+        let rem = self.ledger.debit_direct_synchronous(cell_id, cost)?;
+        if let Err(err) = self.persist_checkpoint(store, cx).await {
+            self.ledger = prev;
+            return Err(err);
+        }
+        Ok(rem)
+    }
+
+    /// Settles a persisted pending transfer after an authority restart or
+    /// ambiguous cell reply by inspecting `cell`'s durable state:
+    /// * if `cell` already applied `transfer_id`, commits it durably;
+    /// * if `cell` has NOT applied `transfer_id`, aborts it durably.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] if `transfer_id` is not pending for `cell`
+    /// or if durable persistence fails.
+    pub async fn settle_pending_transfer_against_cell(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        transfer_id: u64,
+        cell: &DurableEscrowCell,
+    ) -> Result<PendingTransferSettlement, EscrowSyncError> {
+        let Some(reservation) = self.ledger.reservation_for_pending(transfer_id) else {
+            return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
+        };
+        if reservation.destination != cell.local().cell_id() {
+            return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
+        }
+        if cell.local().has_applied_transfer(transfer_id) {
+            let new_cell_grant = self.commit_transfer_durable(store, cx, reservation).await?;
+            Ok(PendingTransferSettlement::Committed { new_cell_grant })
+        } else {
+            self.abort_transfer_durable(store, cx, reservation).await?;
+            Ok(PendingTransferSettlement::Aborted)
+        }
+    }
+
+    async fn persist_checkpoint(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+    ) -> Result<(), EscrowSyncError> {
+        let next_gen = match self.head_generation {
+            None => HeadGeneration::FIRST,
+            Some(g) => g.next().map_err(|_| EscrowSyncError::CorruptDurableState {
+                reason: "authority escrow head_generation exhausted",
+            })?,
+        };
+        let mut snapshot = self.ledger.snapshot();
+        snapshot.generation = next_gen;
+        let checkpoint = DurableAuthorityEscrowCheckpoint {
+            snapshot,
+            head_generation: next_gen,
+        };
+        let encoded = checkpoint.encode()?;
+        let digest = sha256_digest(&encoded);
+        let body_key = authority_escrow_body_key(self.ledger.tenant(), &digest)?;
+        match AsyncAuthorityStore::put_if_absent(store, cx, &body_key, &encoded).await? {
+            PutOutcome::Created | PutOutcome::IdenticalRetry => {}
+            PutOutcome::Conflict => {
+                return Err(EscrowSyncError::CorruptDurableState {
+                    reason: "immutable authority escrow body key collision",
+                });
+            }
+        }
+        match self.head_token {
+            None => {
+                match AsyncAuthorityStore::initialize_head(
+                    store,
+                    cx,
+                    &self.head_key,
+                    next_gen,
+                    &digest,
+                )
+                .await?
+                {
+                    HeadInit::Created(head) | HeadInit::IdenticalRetry(head) => {
+                        self.head_token = Some(head.token());
+                        self.head_generation = Some(head.generation());
+                        Ok(())
+                    }
+                    HeadInit::Conflict => Err(EscrowSyncError::ConcurrentHeadConflict),
+                }
+            }
+            Some(expected) => {
+                match AsyncAuthorityStore::compare_exchange_head(
+                    store,
+                    cx,
+                    &self.head_key,
+                    expected,
+                    next_gen,
+                    &digest,
+                )
+                .await?
+                {
+                    CasOutcome::Committed(head) => {
+                        self.head_token = Some(head.token());
+                        self.head_generation = Some(head.generation());
+                        Ok(())
+                    }
+                    CasOutcome::PredecessorMismatch => Err(EscrowSyncError::ConcurrentHeadConflict),
+                }
+            }
+        }
+    }
+}
+
+/// Applies the observed outcome of a cell grant attempt to `authority`:
+/// * `Ok(())` -> durably commits `reservation`;
+/// * `Err(err)` with `error_proves_no_effect(&err)` -> durably aborts
+///   `reservation` and returns `Err(err)`;
+/// * `Err(err)` with ambiguous outcome (e.g. [`AuthorityFailure::Ambiguous`]) ->
+///   leaves `reservation` durably pending (`AGENTS.md §5.2`) and returns `Err(err)`.
+///
+/// # Errors
+///
+/// Returns the grant failure or any persistence failure during settlement.
+pub async fn settle_grant_attempt_on_durable_authority(
+    authority: &mut DurableAuthorityEscrowLedger,
+    auth_store: &FsqliteAuthorityStore,
+    auth_cx: &FsqliteCx,
+    reservation: ReservedLeaseTransfer,
+    cell_outcome: Result<(), EscrowSyncError>,
+) -> Result<ReservedLeaseTransfer, EscrowSyncError> {
+    match cell_outcome {
+        Ok(()) => {
+            authority
+                .commit_transfer_durable(auth_store, auth_cx, reservation)
+                .await?;
+            Ok(reservation)
+        }
+        Err(err) => {
+            if error_proves_no_effect(&err) {
+                let _ = authority
+                    .abort_transfer_durable(auth_store, auth_cx, reservation)
+                    .await;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Executes a complete, crash-safe two-phase durable escrow replenishment from
+/// a [`DurableAuthorityEscrowLedger`] into `cell`:
+/// 1. Durably persists the reservation on `authority` BEFORE `cell` sees it;
+/// 2. Applies the grant idempotently to `cell`;
+/// 3. Commits durably on `Ok`, aborts durably ONLY on definite no-effect
+///    refusal, and leaves the reservation pending on ambiguous outcomes
+///    (`AGENTS.md §5.2`, `frankengit-k1hfq`).
+///
+/// # Errors
+///
+/// Returns [`EscrowSyncError`] on insufficient reserve, cancellation, or
+/// durable store failure.
+pub async fn replenish_cell_from_durable_authority(
+    authority: &mut DurableAuthorityEscrowLedger,
+    auth_store: &FsqliteAuthorityStore,
+    auth_cx: &FsqliteCx,
+    cell: &mut DurableEscrowCell,
+    cell_store: &FsqliteAuthorityStore,
+    cell_cx: &FsqliteCx,
+    amount: u64,
+    allow_commit: bool,
+) -> Result<ReservedLeaseTransfer, EscrowSyncError> {
+    let cell_id = cell.local().cell_id();
+    let reservation = authority
+        .reserve_from_unallocated_durable(auth_store, auth_cx, cell_id, amount)
+        .await?;
+    if !allow_commit {
+        authority
+            .abort_transfer_durable(auth_store, auth_cx, reservation)
+            .await?;
+        return Err(EscrowSyncError::AntiEntropy(AntiEntropyRefusal::Cancelled));
+    }
+    let outcome = cell
+        .apply_grant_durable(
+            cell_store,
+            cell_cx,
+            reservation.transfer_id,
+            reservation.amount,
+        )
+        .await;
+    settle_grant_attempt_on_durable_authority(authority, auth_store, auth_cx, reservation, outcome)
+        .await
+}
+
+/// Executes a complete two-phase durable escrow replenishment from an in-memory
+/// [`AuthorityEscrowLedger`] into `cell`, aborting ONLY on definite no-effect
+/// refusal and keeping the reservation pending on ambiguous outcomes
+/// (`AGENTS.md §5.2`). For crash-safe authority restarts, prefer
+/// [`replenish_cell_from_durable_authority`] with [`DurableAuthorityEscrowLedger`].
 ///
 /// # Errors
 ///
@@ -726,7 +1449,9 @@ pub async fn replenish_cell_from_authority_durable(
         .apply_grant_durable(store, cx, reservation.transfer_id, reservation.amount)
         .await
     {
-        let _ = ledger.abort_transfer(reservation);
+        if error_proves_no_effect(&err) {
+            let _ = ledger.abort_transfer(reservation);
+        }
         return Err(err);
     }
     ledger.commit_transfer(reservation)?;
@@ -1014,5 +1739,534 @@ mod tests {
             assert!(ndjson.contains("\"lease_state\":\"healthy\""));
             assert!(ndjson.contains("\"obligations_outstanding\":0"));
         }
+    }
+
+    #[test]
+    fn durable_authority_restart_and_mid_commit_crash_conserve_global_quota_across_two_cells() {
+        let scratch = ScratchDir::new("authority-restart");
+        let auth_db = scratch
+            .0
+            .join("authority.db")
+            .to_string_lossy()
+            .into_owned();
+        let cells_db = scratch.0.join("cells.db").to_string_lossy().into_owned();
+        let rt = RuntimeProfile::verification().build().expect("runtime");
+        let auth_cx = NodeAuthorityContext::from_runtime(&rt, BudgetClass::Database);
+        let cx = auth_cx.fsqlite();
+        let policy = EscrowPolicy {
+            mode: EscrowMode::EscrowEnabled,
+            global_quota: 500,
+            soft_watermark_bps: 2_000,
+            refill_chunk: 100,
+        };
+
+        // Part 1: Normal authority restart between cell 1 and cell 2 MUST NOT double-spend 800/500.
+        rt.block_on(async {
+            let mut a_store = FsqliteAuthorityStore::open(
+                cx,
+                auth_db.clone(),
+                StoreInstanceId::from_raw(801),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut c_store = FsqliteAuthorityStore::open(
+                cx,
+                cells_db.clone(),
+                StoreInstanceId::from_raw(802),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut authority =
+                DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                    .await
+                    .unwrap();
+            let mut cell1 = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            replenish_cell_from_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                &mut cell1,
+                &c_store,
+                cx,
+                400,
+                true,
+            )
+            .await
+            .unwrap();
+            let d1 = cell1.debit_local_durable(&c_store, cx, 400).await.unwrap();
+            assert_eq!(d1.local_used, 400);
+            a_store.close(cx).await.unwrap();
+            c_store.close(cx).await.unwrap();
+
+            // Authority restarts from disk.
+            let mut a_store = FsqliteAuthorityStore::open(
+                cx,
+                auth_db.clone(),
+                StoreInstanceId::from_raw(803),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut c_store = FsqliteAuthorityStore::open(
+                cx,
+                cells_db.clone(),
+                StoreInstanceId::from_raw(804),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut authority =
+                DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                    .await
+                    .unwrap();
+            assert_eq!(authority.ledger().unallocated(), 100);
+            assert_eq!(authority.ledger().grant_for_cell(1), 400);
+
+            let mut cell2 = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                2,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            // Refused case: cell 2 asking for 400 after authority restart MUST fail closed!
+            assert!(matches!(
+                replenish_cell_from_durable_authority(
+                    &mut authority,
+                    &a_store,
+                    cx,
+                    &mut cell2,
+                    &c_store,
+                    cx,
+                    400,
+                    true,
+                )
+                .await,
+                Err(EscrowSyncError::Escrow(
+                    EscrowRefusal::InsufficientEscrowForTransfer {
+                        requested: 400,
+                        available: 100,
+                    }
+                ))
+            ));
+            // Paired permitted twin: cell 2 asking for the remaining 100 succeeds; total used == 500.
+            replenish_cell_from_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                &mut cell2,
+                &c_store,
+                cx,
+                100,
+                true,
+            )
+            .await
+            .unwrap();
+            let d2 = cell2.debit_local_durable(&c_store, cx, 100).await.unwrap();
+            assert_eq!(d2.local_used, 100);
+            assert_eq!(authority.ledger().unallocated(), 0);
+            let cell1_check = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            assert!(verify_cluster_conservation(
+                authority.ledger(),
+                &[cell1_check.local(), cell2.local()]
+            ));
+            a_store.close(cx).await.unwrap();
+            c_store.close(cx).await.unwrap();
+        });
+
+        // Part 2: Kill authority BETWEEN "cell has the grant" and "ledger has committed".
+        let auth_db2 = scratch
+            .0
+            .join("authority2.db")
+            .to_string_lossy()
+            .into_owned();
+        let cells_db2 = scratch.0.join("cells2.db").to_string_lossy().into_owned();
+        rt.block_on(async {
+            let mut a_store = FsqliteAuthorityStore::open(
+                cx,
+                auth_db2.clone(),
+                StoreInstanceId::from_raw(811),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut c_store = FsqliteAuthorityStore::open(
+                cx,
+                cells_db2.clone(),
+                StoreInstanceId::from_raw(812),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut authority =
+                DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                    .await
+                    .unwrap();
+            let mut cell1 = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            // Step 1: Durably reserve on authority BEFORE cell receives grant.
+            let res = authority
+                .reserve_from_unallocated_durable(&a_store, cx, 1, 400)
+                .await
+                .unwrap();
+            // Step 2: Cell durably applies grant (and spends 400).
+            cell1
+                .apply_grant_durable(&c_store, cx, res.transfer_id, res.amount)
+                .await
+                .unwrap();
+            cell1.debit_local_durable(&c_store, cx, 400).await.unwrap();
+            // Step 3: Authority dies BEFORE commit_transfer_durable!
+            drop(authority);
+            a_store.close(cx).await.unwrap();
+            c_store.close(cx).await.unwrap();
+
+            // Authority restarts: pending transfer is durable, unallocated is STILL 100.
+            let mut a_store = FsqliteAuthorityStore::open(
+                cx,
+                auth_db2,
+                StoreInstanceId::from_raw(813),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut c_store = FsqliteAuthorityStore::open(
+                cx,
+                cells_db2,
+                StoreInstanceId::from_raw(814),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut authority =
+                DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                    .await
+                    .unwrap();
+            assert_eq!(authority.ledger().unallocated(), 100);
+            assert_eq!(authority.ledger().outstanding_transfers(), 1);
+            assert!(authority.ledger().verify_quiescence().is_err());
+
+            let cell1_rec = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            let settled = authority
+                .settle_pending_transfer_against_cell(&a_store, cx, res.transfer_id, &cell1_rec)
+                .await
+                .unwrap();
+            assert_eq!(
+                settled,
+                PendingTransferSettlement::Committed {
+                    new_cell_grant: 400
+                }
+            );
+            authority.ledger().verify_quiescence().unwrap();
+            assert_eq!(authority.ledger().unallocated(), 100);
+            assert_eq!(authority.ledger().grant_for_cell(1), 400);
+
+            // Cell 2 asking for 400 still refuses; asking for 100 succeeds.
+            let mut cell2 = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                2,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                replenish_cell_from_durable_authority(
+                    &mut authority,
+                    &a_store,
+                    cx,
+                    &mut cell2,
+                    &c_store,
+                    cx,
+                    400,
+                    true,
+                )
+                .await,
+                Err(EscrowSyncError::Escrow(
+                    EscrowRefusal::InsufficientEscrowForTransfer {
+                        requested: 400,
+                        available: 100,
+                    }
+                ))
+            ));
+            replenish_cell_from_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                &mut cell2,
+                &c_store,
+                cx,
+                100,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(cell2.local().granted_budget(), 100);
+            a_store.close(cx).await.unwrap();
+            c_store.close(cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn duplicate_grant_replay_before_and_after_cell_restart_counts_once() {
+        let scratch = ScratchDir::new("dup-grant");
+        let db_path = scratch.0.join("cell.db").to_string_lossy().into_owned();
+        let rt = RuntimeProfile::verification().build().expect("runtime");
+        let auth_cx = NodeAuthorityContext::from_runtime(&rt, BudgetClass::Database);
+        let cx = auth_cx.fsqlite();
+
+        rt.block_on(async {
+            let mut store = FsqliteAuthorityStore::open(
+                cx,
+                db_path.clone(),
+                StoreInstanceId::from_raw(821),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut cell = DurableEscrowCell::open_and_recover(
+                &store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            cell.apply_grant_durable(&store, cx, 7, 100).await.unwrap();
+            cell.apply_grant_durable(&store, cx, 7, 100).await.unwrap();
+            assert_eq!(cell.local().granted_budget(), 100);
+            assert_eq!(cell.local().last_applied_transfer_id(), 7);
+            store.close(cx).await.unwrap();
+
+            // Restart cell and replay transfer 7 again -> STILL 100!
+            let mut store = FsqliteAuthorityStore::open(
+                cx,
+                db_path,
+                StoreInstanceId::from_raw(822),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut recovered = DurableEscrowCell::open_and_recover(
+                &store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            assert_eq!(recovered.local().last_applied_transfer_id(), 7);
+            recovered
+                .apply_grant_durable(&store, cx, 7, 100)
+                .await
+                .unwrap();
+            assert_eq!(recovered.local().granted_budget(), 100);
+            // Paired permitted twin: transfer 8 credits 50 -> 150.
+            recovered
+                .apply_grant_durable(&store, cx, 8, 50)
+                .await
+                .unwrap();
+            assert_eq!(recovered.local().granted_budget(), 150);
+            store.close(cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn ambiguous_cell_grant_keeps_reservation_pending_while_definite_refusal_aborts() {
+        use fgit_authority::{AmbiguityReason, AuthorityRefusal};
+
+        let scratch = ScratchDir::new("ambiguous-grant");
+        let auth_db = scratch.0.join("auth.db").to_string_lossy().into_owned();
+        let cell_db = scratch.0.join("cell.db").to_string_lossy().into_owned();
+        let rt = RuntimeProfile::verification().build().expect("runtime");
+        let auth_cx = NodeAuthorityContext::from_runtime(&rt, BudgetClass::Database);
+        let cx = auth_cx.fsqlite();
+        let policy = EscrowPolicy {
+            mode: EscrowMode::EscrowEnabled,
+            global_quota: 500,
+            soft_watermark_bps: 2_000,
+            refill_chunk: 100,
+        };
+
+        rt.block_on(async {
+            let mut a_store = FsqliteAuthorityStore::open(
+                cx,
+                auth_db,
+                StoreInstanceId::from_raw(831),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut c_store = FsqliteAuthorityStore::open(
+                cx,
+                cell_db,
+                StoreInstanceId::from_raw(832),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut authority =
+                DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                    .await
+                    .unwrap();
+            let mut cell1 = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+
+            // 1. Ambiguous error MUST NOT refund reservation to unallocated!
+            let res_amb = authority
+                .reserve_from_unallocated_durable(&a_store, cx, 1, 400)
+                .await
+                .unwrap();
+            // Simulate grant reaching cell1 disk before reply timed out.
+            cell1
+                .apply_grant_durable(&c_store, cx, res_amb.transfer_id, res_amb.amount)
+                .await
+                .unwrap();
+            let amb_err = settle_grant_attempt_on_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                res_amb,
+                Err(EscrowSyncError::Authority(AuthorityFailure::Ambiguous(
+                    AmbiguityReason::Timeout,
+                ))),
+            )
+            .await;
+            assert!(matches!(
+                amb_err,
+                Err(EscrowSyncError::Authority(AuthorityFailure::Ambiguous(
+                    AmbiguityReason::Timeout
+                )))
+            ));
+            assert_eq!(authority.ledger().unallocated(), 100);
+            assert_eq!(authority.ledger().outstanding_transfers(), 1);
+            // Settle against cell1 -> commits 400 instead of double-allocating!
+            let settled = authority
+                .settle_pending_transfer_against_cell(&a_store, cx, res_amb.transfer_id, &cell1)
+                .await
+                .unwrap();
+            assert_eq!(
+                settled,
+                PendingTransferSettlement::Committed {
+                    new_cell_grant: 400
+                }
+            );
+            assert_eq!(authority.ledger().unallocated(), 100);
+
+            // 2. Ambiguous error where cell2 did NOT apply grant -> settles as Aborted.
+            let cell2 = DurableEscrowCell::open_and_recover(
+                &c_store,
+                cx,
+                TENANT,
+                2,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            let res_amb2 = authority
+                .reserve_from_unallocated_durable(&a_store, cx, 2, 100)
+                .await
+                .unwrap();
+            let _ = settle_grant_attempt_on_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                res_amb2,
+                Err(EscrowSyncError::Authority(AuthorityFailure::Ambiguous(
+                    AmbiguityReason::Timeout,
+                ))),
+            )
+            .await;
+            assert_eq!(authority.ledger().unallocated(), 0);
+            assert_eq!(authority.ledger().outstanding_transfers(), 1);
+            let settled2 = authority
+                .settle_pending_transfer_against_cell(&a_store, cx, res_amb2.transfer_id, &cell2)
+                .await
+                .unwrap();
+            assert_eq!(settled2, PendingTransferSettlement::Aborted);
+            assert_eq!(authority.ledger().unallocated(), 100);
+
+            // 3. Paired twin: definite Refused proves no effect and aborts immediately.
+            let res_ref = authority
+                .reserve_from_unallocated_durable(&a_store, cx, 2, 100)
+                .await
+                .unwrap();
+            assert_eq!(authority.ledger().unallocated(), 0);
+            let ref_err = settle_grant_attempt_on_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                res_ref,
+                Err(EscrowSyncError::Authority(AuthorityFailure::Refused(
+                    AuthorityRefusal::Unavailable,
+                ))),
+            )
+            .await;
+            assert!(matches!(
+                ref_err,
+                Err(EscrowSyncError::Authority(AuthorityFailure::Refused(
+                    AuthorityRefusal::Unavailable
+                )))
+            ));
+            assert_eq!(authority.ledger().unallocated(), 100);
+            assert_eq!(authority.ledger().outstanding_transfers(), 0);
+            authority.ledger().verify_quiescence().unwrap();
+            a_store.close(cx).await.unwrap();
+            c_store.close(cx).await.unwrap();
+        });
     }
 }

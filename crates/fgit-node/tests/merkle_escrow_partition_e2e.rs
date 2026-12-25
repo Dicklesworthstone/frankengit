@@ -16,13 +16,17 @@ use fgit_authority::merkle_interval::{
     AntiEntropyRefusal, IntervalEntry, KeyspaceKind, MerkleIntervalTree, ReconciliationConfig,
     reconcile_merkle_intervals,
 };
-use fgit_authority::{AuthorityLimits, StoreInstanceId};
+use fgit_authority::{
+    AmbiguityReason, AuthorityFailure, AuthorityLimits, AuthorityRefusal, StoreInstanceId,
+};
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_crypto::sha256_digest;
 use fgit_node::clustered_authority::NodeAuthorityContext;
 use fgit_node::escrow_sync::{
-    DurableEscrowCell, EscrowSyncError, build_escrow_sync_galaxy_brain_card,
-    drive_multi_cell_merkle_sync, replenish_cell_from_authority_durable,
+    DurableAuthorityEscrowLedger, DurableEscrowCell, EscrowSyncError, PendingTransferSettlement,
+    build_escrow_sync_galaxy_brain_card, drive_multi_cell_merkle_sync,
+    replenish_cell_from_authority_durable, replenish_cell_from_durable_authority,
+    settle_grant_attempt_on_durable_authority,
 };
 use fgit_resource::quota::escrow::{
     AuthorityEscrowLedger, EscrowMode, EscrowPolicy, EscrowRefusal, LeaseState, LocalCellEscrow,
@@ -821,5 +825,397 @@ fn saguw_child_entrypoint() {
             let _ = std::io::stdout().flush();
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
+    });
+}
+
+/// Regression campaign for `frankengit-k1hfq` rework findings:
+/// 1. Durable `AuthorityEscrowLedger` survives restart AND crash between cell grant
+///    and authority commit without letting two cells exceed global quota (500).
+/// 2. Duplicate `apply_grant_durable(7, 100)` replay (both in-session and after cell
+///    restart) counts once; next monotonic transfer (8, 50) credits 50 -> 150.
+/// 3. `AuthorityFailure::Ambiguous` keeps reservation pending until settled against
+///    the cell (`Committed` if cell applied it, `Aborted` if not), while definite
+///    `AuthorityFailure::Refused` returns the reservation to `unallocated` immediately.
+#[test]
+fn k1hfq_durable_authority_restart_duplicate_replay_and_ambiguity_settlement() {
+    let scratch = TempDirGuard::new("k1hfq-rework");
+    let rt = RuntimeProfile::verification()
+        .build()
+        .expect("boot runtime");
+    let auth_cx = NodeAuthorityContext::from_runtime(&rt, BudgetClass::Database);
+    let cx = auth_cx.fsqlite();
+    let policy = EscrowPolicy {
+        mode: EscrowMode::EscrowEnabled,
+        global_quota: 500,
+        soft_watermark_bps: 2_000,
+        refill_chunk: 100,
+    };
+
+    // 1a. Authority restarts cleanly between cell 1 (400/500) and cell 2.
+    let auth_db = scratch.0.join("auth1.db").to_string_lossy().into_owned();
+    let cells_db = scratch.0.join("cells1.db").to_string_lossy().into_owned();
+    rt.block_on(async {
+        let mut a_store = FsqliteAuthorityStore::open(
+            cx,
+            auth_db.clone(),
+            StoreInstanceId::from_raw(941),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut c_store = FsqliteAuthorityStore::open(
+            cx,
+            cells_db.clone(),
+            StoreInstanceId::from_raw(942),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut authority =
+            DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                .await
+                .unwrap();
+        let mut cell1 = DurableEscrowCell::open_and_recover(
+            &c_store,
+            cx,
+            TENANT,
+            1,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        replenish_cell_from_durable_authority(
+            &mut authority,
+            &a_store,
+            cx,
+            &mut cell1,
+            &c_store,
+            cx,
+            400,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cell1
+                .debit_local_durable(&c_store, cx, 400)
+                .await
+                .unwrap()
+                .local_used,
+            400
+        );
+        a_store.close(cx).await.unwrap();
+        c_store.close(cx).await.unwrap();
+
+        let mut a_store = FsqliteAuthorityStore::open(
+            cx,
+            auth_db,
+            StoreInstanceId::from_raw(943),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut c_store = FsqliteAuthorityStore::open(
+            cx,
+            cells_db,
+            StoreInstanceId::from_raw(944),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut authority =
+            DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                .await
+                .unwrap();
+        let mut cell2 = DurableEscrowCell::open_and_recover(
+            &c_store,
+            cx,
+            TENANT,
+            2,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            replenish_cell_from_durable_authority(
+                &mut authority,
+                &a_store,
+                cx,
+                &mut cell2,
+                &c_store,
+                cx,
+                400,
+                true,
+            )
+            .await,
+            Err(EscrowSyncError::Escrow(
+                EscrowRefusal::InsufficientEscrowForTransfer {
+                    requested: 400,
+                    available: 100,
+                }
+            ))
+        ));
+        // Paired permitted twin: cell 2 takes remaining 100 -> sum(used) == 500 <= 500.
+        replenish_cell_from_durable_authority(
+            &mut authority,
+            &a_store,
+            cx,
+            &mut cell2,
+            &c_store,
+            cx,
+            100,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cell2
+                .debit_local_durable(&c_store, cx, 100)
+                .await
+                .unwrap()
+                .local_used,
+            100
+        );
+        a_store.close(cx).await.unwrap();
+        c_store.close(cx).await.unwrap();
+    });
+
+    // 1b. Authority crashes BETWEEN cell grant persistence and authority commit.
+    let auth_db2 = scratch.0.join("auth2.db").to_string_lossy().into_owned();
+    let cells_db2 = scratch.0.join("cells2.db").to_string_lossy().into_owned();
+    rt.block_on(async {
+        let mut a_store = FsqliteAuthorityStore::open(
+            cx,
+            auth_db2.clone(),
+            StoreInstanceId::from_raw(951),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut c_store = FsqliteAuthorityStore::open(
+            cx,
+            cells_db2.clone(),
+            StoreInstanceId::from_raw(952),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut authority =
+            DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                .await
+                .unwrap();
+        let mut cell1 = DurableEscrowCell::open_and_recover(
+            &c_store,
+            cx,
+            TENANT,
+            1,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        let res = authority
+            .reserve_from_unallocated_durable(&a_store, cx, 1, 400)
+            .await
+            .unwrap();
+        cell1
+            .apply_grant_durable(&c_store, cx, res.transfer_id, res.amount)
+            .await
+            .unwrap();
+        // Authority drops before commit_transfer_durable.
+        drop(authority);
+        a_store.close(cx).await.unwrap();
+        c_store.close(cx).await.unwrap();
+
+        let mut a_store = FsqliteAuthorityStore::open(
+            cx,
+            auth_db2,
+            StoreInstanceId::from_raw(953),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut c_store = FsqliteAuthorityStore::open(
+            cx,
+            cells_db2,
+            StoreInstanceId::from_raw(954),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut authority =
+            DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                .await
+                .unwrap();
+        assert_eq!(authority.ledger().unallocated(), 100);
+        assert_eq!(authority.ledger().outstanding_transfers(), 1);
+        let cell1_rec = DurableEscrowCell::open_and_recover(
+            &c_store,
+            cx,
+            TENANT,
+            1,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            authority
+                .settle_pending_transfer_against_cell(&a_store, cx, res.transfer_id, &cell1_rec)
+                .await
+                .unwrap(),
+            PendingTransferSettlement::Committed {
+                new_cell_grant: 400
+            }
+        );
+        authority.ledger().verify_quiescence().unwrap();
+        a_store.close(cx).await.unwrap();
+        c_store.close(cx).await.unwrap();
+    });
+
+    // 2. Duplicate grant replay before & after cell restart counts once; transfer 8 adds 50.
+    let dup_db = scratch.0.join("dup.db").to_string_lossy().into_owned();
+    rt.block_on(async {
+        let mut store = FsqliteAuthorityStore::open(
+            cx,
+            dup_db.clone(),
+            StoreInstanceId::from_raw(961),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut cell = DurableEscrowCell::open_and_recover(
+            &store,
+            cx,
+            TENANT,
+            1,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            cell.apply_grant_durable(&store, cx, 0, 100).await,
+            Err(EscrowSyncError::Escrow(EscrowRefusal::InvalidTransferId {
+                transfer_id: 0
+            }))
+        ));
+        cell.apply_grant_durable(&store, cx, 7, 100).await.unwrap();
+        cell.apply_grant_durable(&store, cx, 7, 100).await.unwrap();
+        assert_eq!(cell.local().granted_budget(), 100);
+        store.close(cx).await.unwrap();
+
+        let mut store = FsqliteAuthorityStore::open(
+            cx,
+            dup_db,
+            StoreInstanceId::from_raw(962),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut rec = DurableEscrowCell::open_and_recover(
+            &store,
+            cx,
+            TENANT,
+            1,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        rec.apply_grant_durable(&store, cx, 7, 100).await.unwrap();
+        assert_eq!(rec.local().granted_budget(), 100);
+        rec.apply_grant_durable(&store, cx, 8, 50).await.unwrap();
+        assert_eq!(rec.local().granted_budget(), 150);
+        store.close(cx).await.unwrap();
+    });
+
+    // 3. Ambiguous error retains pending reservation; definite Refused aborts immediately.
+    let amb_auth_db = scratch.0.join("amb_auth.db").to_string_lossy().into_owned();
+    let amb_cell_db = scratch.0.join("amb_cell.db").to_string_lossy().into_owned();
+    rt.block_on(async {
+        let mut a_store = FsqliteAuthorityStore::open(
+            cx,
+            amb_auth_db,
+            StoreInstanceId::from_raw(971),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut c_store = FsqliteAuthorityStore::open(
+            cx,
+            amb_cell_db,
+            StoreInstanceId::from_raw(972),
+            AuthorityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let mut authority =
+            DurableAuthorityEscrowLedger::open_and_recover(&a_store, cx, TENANT, policy)
+                .await
+                .unwrap();
+        let mut cell1 = DurableEscrowCell::open_and_recover(
+            &c_store,
+            cx,
+            TENANT,
+            1,
+            EscrowMode::EscrowEnabled,
+            2_000,
+        )
+        .await
+        .unwrap();
+        let res_amb = authority
+            .reserve_from_unallocated_durable(&a_store, cx, 1, 400)
+            .await
+            .unwrap();
+        cell1
+            .apply_grant_durable(&c_store, cx, res_amb.transfer_id, res_amb.amount)
+            .await
+            .unwrap();
+        let _ = settle_grant_attempt_on_durable_authority(
+            &mut authority,
+            &a_store,
+            cx,
+            res_amb,
+            Err(EscrowSyncError::Authority(AuthorityFailure::Ambiguous(
+                AmbiguityReason::Timeout,
+            ))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(authority.ledger().unallocated(), 100);
+        assert_eq!(authority.ledger().outstanding_transfers(), 1);
+        assert_eq!(
+            authority
+                .settle_pending_transfer_against_cell(&a_store, cx, res_amb.transfer_id, &cell1)
+                .await
+                .unwrap(),
+            PendingTransferSettlement::Committed {
+                new_cell_grant: 400
+            }
+        );
+
+        let res_ref = authority
+            .reserve_from_unallocated_durable(&a_store, cx, 2, 100)
+            .await
+            .unwrap();
+        let _ = settle_grant_attempt_on_durable_authority(
+            &mut authority,
+            &a_store,
+            cx,
+            res_ref,
+            Err(EscrowSyncError::Authority(AuthorityFailure::Refused(
+                AuthorityRefusal::Unavailable,
+            ))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(authority.ledger().unallocated(), 100);
+        assert_eq!(authority.ledger().outstanding_transfers(), 0);
+        authority.ledger().verify_quiescence().unwrap();
+        a_store.close(cx).await.unwrap();
+        c_store.close(cx).await.unwrap();
     });
 }
