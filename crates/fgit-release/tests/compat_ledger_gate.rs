@@ -2,7 +2,7 @@
 //! FG-090 pre-publication compatibility-ledger gate acceptance in `fgit-release`
 //! (`frankengit-p1rs`).
 //!
-//! Exercises the LIVE checked-in 57-row `docs/GIT_COMPATIBILITY_MATRIX.md` and
+//! Exercises the LIVE checked-in 58-row `docs/GIT_COMPATIBILITY_MATRIX.md` and
 //! `registries/compatibility_ledger.tsv` directly (zero synthetic mini-matrix
 //! substitution) across both SHA-1 and SHA-256 commits.
 
@@ -163,9 +163,9 @@ fn passing_verdicts_for_profile(
 }
 
 #[test]
-fn real_57_row_single_node_ledger_gates_manifest_signing_and_blocks_missing_or_failed_rows() {
+fn real_58_row_single_node_ledger_gates_manifest_signing_and_blocks_missing_or_failed_rows() {
     let (matrix, md, toolchain) = load_live_matrix();
-    assert_eq!(matrix.len(), 57);
+    assert_eq!(matrix.len(), 58);
     let matrix_sha = hex(&sha256_digest(md.as_bytes()));
     let expected_claimed_count = matrix
         .rows()
@@ -199,7 +199,7 @@ fn real_57_row_single_node_ledger_gates_manifest_signing_and_blocks_missing_or_f
         // 1. Permitted twin: complete passing verdicts across all 31 real single-node rows
         //    (including GCM-035 Archive generation & GCM-053 Forge Releases) clear the gate!
         let complete_ledger = CompatibilityLedger::generate(&matrix, &ctx, &all_verdicts, None)
-            .expect("generate complete 57-row ledger");
+            .expect("generate complete 58-row ledger");
         let manifest = build_manifest(commit, &toolchain);
         let (signed, attestation) = manifest
             .clone()
