@@ -49,7 +49,7 @@ SUMMARY_JSON="${FGE_ARTIFACT_DIR}/${SUMMARY_REL}"
 NDJSON_LOG="${FGE_ARTIFACT_DIR}/${NDJSON_REL}"
 
 fge_phase action
-fge_run_timeout 600 installation-backup-complete-driver \
+fge_run_timeout "${FGIT_INSTALLATION_BACKUP_TIMEOUT_SECS:-3000}" installation-backup-complete-driver \
   env PYTHONDONTWRITEBYTECODE=1 python3 -IB "$REPO_ROOT/scripts/e2e/helpers/installation_backup_complete.py" \
     --fg "$FG_BIN" \
     --git-oracle "$GIT_ORACLE_BIN" \

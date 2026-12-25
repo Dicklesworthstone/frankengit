@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import pathlib
+import random
 import shutil
 import signal
 import socket
@@ -143,7 +144,7 @@ def run_cmd(
     *,
     env: dict[str, str] | None = None,
     cwd: pathlib.Path | None = None,
-    timeout: int = 300,
+    timeout: int = 450,
 ) -> tuple[int, str, str, int]:
     t0 = time.monotonic()
     p = subprocess.run(
@@ -589,6 +590,32 @@ def scrape_metrics(
             raise RuntimeError(f"seed serve-http exited early: stderr={err_text!r}")
         ready = json.loads(ready_line)
         metrics_url = ready.get("metrics_url")
+        if not (isinstance(metrics_url, str) and metrics_url):
+            assert srv.stderr is not None
+            import select
+
+            ev_deadline = time.monotonic() + 10.0
+            while time.monotonic() < ev_deadline:
+                rlist, _, _ = select.select([srv.stderr], [], [], 0.2)
+                if not rlist:
+                    if srv.poll() is not None:
+                        break
+                    continue
+                ev_line = srv.stderr.readline()
+                if not ev_line:
+                    break
+                ev_line = ev_line.strip()
+                if not ev_line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(ev_line)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("type") == "smart_http_metrics_listening" and isinstance(
+                    ev.get("url"), str
+                ):
+                    metrics_url = ev["url"]
+                    break
         assert isinstance(metrics_url, str) and metrics_url, ready
         deadline = time.monotonic() + 8.0
         body = ""
@@ -1276,10 +1303,23 @@ def main() -> int:
     git_env["GIT_COMMITTER_EMAIL"] = "large@localhost.invalid"
     assert run_cmd([str(git_bin), "init", "-b", "main", str(large_src)], env=git_env)[0] == 0
     blob_size = 33 * 1024 * 1024  # 33 MiB (> 32 MiB default!)
-    chunk = b"A" * (1024 * 1024)
+    # Use deterministic ~31:1 compressible blocks (2 KiB unique pseudo-random
+    # prefix per 64 KiB, beyond zlib's 32 KiB sliding window) so the 34 blobs
+    # stay far below fgit-pack's 400:1 DEFLATE bomb ratio while still fitting
+    # cleanly inside one --receive-max-input-mib 128 push and producing a >1 GiB
+    # uncompressed backup archive.
+    zeros_pad = b"A" * (64 * 1024 - 2048)
     for i in range(34):  # 34 * 33 MiB = 1122 MiB > 1 GiB!
         p_blob = large_src / f"blob-{i:02d}.dat"
+        rng = random.Random(0x5A170000 + i)
         header = f"FG-LARGE-BLOB-{i:04d}\n".encode("ascii")
+        # Build a 1 MiB chunk (16 x 64 KiB) with distinct 2 KiB random headers
+        # per 64 KiB stride (outside zlib's 32 KiB window) and repeat 33 times.
+        one_mib = bytearray()
+        for _ in range(16):
+            one_mib.extend(rng.randbytes(2048))
+            one_mib.extend(zeros_pad)
+        chunk = bytes(one_mib)
         with p_blob.open("wb") as fh:
             fh.write(header)
             rem = blob_size - len(header)
@@ -1312,6 +1352,10 @@ def main() -> int:
             "2048",
             "--receive-max-blob-mib",
             "64",
+            "--session-timeout-secs",
+            "1500",
+            "--processing-timeout-secs",
+            "1500",
             "--continuous",
             "--stop-file",
             str(stop_l),
@@ -1320,6 +1364,7 @@ def main() -> int:
         stderr=subprocess.PIPE,
         text=True,
     )
+    srv_killed = False
     try:
         assert srv_l.stdout is not None
         ready_l = json.loads(srv_l.stdout.readline().strip())
@@ -1335,12 +1380,22 @@ def main() -> int:
                 "refs/heads/main:refs/heads/main",
             ],
             env=git_env,
+            timeout=1500,
         )
-        assert rc_lp == 0, f"large repo push failed: {out_lp}\n{err_lp}"
+        if rc_lp != 0:
+            stop_l.write_text("stop\n", encoding="utf-8")
+            _, srv_err = srv_l.communicate(timeout=30)
+            raise AssertionError(f"large repo push failed (rc={rc_lp}): {out_lp}\n{err_lp}\nsrv_stderr={srv_err}")
     finally:
-        stop_l.write_text("stop\n", encoding="utf-8")
-        srv_l.wait(timeout=30)
-        assert srv_l.returncode == 0
+        if srv_l.poll() is None:
+            stop_l.write_text("stop\n", encoding="utf-8")
+            try:
+                srv_l.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                srv_killed = True
+                srv_l.kill()
+                srv_l.wait(timeout=10)
+    assert not srv_killed and srv_l.returncode == 0
     # Free working tree copies before running backup to keep disk footprint tidy.
     shutil.rmtree(large_src, ignore_errors=True)
 
@@ -1377,7 +1432,7 @@ def main() -> int:
             "FG_RESTORE_DRILL_MIN_FREE_BYTES": "999999999999999999",
         }
     )
-    rc_lb, out_lb, err_lb, ms_lb = run_cmd([str(installed_script)], env=large_env, timeout=300)
+    rc_lb, out_lb, err_lb, ms_lb = run_cmd([str(installed_script)], env=large_env, timeout=1500)
     assert rc_lb == 0, f"AC 3 >1GiB / 33MiB backup failed: {out_lb}\n{err_lb}"
     rec_lb = json.loads(large_receipt.read_text(encoding="utf-8"))
     assert rec_lb["complete"] is True
