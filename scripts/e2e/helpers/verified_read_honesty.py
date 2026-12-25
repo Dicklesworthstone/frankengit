@@ -145,14 +145,31 @@ class Runner:
             after = after.split(sep, 1)[0]
         return after
 
+    def read_incarnation(self, storage: pathlib.Path, repo: str) -> str:
+        rc, out, err, _ = self.run_fg(["doctor", str(storage), TENANT, repo])
+        if rc != 0:
+            raise RuntimeError(f"fg doctor failed ({rc}): stdout={out} stderr={err}")
+        for tok in out.split():
+            if tok.startswith("repository_incarnation="):
+                return tok.split("=", 1)[1].strip(",);")
+        raise RuntimeError(f"could not parse repository_incarnation from fg doctor output: {out!r}")
+
     def start_http(self, storage: pathlib.Path, repo: str, label: str) -> tuple[subprocess.Popen, pathlib.Path, str, pathlib.Path]:
         tok_file = self.work / f"tok-{label}"
         write_private(tok_file, f"{TOKEN_HEX}\n")
+        incarnation = self.read_incarnation(storage, repo)
+        creds_file = self.work / f"creds-{label}"
+        token_sha = hashlib.sha256(TOKEN_HEX.encode("utf-8")).hexdigest()
+        write_private(
+            creds_file,
+            f"frankengit-http-credentials-v4 {TENANT} {repo} {incarnation}\n"
+            f"{token_sha} {PRINCIPAL} read,source-read,source-verified-read none token never\n",
+        )
         stop_file = self.work / f"stop-{label}"
         proc = subprocess.Popen(
             [
                 str(self.fg), "serve-http", str(storage), TENANT, repo, "127.0.0.1:0",
-                "--trusted-local", "--token-file", str(tok_file), "--principal", PRINCIPAL,
+                "--trusted-local", "--credentials-file", str(creds_file),
                 "--allow-source", "--continuous", "--stop-file", str(stop_file),
             ],
             stdout=subprocess.PIPE,
