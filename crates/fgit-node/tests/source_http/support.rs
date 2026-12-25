@@ -3,7 +3,8 @@
 
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_node::{
-    GitDaemonServerLimits, GitDaemonServerReceipt, GitDaemonSessionTimeout, NodeConfig, OneNode,
+    GitDaemonServerLimits, GitDaemonServerReceipt, GitDaemonSessionTimeout, NodeConfig,
+    NodeRefusal, OneNode,
 };
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RepositoryId, TenantId};
 use std::fs;
@@ -275,7 +276,7 @@ pub struct Endpoint {
 }
 pub struct Server {
     pub client: Endpoint,
-    worker: Option<JoinHandle<GitDaemonServerReceipt>>,
+    worker: Option<JoinHandle<(GitDaemonServerReceipt, Result<(), NodeRefusal>)>>,
 }
 impl Server {
     #[must_use]
@@ -310,8 +311,8 @@ impl Server {
                     Duration::from_secs(5),
                 )
             };
-            node.shutdown().unwrap();
-            result.unwrap()
+            let shutdown = node.shutdown();
+            (result.unwrap(), shutdown)
         });
         Self {
             client,
@@ -319,7 +320,13 @@ impl Server {
         }
     }
     #[must_use]
-    pub fn finish(mut self) -> GitDaemonServerReceipt {
+    pub fn finish(self) -> GitDaemonServerReceipt {
+        let (receipt, shutdown) = self.finish_with_shutdown();
+        shutdown.unwrap();
+        receipt
+    }
+    #[must_use]
+    pub fn finish_with_shutdown(mut self) -> (GitDaemonServerReceipt, Result<(), NodeRefusal>) {
         self.worker.take().unwrap().join().unwrap()
     }
 }

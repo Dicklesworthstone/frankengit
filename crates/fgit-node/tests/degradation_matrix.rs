@@ -31,7 +31,9 @@ use fgit_atp_git::{
     PeerCapabilities, PeerCapabilityVerifier, PeerIdentity, PlanSelector, TransferLimits,
     TransferManifest, TransferObjectEntry, TransferPlanKind,
 };
-use fgit_authority::StoreInstanceId;
+use fgit_authority::{
+    AuthorityFailure, AuthorityRefusal, OutcomeFailure, SealFailure, StoreInstanceId,
+};
 use fgit_codec::{DecodeLimits, RepositoryAuthorityHeadBody, decode_body};
 use fgit_crypto::{
     GitObjectKind, IdentityDomain, git_object_id, internal_algorithm_id, internal_digest_value,
@@ -50,7 +52,7 @@ use fgit_graph::refinement::{
 use fgit_graph::{GraphGenerationId, GraphNodeId};
 use fgit_node::source_retrieval::integrity::scrub::ScrubQuery;
 use fgit_node::storage_maintenance::{NodeRepairOptions, RaptorProtectOptions};
-use fgit_node::{LabelledReadRefusal, NodeConfig, NodeWorkspaceRefusal, OneNode};
+use fgit_node::{LabelledReadRefusal, NodeConfig, NodeRefusal, NodeWorkspaceRefusal, OneNode};
 use fgit_object_fabric::ObjectKind;
 use fgit_reference::effect::{EffectTarget, FoldBasis, IntentDisposition};
 use fgit_reference::harness::{IdentityMint, RequestBuilder, label};
@@ -1730,7 +1732,33 @@ fn b6_live_runtime_degradation_policy_wiring_and_planted_bypass_mutation_control
             "b".repeat(64)
         );
         let reply = support::exchange(&server.client, req.as_bytes(), false);
-        let receipt = server.finish();
+        let (receipt, shutdown_result) = server.finish_with_shutdown();
+        // Because the authority store files were removed out from under the live
+        // node, `OneNode::shutdown()` must fail closed rather than claiming a
+        // confirmed final authority state (`frankengit-fg088-degradation-matrix-3rvu`).
+        let Err(NodeRefusal::AuthorityShutdownBlocked(blocked)) = shutdown_result else {
+            panic!(
+                "expected AuthorityShutdownBlocked when shutting down after authority store deletion, got {shutdown_result:?}"
+            );
+        };
+        assert!(
+            matches!(
+                blocked.cause(),
+                NodeRefusal::Authority(authority_err)
+                    if matches!(
+                        authority_err.as_ref(),
+                        OutcomeFailure::Seal(seal)
+                            if matches!(
+                                seal.as_ref(),
+                                SealFailure::Store(AuthorityFailure::Refused(
+                                    AuthorityRefusal::Unavailable
+                                ))
+                            )
+                    )
+            ),
+            "expected Authority(Seal(Store(Refused(Unavailable)))) on deleted-store shutdown, got {:?}",
+            blocked.cause()
+        );
         assert_eq!(receipt.accepted_sessions(), 1);
         assert_eq!(
             reply.status, 503,
