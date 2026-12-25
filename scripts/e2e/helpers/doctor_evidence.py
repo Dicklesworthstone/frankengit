@@ -64,7 +64,7 @@ SEVEN_CHECKS = [
     "latest_backup_receipt_age",
 ]
 
-# Exact documented top-level `fg` verb inventory from crates/fgit-cli/src/{main,lib}.rs.
+# Exact documented top-level `fg` verb inventory from `fg --help` / `crates/fgit-cli/src/{main,lib}.rs`.
 ALL_DOCUMENTED_FG_VERBS: tuple[str, ...] = (
     "account",
     "agent",
@@ -81,6 +81,8 @@ ALL_DOCUMENTED_FG_VERBS: tuple[str, ...] = (
     "checkpoint",
     "cherry-pick",
     "compact",
+    "compat-ledger",
+    "dedup",
     "deploy-key",
     "diff",
     "discussion",
@@ -94,6 +96,7 @@ ALL_DOCUMENTED_FG_VERBS: tuple[str, ...] = (
     "fsck",
     "gc",
     "graph",
+    "hidden-refs",
     "import",
     "inbox",
     "index",
@@ -117,9 +120,11 @@ ALL_DOCUMENTED_FG_VERBS: tuple[str, ...] = (
     "queue",
     "quota",
     "rebase",
+    "reflog",
     "refs",
     "related",
     "release",
+    "release-attempt",
     "repair",
     "repository-backup",
     "revert",
@@ -142,6 +147,7 @@ ALL_DOCUMENTED_FG_VERBS: tuple[str, ...] = (
     "verify-read",
     "verify-ref",
     "webhook",
+    "witness",
     "workflow",
     "workspace",
 )
@@ -179,7 +185,67 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(path: pathlib.Path) -> str:
-    return sha256_bytes(path.read_bytes())
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+HELP_VERB_LINE_RE = re.compile(r"^\s+fg\s+([a-z][a-z0-9-]+)\s+")
+
+
+def parse_documented_fg_verbs(help_text: str) -> tuple[list[str], list[str]]:
+    """Extract documented top-level verbs from `fg --help`, preserving duplicates."""
+    seen: set[str] = set()
+    verbs: list[str] = []
+    duplicates: list[str] = []
+    for line in help_text.splitlines():
+        m = HELP_VERB_LINE_RE.match(line)
+        if not m:
+            continue
+        verb = m.group(1)
+        if verb in seen:
+            duplicates.append(verb)
+        else:
+            seen.add(verb)
+            verbs.append(verb)
+    return verbs, duplicates
+
+
+def validate_documented_verbs_parity(
+    help_text: str,
+    matrix_verbs: tuple[str, ...] = ALL_DOCUMENTED_FG_VERBS,
+) -> list[str]:
+    """Fail closed unless every documented `fg --help` verb appears exactly once in the matrix."""
+    errors: list[str] = []
+    help_verbs, help_dups = parse_documented_fg_verbs(help_text)
+    if not help_verbs:
+        errors.append("fg --help yielded zero documented top-level verbs")
+    if help_dups:
+        errors.append(f"fg --help contains duplicate top-level verbs: {sorted(set(help_dups))}")
+
+    seen_matrix: set[str] = set()
+    matrix_dups: list[str] = []
+    for verb in matrix_verbs:
+        if verb in seen_matrix:
+            matrix_dups.append(verb)
+        else:
+            seen_matrix.add(verb)
+    if matrix_dups:
+        errors.append(f"ALL_DOCUMENTED_FG_VERBS contains duplicates: {sorted(set(matrix_dups))}")
+
+    help_set = set(help_verbs)
+    missing = sorted(help_set - seen_matrix)
+    extra = sorted(seen_matrix - help_set)
+    if missing:
+        errors.append(f"verbs documented in fg --help missing from matrix: {missing}")
+    if extra:
+        errors.append(f"matrix verbs absent from fg --help: {extra}")
+    return errors
 
 
 def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
@@ -481,9 +547,20 @@ def extract_generation(doctor_output: str) -> int | None:
 
 
 def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict[str, Any]:
-    # 1. Verify ALL 78 documented top-level `fg` verbs dispatch cleanly with zero panics.
+    # 0. Prove exact 1-to-1 parity between live `fg --help` and ALL_DOCUMENTED_FG_VERBS.
+    top_help = run_cmd([str(fg_bin), "--help"])
+    verb_parity_errors: list[str] = []
+    if top_help["exit_code"] != 0:
+        verb_parity_errors.append(f"fg --help exited {top_help['exit_code']}")
+    else:
+        verb_parity_errors.extend(validate_documented_verbs_parity(top_help["stdout"]))
+
+    # 1. Verify ALL documented top-level `fg` verbs dispatch cleanly with zero panics.
     verb_results: list[dict[str, Any]] = []
-    all_ok = len(ALL_DOCUMENTED_FG_VERBS) >= 78
+    all_ok = (
+        len(ALL_DOCUMENTED_FG_VERBS) == len(set(ALL_DOCUMENTED_FG_VERBS))
+        and len(verb_parity_errors) == 0
+    )
     help_zero_count = 0
     for verb in ALL_DOCUMENTED_FG_VERBS:
         res = run_cmd([str(fg_bin), verb, "--help"])
@@ -581,7 +658,8 @@ def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict
         domain="cli_contract",
         severity="high",
         observed_basis=(
-            f"all {len(ALL_DOCUMENTED_FG_VERBS)} documented top-level fg verbs dispatched cleanly "
+            f"all {len(ALL_DOCUMENTED_FG_VERBS)} documented top-level fg verbs matched live `fg --help` "
+            f"(parity_errors={len(verb_parity_errors)}) and dispatched cleanly "
             f"({help_zero_count} exit-0 help, {len(subsystem_help)} subsystem help checks, "
             f"{len(refusal_cases)} typed refusal controls)"
         ),
@@ -591,6 +669,7 @@ def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict
         passed=all_ok,
         evidence={
             "top_level_verb_count": len(ALL_DOCUMENTED_FG_VERBS),
+            "verb_parity_errors": verb_parity_errors,
             "verbs": verb_results,
             "subsystems": subsystem_results,
             "refusals": refusal_results,
@@ -874,6 +953,10 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
     shutil.copy2(fg_bin, bin_copy)
     bin_copy.chmod(0o755)
     orig_bin_sha = sha256_file(bin_copy)
+    # Unstripped debug `fg` binaries (~900 MiB) hashed by opt-level=0 pure-Rust SHA-256
+    # can take ~50-90s under host load; scale the per-call timeout with binary size so
+    # debug verification never hits a spurious 60s timeout while release remains sub-second.
+    hash_timeout = max(120, int(bin_copy.stat().st_size // (2 * 1024 * 1024)) + 60)
 
     manifest_file = inst_dir / "manifest.signed"
     pubkey_file = inst_dir / "rc-test.pub"
@@ -897,7 +980,8 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
             str(pubkey_file),
             "--asset",
             f"fg={bin_copy}",
-        ]
+        ],
+        timeout=hash_timeout,
     )
     if sign_res["exit_code"] != 0:
         raise RuntimeError(f"rc-manifest sign failed: {sign_res['stderr']}")
@@ -983,6 +1067,7 @@ def run_installation_doctor_matrix(fg_bin: pathlib.Path, workdir: pathlib.Path) 
     def inspect_now() -> tuple[int, dict[str, Any], str]:
         r = run_cmd(
             [str(fg_bin), "doctor", "--installation", str(config_dir), "--json"],
+            timeout=hash_timeout,
             secrets=secrets,
         )
         doc = json.loads(r["stdout"])
@@ -1406,10 +1491,24 @@ def run_live_concurrent_doctor_check(
     )
 
 
+def resolve_pinned_git_bin(env: dict[str, str]) -> str:
+    oracle_root = env.get("FGIT_ORACLE_ROOT", "").strip()
+    if oracle_root:
+        root_path = pathlib.Path(oracle_root)
+        for prefix in (root_path / "installs" / "git-2.54.0", root_path):
+            cand = prefix / "bin" / "git"
+            exec_path = prefix / "libexec" / "git-core"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                if exec_path.is_dir():
+                    env["GIT_EXEC_PATH"] = str(exec_path)
+                return str(cand)
+    return "git"
+
+
 def run_campaign(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict[str, Any]:
     workdir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
-    git_bin = "git"
+    git_bin = resolve_pinned_git_bin(env)
     git_ver = run_cmd([git_bin, "--version"], env=env)["stdout"].strip()
 
     findings: list[dict[str, Any]] = []

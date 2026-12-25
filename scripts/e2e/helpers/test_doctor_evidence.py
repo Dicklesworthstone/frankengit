@@ -176,9 +176,43 @@ class TestDoctorEvidence(unittest.TestCase):
         ok_reg, _ = de.validate_concurrent_trace(regressed, 120, 200, 1, 4)
         self.assertFalse(ok_reg)
 
-        # Full 78-verb CLI contract inventory is non-empty and unique.
-        self.assertEqual(len(de.ALL_DOCUMENTED_FG_VERBS), 78)
-        self.assertEqual(len(set(de.ALL_DOCUMENTED_FG_VERBS)), 78)
+        # Full 84-verb CLI contract inventory is non-empty and unique.
+        self.assertEqual(len(de.ALL_DOCUMENTED_FG_VERBS), 84)
+        self.assertEqual(len(set(de.ALL_DOCUMENTED_FG_VERBS)), 84)
+
+    def test_documented_verbs_parity_validator_catches_missing_extra_and_duplicates(self) -> None:
+        import pathlib
+        import tempfile
+
+        synthetic_help = "\n".join(f"  fg {v:<24} description for {v}" for v in de.ALL_DOCUMENTED_FG_VERBS)
+        self.assertEqual(de.validate_documented_verbs_parity(synthetic_help), [])
+
+        # Missing verb from matrix MUST fail closed.
+        short_matrix = de.ALL_DOCUMENTED_FG_VERBS[:-1]
+        errs_missing = de.validate_documented_verbs_parity(synthetic_help, short_matrix)
+        self.assertTrue(any("missing from matrix" in e for e in errs_missing), errs_missing)
+
+        # Extra verb in matrix absent from fg --help MUST fail closed.
+        extra_matrix = de.ALL_DOCUMENTED_FG_VERBS + ("phantom-verb",)
+        errs_extra = de.validate_documented_verbs_parity(synthetic_help, extra_matrix)
+        self.assertTrue(any("absent from fg --help" in e for e in errs_extra), errs_extra)
+
+        # Duplicate verb in fg --help MUST fail closed.
+        dup_help = synthetic_help + "\n  fg doctor                   duplicate doctor entry\n"
+        errs_dup_help = de.validate_documented_verbs_parity(dup_help)
+        self.assertTrue(any("duplicate top-level verbs" in e for e in errs_dup_help), errs_dup_help)
+
+        # Duplicate verb in matrix MUST fail closed.
+        dup_matrix = de.ALL_DOCUMENTED_FG_VERBS + ("doctor",)
+        errs_dup_mat = de.validate_documented_verbs_parity(synthetic_help, dup_matrix)
+        self.assertTrue(any("ALL_DOCUMENTED_FG_VERBS contains duplicates" in e for e in errs_dup_mat), errs_dup_mat)
+
+        # Streaming sha256_file matches sha256_bytes.
+        with tempfile.TemporaryDirectory(prefix="fg051b-sha-test-") as td:
+            sample = pathlib.Path(td) / "sample.bin"
+            payload = b"frankengit-streaming-hash-check" * 5000
+            sample.write_bytes(payload)
+            self.assertEqual(de.sha256_file(sample), de.sha256_bytes(payload))
 
 
 if __name__ == "__main__":
