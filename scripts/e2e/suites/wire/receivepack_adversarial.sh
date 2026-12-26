@@ -49,9 +49,9 @@ readonly NODE_RACE_PROBES=3
 
 main() {
   local wire_exit=0 admission_exit=0 race_exit=0 propagation_exit=0
-  local hidden_exit=0 node_race_exit=0
+  local hidden_exit=0 closure_exit=0 node_race_exit=0
   local wire_out='' admission_out='' race_out='' propagation_out=''
-  local hidden_out='' node_race_out=''
+  local hidden_out='' closure_out='' node_race_out=''
   local wire_passed=0 admission_passed=0 race_passed=0 propagation_passed=0
   local hidden_passed=0 node_race_passed=0
 
@@ -85,11 +85,16 @@ main() {
   propagation_exit=${propagation_exit:-0}
   propagation_out=$(<"$FGE_TEST_LOG")
 
-  # ---- production node: stored hidden-ref & hidden-object closure enforcement
+  # ---- production node: the stored hidden-ref policy, from publication to push
   fge_cargo_test node-hidden-ref-probes -p fgit-node --test hidden_ref_policy_end_to_end \
     || hidden_exit=$?
   hidden_exit=${hidden_exit:-0}
   hidden_out=$(<"$FGE_TEST_LOG")
+
+  # ---- production receive check: a pack may not build on hidden-only objects
+  fge_cargo_test node-hidden-object-probes -p fgit-node --lib \
+    quarantine_validator::reused_targets::visibility_tests:: || closure_exit=$?
+  closure_out=$(<"$FGE_TEST_LOG")
 
   # ---- production node: seeded non-delete object-bearing pack races & retry
   fge_cargo_test node-non-delete-race-probes -p fgit-node --test receivepack_adversarial_races \
@@ -107,9 +112,11 @@ main() {
   fge_assert_exit 'FG-019C-E2E-004' 0 "${propagation_exit}" \
     'the pack-limit propagation corpus passes'
   fge_assert_exit 'FG-019C-E2E-005' 0 "${hidden_exit}" \
-    'the production hidden-ref and hidden-object closure suite passes'
+    'the production hidden-ref policy suite passes'
   fge_assert_exit 'FG-019C-E2E-006' 0 "${node_race_exit}" \
     'the production seeded non-delete pack race and disconnect suite passes'
+  fge_assert_exit 'FG-019C-E2E-007' 0 "${closure_exit}" \
+    'the hidden-object closure probes of the receive check pass'
 
   # Counts, not just exits. A corpus that stopped running probes would exit 0
   # and satisfy the two assertions above while proving nothing.
@@ -129,7 +136,7 @@ main() {
   fge_assert_eq 'FG-019C-E2E-013' "${PROPAGATION_PROBES}" "${propagation_passed}" \
     'every pack-limit propagation probe ran and passed'
   fge_assert_cmd 'FG-019C-E2E-014' \
-    'every production hidden-ref and hidden-object closure probe ran and passed' \
+    'every production hidden-ref policy probe ran and passed' \
     test "${hidden_passed}" -ge "${NODE_HIDDEN_PROBES}"
   fge_assert_eq 'FG-019C-E2E-015' "${NODE_RACE_PROBES}" "${node_race_passed}" \
     'every production seeded non-delete pack race and disconnect probe ran and passed'
@@ -192,6 +199,18 @@ main() {
   fge_assert_contains 'FG-019C-E2E-041' "${hidden_out}" \
     'a_stored_policy_refuses_a_push_beneath_the_hidden_prefix_and_admits_its_twin' \
     'the production hidden-ref push refusal and permitted twin probe ran in both hash formats'
+  # The pushed pack itself is accepted; what it builds on is stored but can be
+  # reached only through hidden refs. Every probe has the twin in which a
+  # visible ref reaches the same objects.
+  fge_assert_contains 'FG-019C-E2E-045' "${closure_out}" \
+    'uploaded_wrappers_cannot_publish_hidden_only_graph_inputs ... ok' \
+    'a pushed commit on a hidden-only tree or parent is refused, and accepted once a visible ref reaches it'
+  fge_assert_contains 'FG-019C-E2E-046' "${closure_out}" \
+    'copying_a_hidden_delta_base_including_its_exact_oid_does_not_prove_upload_ownership ... ok' \
+    'a delta on a hidden-only object is refused, and accepted once a visible ref reaches it'
+  fge_assert_contains 'FG-019C-E2E-047' "${closure_out}" \
+    'complete_uploaded_bodies_and_forward_deltas_remain_valid_without_visible_originals ... ok' \
+    'a pack that brings the same objects itself is accepted'
   fge_assert_contains 'FG-019C-E2E-042' "${node_race_out}" \
     'seeded_concurrent_non_delete_update_races_yield_one_winner_and_typed_loser_in_both_formats' \
     'the production seeded concurrent non-delete update race probe ran in both hash formats'
@@ -209,12 +228,14 @@ main() {
   printf '%s\n' "${race_out}" > "${artifacts}/race-probes.txt"
   printf '%s\n' "${propagation_out}" > "${artifacts}/propagation-probes.txt"
   printf '%s\n' "${hidden_out}" > "${artifacts}/hidden-ref-probes.txt"
+  printf '%s\n' "${closure_out}" > "${artifacts}/hidden-object-probes.txt"
   printf '%s\n' "${node_race_out}" > "${artifacts}/node-race-probes.txt"
   fge_artifact "${artifacts}/wire-probes.txt" receivepack-wire-probes
   fge_artifact "${artifacts}/admission-probes.txt" receivepack-admission-probes
   fge_artifact "${artifacts}/race-probes.txt" receivepack-race-probes
   fge_artifact "${artifacts}/propagation-probes.txt" receivepack-propagation-probes
   fge_artifact "${artifacts}/hidden-ref-probes.txt" receivepack-hidden-ref-probes
+  fge_artifact "${artifacts}/hidden-object-probes.txt" receivepack-hidden-object-probes
   fge_artifact "${artifacts}/node-race-probes.txt" receivepack-node-race-probes
 }
 
@@ -226,7 +247,7 @@ fge_context bead frankengit-fg019c-receivepack-adversarial-sht
 fge_context evidence_class adversarial
 fge_context method 'independent adversary over ProudJaguar receive-pack (fgit-wire) and admission (fgit-admission); every probe drives the public API and no source of theirs is modified'
 fge_context covered 'quarantine discard proven non-vacuously (real bytes buffered then asserted gone); cancellation contract exactly as its owner specified; quota bound refused past and accepted at; pre-seal refusal boundary with its documented delete-only twin; authority-layer disconnect matrix over fault-kind x every operation position a push reaches, classified from the authenticated decision stream; decide-once under a lost response; a duplicated head CAS does not decide one push twice; two sessions each answered from their own authenticated decision'
-fge_context hidden_refs 'NO LONGER BLOCKED, and corrected here rather than left standing. This line previously recorded that RefusalCode::HiddenRefUnauthorized (0x0206) was PRODUCED BY NOTHING and that no layer knew principal ref visibility. That was true when written and is false now: fgit-admission raises it at src/lib.rs:2001 via hides_any_target, and three probes drive it (a_push_targeting_a_hidden_ref_is_refused_as_hidden_ref_unauthorized, its permitted twin, and a_prefix_hide_rule_refuses_a_push_beneath_it, 38bb98f). Upstream agrees this is the right shape: pinned git-2.54.0 Documentation/config/receive.adoc:111 says an attempt to update or delete a hidden ref by git push is rejected. What remains open is NOT the ref-name refusal but whether ref visibility should partition the OBJECT closure, which is an owner ruling recorded on the bead. The DISCLOSURE half is now pinned at the bytes rather than at the code: a_hidden_ref_push_reports_the_same_client_bytes_as_a_push_to_a_ref_the_principal_cannot_see drives a hidden push and a push to a ref the principal cannot see through admission and requires identical client-visible status, with a ProtectedRefTransitionDenied control so the identity is not satisfied by an emit route that says one thing to everyone'
+fge_context hidden_refs 'NO LONGER BLOCKED, and corrected here rather than left standing. This line previously recorded that RefusalCode::HiddenRefUnauthorized (0x0206) was PRODUCED BY NOTHING and that no layer knew principal ref visibility. That was true when written and is false now: fgit-admission raises it at src/lib.rs:2001 via hides_any_target, and three probes drive it (a_push_targeting_a_hidden_ref_is_refused_as_hidden_ref_unauthorized, its permitted twin, and a_prefix_hide_rule_refuses_a_push_beneath_it, 38bb98f). Upstream agrees this is the right shape: pinned git-2.54.0 Documentation/config/receive.adoc:111 says an attempt to update or delete a hidden ref by git push is rejected. The OBJECT side is decided and enforced since 3f187e13c: a pushed pack may build only on stored objects that a visible ref still reaches, and the node-hidden-object-probes step drives that with packs whose tree, parent or delta base is hidden-only. The DISCLOSURE half is now pinned at the bytes rather than at the code: a_hidden_ref_push_reports_the_same_client_bytes_as_a_push_to_a_ref_the_principal_cannot_see drives a hidden push and a push to a ref the principal cannot see through admission and requires identical client-visible status, with a ProtectedRefTransitionDenied control so the identity is not satisfied by an emit route that says one thing to everyone'
 fge_context claim_class 'BOUNDED MODEL, not invariant. The disconnect results range over seven fault kinds crossed with every operation position a clean admission reaches. They do not quantify over all schedules'
 fge_context projection_bound 'RETRACTION, ProudJaguar 9209: the test adapters are NOT conforming projections. snapshot ignores the PublicationBasis and AuthenticatedHead it is handed, and materialize_commit mints roots from seed bytes rather than from state, so three adapters are three variants of ONE unbound adapter and quantifying over them buys nothing about ref semantics. Every claim resting on ref state or on a session observing the successor basis is WITHDRAWN. What survives never depended on the adapter: faults are injected in the store beneath it, and the assertions are about whether a transaction can be RESOLVED and whether it is DECIDED ONCE, never about what was decided'
 fge_context stuck_state_is_detectable 'the forbidden stuck-intermediate class is proven reachable and recognised by driving the exported reconcile_outcome to its fail-closed accelerator-conflict arm, with an agreeing-reads twin, so the matrix assertion can fail in the direction that matters'
