@@ -289,7 +289,7 @@ async function main() {
   );
   assert.notEqual(refCanonical.status, 0);
   assert.ok(!refCanonical.stdout.includes("ssh_listening"));
-  assert.ok(refCanonical.stderr.includes("refusing to serve SSH deploy keys"), refCanonical.stderr);
+  assert.ok(refCanonical.stderr.includes("SSH ownership configuration is required"), refCanonical.stderr);
   results.owned_single_canonical_refused = true;
 
   const refFile = runFg(
@@ -302,7 +302,7 @@ async function main() {
   );
   assert.notEqual(refFile.status, 0);
   assert.ok(!refFile.stdout.includes("ssh_listening"));
-  assert.ok(refFile.stderr.includes("refusing to serve SSH deploy keys"), refFile.stderr);
+  assert.ok(refFile.stderr.includes("SSH ownership configuration is required"), refFile.stderr);
   results.owned_single_file_refused = true;
 
   const refMulti = runFg(
@@ -316,7 +316,7 @@ async function main() {
   );
   assert.notEqual(refMulti.status, 0);
   assert.ok(!refMulti.stdout.includes("ssh_listening"));
-  assert.ok(refMulti.stderr.includes("refusing to serve SSH deploy keys"), refMulti.stderr);
+  assert.ok(refMulti.stderr.includes("SSH ownership configuration is required"), refMulti.stderr);
   results.owned_multi_refused = true;
 
   // 2. Owned repo WITH --identity-* and BOTH --canonical-deploy-keys AND --deploy-keys-file:
@@ -435,7 +435,7 @@ async function main() {
     { allowFail: true }
   );
   assert.notEqual(refLocalUnowned.status, 0);
-  assert.ok(refLocalUnowned.stderr.includes("already has a canonical owner"), refLocalUnowned.stderr);
+  assert.ok(refLocalUnowned.stderr.includes("SSH ownership assertion refused"), refLocalUnowned.stderr);
   results.local_owned_refuses_unowned_flag = true;
 
   const stopLocal = path.join(WORK, "local.stop");
@@ -443,6 +443,9 @@ async function main() {
     [
       "serve-ssh", localRoot, TENANT, LOCAL_REPO, "127.0.0.1:0",
       "--host-key-file", hostKey,
+      "--identity-storage-root", localRoot,
+      "--identity-tenant", TENANT,
+      "--identity-repository", LOCAL_REPO,
       "--canonical-deploy-keys", "--allow-receive",
       "--continuous", "--stop-file", stopLocal,
     ],
@@ -483,7 +486,7 @@ async function main() {
     { allowFail: true }
   );
   assert.notEqual(refStandalone.status, 0);
-  assert.ok(refStandalone.stderr.includes("refusing to serve SSH deploy keys"), refStandalone.stderr);
+  assert.ok(refStandalone.stderr.includes("SSH ownership configuration is required"), refStandalone.stderr);
   results.standalone_without_flag_refused = true;
 
   const stopStandalone = path.join(WORK, "standalone.stop");
