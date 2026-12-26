@@ -1960,7 +1960,7 @@ mod linux_verifier_trust_root {
         let stage_j = scratch.path().join("j-stage");
         make_private_dir(&stage_j);
         let m_path = scratch.path().join("manifest.json");
-        run_fg_ok_json(&[
+        let staged = run_fg_ok_json(&[
             "agent".into(),
             "task".into(),
             "native".into(),
@@ -2080,8 +2080,10 @@ mod linux_verifier_trust_root {
             "refs/heads/feature".into(),
             "--target-ref".into(),
             "refs/heads/main".into(),
+            // The reviewed candidate: nothing merges a commit into itself, and
+            // that would be refused before any policy is read.
             "--expected-source-tip".into(),
-            seed_plan.commit.to_string(),
+            str_field(&staged, "candidate_commit").into(),
             "--expected-target-tip".into(),
             seed_plan.commit.to_string(),
             "--verifier-attestation".into(),
