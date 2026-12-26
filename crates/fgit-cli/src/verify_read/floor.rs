@@ -31,6 +31,23 @@ const REPO_KEY_DOMAIN: &[u8] = b"frankengit.verified-read-head-floor.repo-key.v1
 const MAX_FLOOR_FILE_BYTES: u64 = 256 * 1024;
 const MAX_FLOOR_ENTRIES: usize = 4096;
 const MAX_HEAD_BODY_BYTES: usize = 8 * 1024;
+/// Maximum number of bounded `MAX_VERIFIED_HEAD_CHAIN_HOPS` (256-hop) parts
+/// `fg verify-read` will fetch in one invocation to bridge a multi-step gap
+/// (`16 * 256 = 4,096` hops max per read).
+const MAX_HEAD_CHAIN_PARTS: usize = 16;
+const MAX_MULTI_PART_HEAD_CHAIN_HOPS: usize =
+    MAX_HEAD_CHAIN_PARTS * fgit_node::MAX_VERIFIED_HEAD_CHAIN_HOPS;
+/// Dedicated JSON parser limits for the client-side `--head-floor` record so
+/// every record accepted by [`write_floor_entries_atomic`] up to
+/// [`MAX_FLOOR_FILE_BYTES`] and [`MAX_FLOOR_ENTRIES`] reads back cleanly
+/// instead of failing at `fgit_schema::json::REQUEST_LIMITS` (64 KiB / 256 items).
+const FLOOR_JSON_LIMITS: fgit_schema::json::Limits = fgit_schema::json::Limits {
+    input: MAX_FLOOR_FILE_BYTES as usize,
+    depth: 8,
+    nodes: 16 + MAX_FLOOR_ENTRIES * 4,
+    items: MAX_FLOOR_ENTRIES,
+    string: MAX_HEAD_BODY_BYTES * 2,
+};
 
 static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -224,7 +241,7 @@ fn load_floor_entries(path: &Path) -> Result<BTreeMap<String, FloorEntry>, Error
 }
 
 fn parse_floor_json(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, FloorEntry>, Error> {
-    let parsed = fgit_schema::json::parse(bytes)
+    let parsed = fgit_schema::json::parse_with(bytes, FLOOR_JSON_LIMITS)
         .map_err(|error| corrupt_floor_error(path, format!("invalid JSON: {error}")))?;
     let fgit_schema::json::Value::Object(root) = parsed else {
         return Err(corrupt_floor_error(
@@ -364,12 +381,40 @@ fn write_floor_entries_atomic(
                 "--head-floor path must be valid UTF-8",
             )
         })?;
+    if entries.len() > MAX_FLOOR_ENTRIES {
+        return Err(Error::new(
+            "head_floor_limit",
+            format!(
+                "head-floor record {} is full ({} repositories exceeds the {MAX_FLOOR_ENTRIES}-entry limit); existing head-floor record was left unchanged — use a separate --head-floor file for additional repositories",
+                path.display(),
+                entries.len()
+            ),
+        ));
+    }
     let serialized = serialize_floor_entries(entries);
     if serialized.len() as u64 > MAX_FLOOR_FILE_BYTES {
         return Err(Error::new(
             "head_floor_limit",
-            "head-floor record exceeds maximum byte size",
+            format!(
+                "head-floor record {} is full ({} bytes exceeds the {MAX_FLOOR_FILE_BYTES}-byte limit); existing head-floor record was left unchanged — use a separate --head-floor file for additional repositories",
+                path.display(),
+                serialized.len()
+            ),
         ));
+    }
+    // Fail closed BEFORE touching disk if the serialized record would not be
+    // readable back through the exact floor parser, preserving the prior file.
+    match parse_floor_json(path, serialized.as_bytes()) {
+        Ok(roundtrip) if roundtrip.len() == entries.len() => {}
+        Ok(_) | Err(_) => {
+            return Err(Error::new(
+                "head_floor_limit",
+                format!(
+                    "head-floor record {} cannot be written within reader limits; existing head-floor record was left unchanged — use a separate --head-floor file for additional repositories",
+                    path.display()
+                ),
+            ));
+        }
     }
     let nonce = NEXT_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let temp_path = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
@@ -483,7 +528,8 @@ where
             })
         }
         Ok(FreshnessVerdict::AdvancesAcrossUnverifiedGap { from, to }) => {
-            match fetch_chain(recorded.head_id, offered_id) {
+            match fetch_multi_part_head_chain(&recorded, offered_id, offered_head, &mut fetch_chain)
+            {
                 HeadChainFetch::Chain(raw_bodies) if !raw_bodies.is_empty() => {
                     verify_chain_through_guard(&recorded, offered_id, offered_head, &raw_bodies)?;
                     entries.insert(
@@ -583,6 +629,126 @@ where
             "offered head has no canonical identity",
         )),
     }
+}
+
+/// Fetches an ancestry chain `(recorded.head_id, offered_id]` across up to
+/// [`MAX_HEAD_CHAIN_PARTS`] bounded server chunks, walking backward from
+/// `offered_id` using each decoded chunk's cryptographic `predecessor_head_id`
+/// so no untrusted pagination cursor is ever accepted.
+fn fetch_multi_part_head_chain<F>(
+    recorded: &FloorEntry,
+    offered_id: RepositoryAuthorityHeadId,
+    offered_head: &RepositoryAuthorityHeadBody,
+    fetch_chain: &mut F,
+) -> HeadChainFetch
+where
+    F: FnMut(RepositoryAuthorityHeadId, RepositoryAuthorityHeadId) -> HeadChainFetch,
+{
+    let total_gap = offered_head
+        .generation
+        .get()
+        .saturating_sub(recorded.generation);
+    if total_gap > MAX_MULTI_PART_HEAD_CHAIN_HOPS as u64 {
+        return HeadChainFetch::Unavailable(format!(
+            "gap of {total_gap} heads exceeds the {MAX_MULTI_PART_HEAD_CHAIN_HOPS}-hop ({MAX_HEAD_CHAIN_PARTS}-part) client head-chain fetch limit"
+        ));
+    }
+
+    let mut cursor_to_id = offered_id;
+    let mut cursor_to_gen = offered_head.generation.get();
+    let mut chunks_descending: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut total_bodies: usize = 0;
+
+    for _part in 0..MAX_HEAD_CHAIN_PARTS {
+        match fetch_chain(recorded.head_id, cursor_to_id) {
+            HeadChainFetch::Forked(reason) => return HeadChainFetch::Forked(reason),
+            HeadChainFetch::Unavailable(reason) => return HeadChainFetch::Unavailable(reason),
+            HeadChainFetch::Chain(raw_bodies) => {
+                let (Some(first_bytes), Some(last_bytes)) = (raw_bodies.first(), raw_bodies.last())
+                else {
+                    return HeadChainFetch::Unavailable(
+                        "server returned an empty intermediate head chain".to_owned(),
+                    );
+                };
+                let Ok(last_body) =
+                    decode_body::<RepositoryAuthorityHeadBody>(last_bytes, DecodeLimits::DEFAULT)
+                else {
+                    return HeadChainFetch::Forked(
+                        "server returned undecodable tail head body in chain chunk".to_owned(),
+                    );
+                };
+                let Ok(last_id) = authority_head_identity(&last_body) else {
+                    return HeadChainFetch::Forked(
+                        "server returned unidentifiable tail head body in chain chunk".to_owned(),
+                    );
+                };
+                if last_id != cursor_to_id
+                    || last_body.repository_id != recorded.body.repository_id
+                    || last_body.generation.get() != cursor_to_gen
+                {
+                    return HeadChainFetch::Forked(
+                        "head-chain chunk tail did not match the requested target head".to_owned(),
+                    );
+                }
+
+                let Ok(first_body) =
+                    decode_body::<RepositoryAuthorityHeadBody>(first_bytes, DecodeLimits::DEFAULT)
+                else {
+                    return HeadChainFetch::Forked(
+                        "server returned undecodable earliest head body in chain chunk".to_owned(),
+                    );
+                };
+                if first_body.repository_id != recorded.body.repository_id {
+                    return HeadChainFetch::Forked(
+                        "head-chain chunk contained a head from another repository".to_owned(),
+                    );
+                }
+                let first_gen = first_body.generation.get();
+                if first_gen <= recorded.generation || first_gen > cursor_to_gen {
+                    return HeadChainFetch::Forked(
+                        "head-chain chunk did not make strict backward generation progress"
+                            .to_owned(),
+                    );
+                }
+
+                total_bodies = total_bodies.saturating_add(raw_bodies.len());
+                if total_bodies > MAX_MULTI_PART_HEAD_CHAIN_HOPS {
+                    return HeadChainFetch::Unavailable(format!(
+                        "server head-chain parts exceeded the {MAX_MULTI_PART_HEAD_CHAIN_HOPS}-hop client limit"
+                    ));
+                }
+                chunks_descending.push(raw_bodies);
+
+                let Some(pred_id) = first_body.predecessor_head_id else {
+                    return HeadChainFetch::Forked(
+                        "head-chain reached genesis without intersecting the recorded floor"
+                            .to_owned(),
+                    );
+                };
+                if pred_id == recorded.head_id {
+                    chunks_descending.reverse();
+                    let mut combined = Vec::with_capacity(total_bodies);
+                    for chunk in chunks_descending {
+                        combined.extend(chunk);
+                    }
+                    return HeadChainFetch::Chain(combined);
+                }
+                let next_gen = first_gen.saturating_sub(1);
+                if next_gen <= recorded.generation {
+                    return HeadChainFetch::Forked(
+                        "head-chain reached the recorded floor generation with a different head identity"
+                            .to_owned(),
+                    );
+                }
+                cursor_to_id = pred_id;
+                cursor_to_gen = next_gen;
+            }
+        }
+    }
+
+    HeadChainFetch::Unavailable(format!(
+        "head-chain exceeded the {MAX_HEAD_CHAIN_PARTS}-part ({MAX_MULTI_PART_HEAD_CHAIN_HOPS}-hop) client fetch limit"
+    ))
 }
 
 fn verify_chain_through_guard(
@@ -966,5 +1132,212 @@ mod tests {
                 expected_id
             );
         }
+    }
+
+    fn make_repo_head(repo_index: u32) -> RepositoryAuthorityHeadBody {
+        let mut head = genesis_head();
+        let mut repo_bytes = [0_u8; 16];
+        repo_bytes[..4].copy_from_slice(&repo_index.to_be_bytes());
+        repo_bytes[15] = 0x7a;
+        head.repository_id = RepositoryId::from_bytes(repo_bytes);
+        head.latest_repository_sequence =
+            Some(fgit_types::RepositorySequence::try_new(u64::from(repo_index) + 1).unwrap());
+        head
+    }
+
+    #[test]
+    fn floor_accepts_over_50_repositories_up_to_exact_capacity_and_refuses_overflow_preserving_prior()
+     {
+        let dir = TempDir::new("capacity");
+        let floor_path = dir.0.join("many.floor");
+
+        let mut accepted_heads = Vec::new();
+        let mut overflow_head = None;
+        for idx in 1_u32..=500 {
+            let head = make_repo_head(idx);
+            match check_and_update_floor(&floor_path, &head, false, deadline(), |_, _| {
+                HeadChainFetch::Unavailable("offline".into())
+            }) {
+                Ok(FloorVerdict::FirstSeenNoHistory { .. }) => accepted_heads.push(head),
+                Err(error) => {
+                    assert_eq!(
+                        error.kind, "head_floor_limit",
+                        "full floor record must return head_floor_limit (never corrupt): {error:?}"
+                    );
+                    assert!(
+                        error.detail.contains("left unchanged"),
+                        "refusal must state prior record was preserved: {}",
+                        error.detail
+                    );
+                    overflow_head = Some(head);
+                    break;
+                }
+                Ok(other) => panic!("unexpected verdict for fresh repo {idx}: {other:?}"),
+            }
+        }
+
+        // Must accommodate far more than 50 repos (specifically > 150 within 256 KiB).
+        assert!(
+            accepted_heads.len() > 150,
+            "expected >150 repositories inside 256 KiB floor, got {}",
+            accepted_heads.len()
+        );
+        let overflow = overflow_head.expect("must hit exact 256 KiB capacity boundary");
+        let bytes_before_overflow = fs::read(&floor_path).unwrap();
+        assert!(bytes_before_overflow.len() as u64 <= MAX_FLOOR_FILE_BYTES);
+        assert!(
+            bytes_before_overflow.len() > 65_536,
+            "largest accepted record must exceed the old 64 KiB REQUEST_LIMITS cap: {} bytes",
+            bytes_before_overflow.len()
+        );
+
+        // One more entry is still refused with head_floor_limit and leaves disk bytes untouched.
+        let overflow_err =
+            check_and_update_floor(&floor_path, &overflow, false, deadline(), |_, _| {
+                HeadChainFetch::Unavailable("offline".into())
+            })
+            .unwrap_err();
+        assert_eq!(overflow_err.kind, "head_floor_limit");
+        assert_eq!(fs::read(&floor_path).unwrap(), bytes_before_overflow);
+
+        // First, 50th, and last accepted repositories all still read back and reaffirm cleanly!
+        for probe in [
+            &accepted_heads[0],
+            &accepted_heads[49],
+            accepted_heads.last().unwrap(),
+        ] {
+            let verdict = check_and_update_floor(&floor_path, probe, false, deadline(), |_, _| {
+                HeadChainFetch::Unavailable("offline".into())
+            })
+            .unwrap();
+            assert!(matches!(verdict, FloorVerdict::Reaffirmed { .. }));
+        }
+    }
+
+    #[test]
+    fn floor_multi_part_head_chain_handles_256_257_4096_refuses_4097_and_detects_deep_fork() {
+        let dir = TempDir::new("multipart");
+        let chunk_size = fgit_node::MAX_VERIFIED_HEAD_CHAIN_HOPS;
+        let max_hops = MAX_MULTI_PART_HEAD_CHAIN_HOPS;
+
+        // Build one canonical chain of length `max_hops + 2` (gen 1 ..= 4098).
+        let chain = make_chain(0x44, 0x44, max_hops + 2, 1);
+        let ids: Vec<_> = chain
+            .iter()
+            .map(|h| authority_head_identity(h).unwrap())
+            .collect();
+        let encoded: Vec<_> = chain.iter().map(|h| encode_body(h).unwrap()).collect();
+
+        let serve_chunk = |from_id: RepositoryAuthorityHeadId,
+                           to_id: RepositoryAuthorityHeadId|
+         -> HeadChainFetch {
+            let Some(from_idx) = ids.iter().position(|&id| id == from_id) else {
+                return HeadChainFetch::Forked("unknown from_id".into());
+            };
+            let Some(to_idx) = ids.iter().position(|&id| id == to_id) else {
+                return HeadChainFetch::Forked("unknown to_id".into());
+            };
+            if to_idx <= from_idx {
+                return HeadChainFetch::Forked("not descendant".into());
+            }
+            let start = (from_idx + 1).max(to_idx.saturating_sub(chunk_size - 1));
+            HeadChainFetch::Chain(encoded[start..=to_idx].to_vec())
+        };
+
+        // 1. Exactly 256 steps (1 part) succeeds.
+        let f256 = dir.0.join("gap256.floor");
+        check_and_update_floor(&f256, &chain[0], false, deadline(), serve_chunk).unwrap();
+        let mut calls_256 = 0;
+        let v256 = check_and_update_floor(&f256, &chain[256], false, deadline(), |f, t| {
+            calls_256 += 1;
+            serve_chunk(f, t)
+        })
+        .unwrap();
+        assert_eq!(calls_256, 1);
+        assert_eq!(
+            v256,
+            FloorVerdict::Advanced {
+                previous_head_id: ids[0],
+                head_id: ids[256],
+                generation: 257,
+                chain_hops: 256,
+            }
+        );
+
+        // 2. Exactly 257 steps (2 parts: 256 + 1) succeeds cleanly!
+        let f257 = dir.0.join("gap257.floor");
+        check_and_update_floor(&f257, &chain[0], false, deadline(), serve_chunk).unwrap();
+        let mut calls_257 = 0;
+        let v257 = check_and_update_floor(&f257, &chain[257], false, deadline(), |f, t| {
+            calls_257 += 1;
+            serve_chunk(f, t)
+        })
+        .unwrap();
+        assert_eq!(calls_257, 2);
+        assert_eq!(
+            v257,
+            FloorVerdict::Advanced {
+                previous_head_id: ids[0],
+                head_id: ids[257],
+                generation: 258,
+                chain_hops: 257,
+            }
+        );
+
+        // 3. Exactly 4,096 steps (16 parts) succeeds!
+        let fmax = dir.0.join("gap4096.floor");
+        check_and_update_floor(&fmax, &chain[0], false, deadline(), serve_chunk).unwrap();
+        let mut calls_max = 0;
+        let vmax = check_and_update_floor(&fmax, &chain[max_hops], false, deadline(), |f, t| {
+            calls_max += 1;
+            serve_chunk(f, t)
+        })
+        .unwrap();
+        assert_eq!(calls_max, MAX_HEAD_CHAIN_PARTS);
+        assert_eq!(
+            vmax,
+            FloorVerdict::Advanced {
+                previous_head_id: ids[0],
+                head_id: ids[max_hops],
+                generation: (max_hops + 1) as u64,
+                chain_hops: max_hops,
+            }
+        );
+
+        // 4. 4,097 steps (1 over the 16-part cap) refuses with "newer, ancestry not proven"
+        //    naming the limit and leaves floor at gen 1!
+        let fover = dir.0.join("gap4097.floor");
+        check_and_update_floor(&fover, &chain[0], false, deadline(), serve_chunk).unwrap();
+        let over_err =
+            check_and_update_floor(&fover, &chain[max_hops + 1], false, deadline(), serve_chunk)
+                .unwrap_err();
+        assert_eq!(over_err.kind, "head_floor_unproven_ancestry");
+        assert!(
+            over_err.detail.contains("newer, ancestry not proven"),
+            "{}",
+            over_err.detail
+        );
+        assert!(over_err.detail.contains("4096"), "{}", over_err.detail);
+        assert_eq!(
+            load_floor_entries(&fover).unwrap()[&repo_key_hex(&chain[0])].generation,
+            1
+        );
+
+        // 5. Forked 300-step chain is detected and refused as head_floor_forked.
+        let forked = make_chain(0x44, 0x99, 301, 50_000);
+        let forked_ids: Vec<_> = forked
+            .iter()
+            .map(|h| authority_head_identity(h).unwrap())
+            .collect();
+        let forked_enc: Vec<_> = forked.iter().map(|h| encode_body(h).unwrap()).collect();
+        let ffork = dir.0.join("fork300.floor");
+        check_and_update_floor(&ffork, &chain[0], false, deadline(), serve_chunk).unwrap();
+        let fork_err = check_and_update_floor(&ffork, &forked[300], false, deadline(), |_, to| {
+            let to_idx = forked_ids.iter().position(|&id| id == to).unwrap();
+            let start = 1.max(to_idx.saturating_sub(chunk_size - 1));
+            HeadChainFetch::Chain(forked_enc[start..=to_idx].to_vec())
+        })
+        .unwrap_err();
+        assert_eq!(fork_err.kind, "head_floor_forked");
     }
 }

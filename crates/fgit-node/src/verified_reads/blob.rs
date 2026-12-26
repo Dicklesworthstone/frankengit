@@ -46,8 +46,23 @@ impl std::fmt::Display for VerifiedBlobReadRefusal {
 impl std::error::Error for VerifiedBlobReadRefusal {}
 
 /// Maximum number of predecessor edges served in one bounded authority
-/// head-chain request (`GET /api/v1/source/head-chain`).
+/// head-chain request (`GET /api/v1/source/head-chain`). Larger gaps are
+/// bridged by the client across multiple bounded chunks walking backward via
+/// each verified chunk's `predecessor_head_id`.
 pub const MAX_VERIFIED_HEAD_CHAIN_HOPS: usize = 256;
+
+/// One bounded ordered chunk of canonical `RepositoryAuthorityHeadBody`
+/// frames returned by [`OneNode::verified_head_chain_chunk_in`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedHeadChainChunk {
+    /// Ordered canonical bodies ending at `to_head`. When `complete` is `true`,
+    /// `bodies[0].predecessor_head_id == Some(from_head)`; when `complete` is
+    /// `false`, `bodies` holds the newest [`MAX_VERIFIED_HEAD_CHAIN_HOPS`]
+    /// bodies ending at `to_head`.
+    pub bodies: Vec<Vec<u8>>,
+    /// `true` iff this chunk directly reaches `from_head`.
+    pub complete: bool,
+}
 
 /// Typed refusal for [`OneNode::verified_head_chain_in`].
 #[derive(Debug)]
@@ -292,24 +307,28 @@ impl OneNode {
         Ok(envelope)
     }
 
-    /// Returns the ordered canonical `RepositoryAuthorityHeadBody` sequence
-    /// `(from_head, to_head]` linking an earlier trusted head to a newer head
-    /// in this repository so a client can step every intermediate head through
-    /// its own head-chain freshness guard without trusting server ancestry
-    /// claims.
-    pub async fn verified_head_chain_in(
+    /// Returns one bounded ordered chunk of canonical
+    /// `RepositoryAuthorityHeadBody` frames ending at `to_head` (at most
+    /// [`MAX_VERIFIED_HEAD_CHAIN_HOPS`] bodies). When the gap from `from_head`
+    /// to `to_head` exceeds [`MAX_VERIFIED_HEAD_CHAIN_HOPS`], `complete` is
+    /// `false` and the caller may issue a follow-up request with `to_head` set
+    /// to the decoded `predecessor_head_id` of `bodies[0]`.
+    pub async fn verified_head_chain_chunk_in(
         &self,
         request: &NodeRequestContext,
         from_head: RepositoryAuthorityHeadId,
         to_head: RepositoryAuthorityHeadId,
-    ) -> Result<Vec<Vec<u8>>, VerifiedHeadChainRefusal> {
+    ) -> Result<VerifiedHeadChainChunk, VerifiedHeadChainRefusal> {
         if !live(request) {
             return Err(VerifiedHeadChainRefusal::Cancelled);
         }
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(VerifiedHeadChainRefusal::State)?;
         if from_head == to_head {
-            return Ok(Vec::new());
+            return Ok(VerifiedHeadChainChunk {
+                bodies: Vec::new(),
+                complete: true,
+            });
         }
         let Ok(to_body) =
             read_authority_head_body_async(&self.authority, request.authority(), to_head).await
@@ -337,12 +356,14 @@ impl OneNode {
             .generation
             .get()
             .saturating_sub(from_body.generation.get());
-        if needed_hops > MAX_VERIFIED_HEAD_CHAIN_HOPS as u64 {
-            return Err(VerifiedHeadChainRefusal::ChainUnavailable);
-        }
-        let mut descending = Vec::with_capacity(usize::try_from(needed_hops).unwrap_or(0));
+        let chunk_hops = usize::try_from(needed_hops)
+            .map_or(MAX_VERIFIED_HEAD_CHAIN_HOPS, |hops| {
+                hops.min(MAX_VERIFIED_HEAD_CHAIN_HOPS)
+            });
+        let reaches_from_head = needed_hops <= MAX_VERIFIED_HEAD_CHAIN_HOPS as u64;
+        let mut descending = Vec::with_capacity(chunk_hops);
         let mut cursor_body = to_body;
-        for _ in 0..needed_hops {
+        for step in 0..chunk_hops {
             if !live(request) {
                 return Err(VerifiedHeadChainRefusal::Cancelled);
             }
@@ -354,7 +375,20 @@ impl OneNode {
             };
             if predecessor_id == from_head {
                 descending.reverse();
-                return Ok(descending);
+                return Ok(VerifiedHeadChainChunk {
+                    bodies: descending,
+                    complete: true,
+                });
+            }
+            if step + 1 == chunk_hops {
+                if reaches_from_head {
+                    return Err(VerifiedHeadChainRefusal::NotDescendant);
+                }
+                descending.reverse();
+                return Ok(VerifiedHeadChainChunk {
+                    bodies: descending,
+                    complete: false,
+                });
             }
             let Ok(pred_body) = read_authority_head_body_async(
                 &self.authority,
@@ -373,5 +407,25 @@ impl OneNode {
             cursor_body = pred_body;
         }
         Err(VerifiedHeadChainRefusal::NotDescendant)
+    }
+
+    /// Returns the ordered canonical `RepositoryAuthorityHeadBody` sequence
+    /// `(from_head, to_head]` linking an earlier trusted head to a newer head
+    /// in this repository when the gap fits within a single
+    /// [`MAX_VERIFIED_HEAD_CHAIN_HOPS`] chunk.
+    pub async fn verified_head_chain_in(
+        &self,
+        request: &NodeRequestContext,
+        from_head: RepositoryAuthorityHeadId,
+        to_head: RepositoryAuthorityHeadId,
+    ) -> Result<Vec<Vec<u8>>, VerifiedHeadChainRefusal> {
+        let chunk = self
+            .verified_head_chain_chunk_in(request, from_head, to_head)
+            .await?;
+        if chunk.complete {
+            Ok(chunk.bodies)
+        } else {
+            Err(VerifiedHeadChainRefusal::ChainUnavailable)
+        }
     }
 }

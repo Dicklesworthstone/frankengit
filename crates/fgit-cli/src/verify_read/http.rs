@@ -17,6 +17,16 @@ const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_HEAD_CHAIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEAD_CHAIN_BODIES: usize = fgit_node::MAX_VERIFIED_HEAD_CHAIN_HOPS;
 const MAX_SINGLE_HEAD_BODY_BYTES: usize = 8 * 1024;
+/// Dedicated JSON parser limits for `authority_head_chain` responses so full
+/// 256-hop payloads (~300 KiB to 4 MiB) are accepted instead of failing at
+/// `fgit_schema::json::REQUEST_LIMITS` (64 KiB).
+const HEAD_CHAIN_JSON_LIMITS: fgit_schema::json::Limits = fgit_schema::json::Limits {
+    input: MAX_HEAD_CHAIN_BODY_BYTES,
+    depth: 8,
+    nodes: 16 + MAX_HEAD_CHAIN_BODIES,
+    items: MAX_HEAD_CHAIN_BODIES,
+    string: MAX_SINGLE_HEAD_BODY_BYTES * 2,
+};
 // Match the bounded request profile in fgit_wire::smart_http::HttpLimits.
 // Hex-encoded byte paths may reach this transport limit before their native
 // 4,096-byte path limit; file verification retains the full native limit.
@@ -188,7 +198,11 @@ fn read_head_chain_response(stream: &mut TcpStream, deadline: Instant) -> Option
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    let parsed = fgit_schema::json::parse(&body).ok()?;
+    parse_head_chain_json(&body)
+}
+
+fn parse_head_chain_json(body: &[u8]) -> Option<HeadChainFetch> {
+    let parsed = fgit_schema::json::parse_with(body, HEAD_CHAIN_JSON_LIMITS).ok()?;
     let fgit_schema::json::Value::Object(map) = parsed else {
         return None;
     };
@@ -646,6 +660,54 @@ mod tests {
         assert_eq!(
             extract_server_error_code(br#"{"code":"BAD UPPERCASE SECRET"}"#),
             None
+        );
+    }
+
+    #[test]
+    fn head_chain_json_parser_accepts_full_256_hop_payload_over_64kib_and_refuses_257() {
+        let one_body_hex = "ab".repeat(567);
+        let mut full_256 = String::from(
+            "{\"type\":\"authority_head_chain\",\"schema_version\":1,\"complete\":true,\"bodies_hex\":[",
+        );
+        for idx in 0..MAX_HEAD_CHAIN_BODIES {
+            if idx > 0 {
+                full_256.push(',');
+            }
+            full_256.push('"');
+            full_256.push_str(&one_body_hex);
+            full_256.push('"');
+        }
+        full_256.push_str("]}\n");
+        assert!(
+            full_256.len() > 250_000,
+            "256-hop JSON must exceed the 64 KiB REQUEST_LIMITS cap: {} bytes",
+            full_256.len()
+        );
+        match parse_head_chain_json(full_256.as_bytes()) {
+            Some(HeadChainFetch::Chain(bodies)) => {
+                assert_eq!(bodies.len(), MAX_HEAD_CHAIN_BODIES);
+                assert!(bodies.iter().all(|b| b.len() == 567));
+            }
+            other => panic!(
+                "expected full 256-hop chain to parse cleanly, got {:?}",
+                other.as_ref().map(std::mem::discriminant)
+            ),
+        }
+
+        // 257 bodies exceeds MAX_HEAD_CHAIN_BODIES (256) and must be refused.
+        let mut over_257 = String::from(
+            "{\"type\":\"authority_head_chain\",\"schema_version\":1,\"complete\":false,\"bodies_hex\":[",
+        );
+        for idx in 0..=MAX_HEAD_CHAIN_BODIES {
+            if idx > 0 {
+                over_257.push(',');
+            }
+            over_257.push_str("\"aa\"");
+        }
+        over_257.push_str("]}\n");
+        assert!(
+            parse_head_chain_json(over_257.as_bytes()).is_none(),
+            "257-element bodies_hex array must fail HEAD_CHAIN_JSON_LIMITS"
         );
     }
 }

@@ -326,19 +326,21 @@ pub(super) fn execute_head_chain(
     );
     let context = request_context(node, session, agent_request, &deadline)?;
     let (from_head, to_head) = request.selection()?;
-    let bodies = drive_request_while(
+    let chunk = drive_request_while(
         node,
         &context,
-        node.verified_head_chain_in(&context, from_head, to_head),
+        node.verified_head_chain_chunk_in(&context, from_head, to_head),
         &mut || !deadline.expired() && context.is_live(),
     )
     .map_err(head_chain_error)?;
     if deadline.expired() || !context.is_live() {
         return Err(ApiError::from_status(Status::Timeout, false));
     }
-    let mut body =
-        String::from("{\"type\":\"authority_head_chain\",\"schema_version\":1,\"bodies_hex\":[");
-    for (idx, raw) in bodies.iter().enumerate() {
+    let mut body = format!(
+        "{{\"type\":\"authority_head_chain\",\"schema_version\":1,\"complete\":{},\"bodies_hex\":[",
+        chunk.complete
+    );
+    for (idx, raw) in chunk.bodies.iter().enumerate() {
         if idx > 0 {
             body.push(',');
         }

@@ -154,11 +154,19 @@ newest verified authority head on the client:
 - **Ordinary advance**: single-step advances (`predecessor_head_id == floor`)
   verify immediately. Multi-step jumps query the server's read-only
   `GET {REPO_URL}/api/v1/source/head-chain?from_head=...&to_head=...` endpoint
-  and step every intermediate canonical head body through the same guard. If
-  the server cannot supply the chain (or in offline `--input` mode), the client
-  refuses with `"newer, ancestry not proven"` (`head_floor_unproven_ancestry`)
-  and does not update the record unless the operator explicitly consents via
-  `--accept-unproven-ancestry`.
+  (up to `256` canonical head bodies per response, automatically chained across
+  up to `16` parts / `4,096` heads per `fg verify-read` invocation by walking
+  backward via each verified chunk's `predecessor_head_id`) and step every
+  intermediate canonical head body through the same guard. If the gap exceeds
+  `4,096` heads, if the server cannot supply the chain (or in offline `--input`
+  mode), the client refuses with `"newer, ancestry not proven"`
+  (`head_floor_unproven_ancestry`) and does not update the record unless the
+  operator explicitly consents via `--accept-unproven-ancestry`.
+- **Capacity limit**: a single `--head-floor` file holds up to `256 KiB` and
+  `4,096` repositories and self-checks reader round-trip compatibility before
+  touching disk. When full, the client refuses with `head_floor_limit`, leaves
+  the existing record unchanged and readable, and instructs the operator to use
+  a separate `--head-floor` file for additional repositories.
 - **Corrupt or unreadable floor file**: fails closed (`head_floor_corrupt`) with
   a concrete operator remedy and never overwrites the damaged file.
 

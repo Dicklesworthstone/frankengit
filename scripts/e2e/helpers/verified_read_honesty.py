@@ -10,6 +10,7 @@ No bearer secret or repository ID appears in any logged field.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -321,10 +322,103 @@ class Runner:
             ])
             assert rc == 2 and '"code":"head_floor_corrupt"' in e_bad and "remove or replace" in e_bad, e_bad
             self.log_step(fmt, "verify-read corrupt floor refused", "exit=2 head_floor_corrupt", "head_floor_corrupt", rc, ms)
+
+            # 3. Large head-chain gap over real HTTP: 256 steps (1 part >64 KiB JSON) + 257 steps (2 parts)
+            gap_floor = base / "gap.floor"
+            rc, r_g0, e_g0, _ = self.run_fg([
+                "verify-read", "--url", u_m, "--token-file", str(t_m),
+                "--trusted-head", h3, "--ref", "refs/heads/main", "--path", "README.md",
+                "--head-floor", str(gap_floor), "--output", str(base / "gap-init.txt"),
+            ])
+            assert rc == 0 and '"head_floor_status":"first_seen_no_history"' in r_g0, r_g0 + e_g0
+            tip_commit = c2
+            for step_count in (256, 257):
+                for idx in range(step_count):
+                    rc_b, _, err_b, _ = self.run_fg([
+                        "branch", "create", str(merkle), TENANT, REPO_A,
+                        "--trusted-local", "--principal", PRINCIPAL,
+                        "--idempotency-key", f"{fmt}-gap-{step_count}-{idx}",
+                        "--ref", f"refs/heads/gap-{step_count}-{idx}",
+                        "--target", tip_commit, "--object-format", fmt,
+                    ])
+                    assert rc_b == 0, f"branch create {fmt} {step_count}/{idx} failed: {err_b}"
+                h_gap = self.current_head(merkle, REPO_A, fmt)
+                rc_g, out_g, err_g, ms_g = self.run_fg([
+                    "verify-read", "--url", u_m, "--token-file", str(t_m),
+                    "--trusted-head", h_gap, "--ref", "refs/heads/main", "--path", "README.md",
+                    "--head-floor", str(gap_floor), "--output", str(base / f"gap-{step_count}.txt"),
+                ])
+                assert rc_g == 0 and '"head_floor_status":"advanced"' in out_g, out_g + err_g
+                self.log_step(
+                    fmt,
+                    f"verify-read head-floor {step_count}-step gap",
+                    "exit=0 advanced",
+                    "advanced",
+                    rc_g,
+                    ms_g,
+                )
         finally:
             self.stop_http(p_f, s_f)
             self.stop_http(p_b, s_b)
             self.stop_http(p_m, s_m)
+
+        # 4. >50 repositories (>64 KiB JSON) in one shared --head-floor file; all 56 accepted and #1 reaffirms.
+        many_count = 56
+        many_floor = base / "many.floor"
+
+        def make_many(idx: int) -> tuple[str, pathlib.Path, str]:
+            repo_id = f"{0xE000 + idx:032x}"
+            store = base / f"many-store-{idx}"
+            rc_i, _, err_i, _ = self.run_fg([
+                "init", str(store), TENANT, repo_id, fmt, "--root-layout", "ref-merkle-v2",
+            ])
+            assert rc_i == 0, err_i
+            self.commit_readme(store, repo_id, fmt, f"{fmt}-many-{idx}", None, None, f"m-{idx}")
+            return repo_id, store, self.current_head(store, repo_id, fmt)
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            many_repos = list(pool.map(make_many, range(many_count)))
+
+        t_many = time.monotonic()
+        for idx, (repo_id, store, head_tok) in enumerate(many_repos):
+            proc_i, stop_i, url_i, tok_i = self.start_http(store, repo_id, f"{fmt}-many-{idx}")
+            try:
+                rc_m, out_m, err_m, _ = self.run_fg([
+                    "verify-read", "--url", url_i, "--token-file", str(tok_i),
+                    "--trusted-head", head_tok, "--ref", "refs/heads/main", "--path", "README.md",
+                    "--head-floor", str(many_floor), "--output", str(base / f"many-out-{idx}.txt"),
+                ])
+                assert rc_m == 0 and '"head_floor_status":"first_seen_no_history"' in out_m, (
+                    f"{fmt} repo {idx + 1}/{many_count} failed: rc={rc_m} out={out_m} err={err_m}"
+                )
+            finally:
+                self.stop_http(proc_i, stop_i)
+
+        floor_bytes = many_floor.stat().st_size
+        assert floor_bytes > 65_536, f"expected 56-repo floor >64 KiB, got {floor_bytes}"
+
+        # Re-read repository #1 from the >64 KiB floor file to prove round-trip readability.
+        repo0, store0, head0 = many_repos[0]
+        proc0, stop0, url0, tok0 = self.start_http(store0, repo0, f"{fmt}-many-recheck-0")
+        try:
+            rc0, out0, err0, _ = self.run_fg([
+                "verify-read", "--url", url0, "--token-file", str(tok0),
+                "--trusted-head", head0, "--ref", "refs/heads/main", "--path", "README.md",
+                "--head-floor", str(many_floor), "--output", str(base / "many-out-0-again.txt"),
+            ])
+            assert rc0 == 0 and '"head_floor_status":"reaffirmed"' in out0, out0 + err0
+        finally:
+            self.stop_http(proc0, stop0)
+
+        ms_many = int((time.monotonic() - t_many) * 1000)
+        self.log_step(
+            fmt,
+            f"verify-read {many_count} repos in one head-floor ({floor_bytes} bytes) + repo 1 reaffirm",
+            "exit=0 all_56_accepted_and_reaffirmed",
+            f"accepted={many_count} bytes={floor_bytes} repo1=reaffirmed",
+            0,
+            ms_many,
+        )
 
 
 def main() -> int:
