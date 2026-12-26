@@ -6,10 +6,10 @@ set -euo pipefail
 # Drives real `fg`, `fg-mcp`, real Node browser client (`pulls.mjs`), and pinned
 # stock `git` across SHA-1 and SHA-256, logging redacted NDJSON.
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-# shellcheck source=../oracle/suite.sh
-. "$(dirname "${BASH_SOURCE[0]}")/../oracle/suite.sh"
-# shellcheck source=../lib.sh
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+# shellcheck source=../../oracle/suite.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
+# shellcheck source=../../lib.sh
 source "$ROOT/scripts/e2e/lib.sh"
 
 fge_init solo-maintainer-merge

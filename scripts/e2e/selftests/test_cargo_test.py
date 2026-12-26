@@ -445,6 +445,19 @@ class CargoHarness(unittest.TestCase):
             (target / "b.d").write_text("crates/a/src/../../../web/my\\ page.html:\n")
             self.assertEqual(prepared.unlisted_inputs(root, target), ["web/my page.html"])
 
+    def test_the_build_job_takes_no_option_for_a_folder(self):
+        # `--help` once started a build into a folder of that name.
+        for words in ([], ["--help"], ["-h"], ["one", "two"]):
+            with self.subTest(words=words), tempfile.TemporaryDirectory() as tree:
+                script = Path(tree, "scripts/e2e/helpers/suite_test_programs.py")
+                script.parent.mkdir(parents=True)
+                shutil.copy(prepared.__file__, script)
+                done = subprocess.run([sys.executable, "-B", str(script), *words], env={"PATH": ""},
+                                      cwd=tree, capture_output=True, text=True, timeout=30)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn("usage: suite_test_programs.py", done.stderr)
+                self.assertEqual([p.name for p in Path(tree).iterdir()], ["scripts"])
+
     def test_signal_and_normal_exit_are_distinct(self):
         self.assertEqual(self.run_case("abort", expected=134)[0], "signal_6")
         self.assertEqual(self.run_case("exit134", expected=134)[0], "no_test_output")

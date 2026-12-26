@@ -1507,6 +1507,9 @@ fge__build_env_json() {
   rev=$(fge__git_revision "$FGE_REPO_ROOT")
   rev=${rev//[^0-9a-fA-F]/}
   [ -n "$rev" ] || rev=unknown
+  # For the receipts of a suite's own helper. A value from the caller is
+  # replaced: only this source tree can say which commit it is.
+  FGE_REVISION=$rev
   tc=$(fge__toolchain "$FGE_REPO_ROOT")
   os=$(uname -s 2>/dev/null || printf 'unknown')
   kern=$(uname -r 2>/dev/null || printf 'unknown')

@@ -208,6 +208,7 @@ def build(root, out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    # An option is a mistake here, not the name of a folder to build into.
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
         sys.exit("usage: suite_test_programs.py <new folder name in the source tree>")
     build(Path(__file__).resolve().parents[3], Path(__file__).resolve().parents[3] / sys.argv[1])

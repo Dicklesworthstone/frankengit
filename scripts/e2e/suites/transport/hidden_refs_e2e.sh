@@ -4,13 +4,15 @@
 # protocols v0/v1/v2, live reload without restart, push indistinguishability,
 # and branch-protection coexistence (`frankengit-hidden-refs-no-command-3g7ns`).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../../oracle/suite.sh"
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-# shellcheck source=../lib.sh
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+# shellcheck source=../../lib.sh
 source "$ROOT/scripts/e2e/lib.sh"
 
 fge_init hidden-refs-cli
 fge_kind e2e-binary
+fge_context helper_runtime python3
 fge_context bead frankengit-hidden-refs-no-command-3g7ns
 fge_context evidence_class e2e_hidden_refs_cli_and_transports
 fge_context non_claim 'Drives prebuilt FG_BIN and stock git over loopback HTTP, SSH, and git:// in SHA-1 and SHA-256; already-fetched client objects and commits reachable from visible refs remain fetchable by design.'
@@ -24,13 +26,13 @@ if [[ -z "$FG_BIN" || ! -x "$FG_BIN" ]]; then
 fi
 fge_pass HREFS-E2E-001 'FG_BIN names executable prebuilt fg binary'
 
-GIT_BIN="${GIT_BIN:-$(command -v git || true)}"
+GIT_BIN="$GIT_ORACLE_BIN"
 if [[ -z "$GIT_BIN" || ! -x "$GIT_BIN" ]]; then
-  fge_fail HREFS-E2E-002 'stock git binary required for hidden-refs differential transport proof'
+  fge_fail HREFS-E2E-002 'the pinned git oracle is required for the hidden-refs transport proof'
   fge_phase teardown
   exit 1
 fi
-fge_pass HREFS-E2E-002 'stock git binary is available'
+fge_pass HREFS-E2E-002 'the pinned git oracle is available'
 
 WORK="$(fge_tempdir hidden-refs-cli)"
 NDJSON_REL="hidden_refs_steps.ndjson"
@@ -39,7 +41,7 @@ DRIVER_REL="hidden_refs_driver.log"
 NDJSON_LOG="$FGE_ARTIFACT_DIR/$NDJSON_REL"
 SUMMARY_JSON="$FGE_ARTIFACT_DIR/$SUMMARY_REL"
 DRIVER_LOG="$FGE_ARTIFACT_DIR/$DRIVER_REL"
-REPO_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+REPO_SHA="${FGE_REVISION:-unknown}"
 
 fge_phase action
 set +e

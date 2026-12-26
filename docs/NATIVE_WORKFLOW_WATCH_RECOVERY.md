@@ -245,8 +245,8 @@ moving or replacing custody records by hand is not a recovery protocol.
 ## An event without a result
 
 ```sh
-fg workflow events list ROOT TENANT REPO --trusted-local --run-parent DIR
-fg workflow events settle ROOT TENANT REPO --trusted-local --run-parent DIR \
+./fg workflow events list ROOT TENANT REPO --trusted-local --run-parent DIR
+./fg workflow events settle ROOT TENANT REPO --trusted-local --run-parent DIR \
   --event EVENT_ID --not-successful
 ```
 

@@ -934,6 +934,8 @@ rev_relative=$(fge__git_revision "$revs/relative")
 rev_malformed=$(fge__git_revision "$revs/malformed")
 rev_dangling=$(fge__git_revision "$revs/dangling")
 rev_absent=$(fge__git_revision "$revs")
+rev_offered=$(FGE_REVISION=$rev_b FGE_REPO_ROOT=$revs/plain; fge__build_env_json; printf '%s' "$FGE_REVISION")
+rev_offered_none=$(FGE_REVISION=$rev_b FGE_REPO_ROOT=$revs; fge__build_env_json; printf '%s' "$FGE_REVISION")
 
 fge_phase assert
 fge_assert_eq FG-000A-PORT-051 "$rev_a" "$rev_plain" \
@@ -948,5 +950,9 @@ fge_assert_eq FG-000A-PORT-055 "$rev_b" "$rev_relative" \
   'a gitdir: path relative to the worktree root resolves'
 fge_assert_eq FG-000A-PORT-056 'unknown unknown unknown' "$rev_malformed $rev_dangling $rev_absent" \
   'a .git file without gitdir:, a gitdir naming a missing directory, and no .git at all stay unknown'
+fge_assert_eq FG-000A-PORT-074 "$(fge__git_revision "$FGE_REPO_ROOT")" "${FGE_REVISION:-unset}" \
+  'FGE_REVISION names the commit of this source tree'
+fge_assert_eq FG-000A-PORT-075 "$rev_a unknown" "$rev_offered $rev_offered_none" \
+  'a value of FGE_REVISION from the caller never replaces what the source tree says'
 
 # ---------------------------------------------------------------------------

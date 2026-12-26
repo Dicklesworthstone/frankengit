@@ -33,7 +33,7 @@ fge_assert_cmd WRITERS-002 'python3 with sqlite3 and the pinned git oracle are a
   bash -c 'python3 -I -c "import sqlite3" && test -x "$1"' _ "$GIT_ORACLE_BIN"
 FG_DIGEST="$(fge_digest_file "$FG_BIN")"
 fge_context fg_digest "$FG_DIGEST"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_SHA="${FGE_REVISION:-unknown}"
 
 WORK="$(fge_tempdir recovery-two-writing-processes)"
 SUMMARY_REL="two_writing_processes_summary.json"

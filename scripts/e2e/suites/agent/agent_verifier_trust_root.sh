@@ -11,12 +11,13 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-# shellcheck source=../lib.sh
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+# shellcheck source=../../lib.sh
 source "$ROOT/scripts/e2e/lib.sh"
 
 fge_init agent-verifier-trust-root
 fge_kind e2e-binary
+fge_context helper_runtime python3
 fge_context bead frankengit-agent-verifier-trust-root-iwv2p
 fge_context evidence_class e2e_security_agent_verifier_trust_root
 fge_context non_claim 'Single-node loopback proof in SHA-1 and SHA-256 through prebuilt FG_BIN and FG_MCP_BIN. Proves canonical verifier key enrollment/revocation/scope, mandatory producer/sponsor keys, enrollment-derived independence facts, node-produced vs operator-asserted check receipts, real-clock expiry, CLI/MCP parity, branch-protection non-zero exit, and autonomous merge refusal of caller-supplied policy/checks/seeds; multi-host HSM custody is out of scope.'
@@ -50,7 +51,7 @@ DRIVER_REL="agent_verifier_trust_root_driver.log"
 NDJSON_LOG="$FGE_ARTIFACT_DIR/$NDJSON_REL"
 SUMMARY_JSON="$FGE_ARTIFACT_DIR/$SUMMARY_REL"
 DRIVER_LOG="$FGE_ARTIFACT_DIR/$DRIVER_REL"
-REPO_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+REPO_SHA="${FGE_REVISION:-unknown}"
 
 fge_phase action
 set +e

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Dual-hash real-binary E2E for frankengit-merge-similarity-renames-pph1z (AC 1, 6, 7).
 set -euo pipefail
-E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# shellcheck source=../lib.sh
+E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init merge-similarity-renames
 fge_context helper_runtime python3
