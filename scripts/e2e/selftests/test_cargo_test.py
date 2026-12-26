@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Harness controls only. The simulated Cargo worker never builds product code."""
 
+import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,10 @@ import unittest
 
 E2E = Path(__file__).resolve().parents[1]
 ROOT = E2E.parents[1]
+sys.path.insert(0, str(E2E / "helpers"))
+import suite_test_programs as prepared  # noqa: E402
+
+RUSTC = "host: x86_64-unknown-linux-gnu\n"
 
 
 # A real child process emits libtest-format records on the chosen descriptors.
@@ -21,7 +27,7 @@ from pathlib import Path
 import sys
 assert Path.cwd().name == "fgit-identity"
 assert Path(os.environ["CORPUS"]).read_text() == "caller input"
-assert sys.argv[1:] == ["chosen", "--nocapture"]
+assert sys.argv[1:] == [word for word in os.environ["TESTS"].split() if word != "--"]
 mode = os.environ["MODE"]
 if mode == "group":
     assert os.getpgrp() == os.getppid()
@@ -180,7 +186,8 @@ if [[ $MODE == repeat* ]]; then
     printf 'extra bytes' >> "$CARGO_TARGET_DIR"/*/debug/deps/account_security-ab1234
   fi
 fi
-fge_cargo_test probe "CORPUS=$LOCAL_INPUT" -p fgit-identity "$@" chosen -- --nocapture || rc=$?
+read -ra tests <<< "$TESTS"
+fge_cargo_test probe "CORPUS=$LOCAL_INPUT" -p fgit-identity "$@" "${tests[@]}" || rc=$?
 printf '%s\n' "$rc" "$FGE_LAST_EXIT" "$FGE_TEST_STATUS" "$FGE_TEST_HOST" "$FGE_TEST_PASSED" \
   "$FGE_TEST_FAILED" "$FGE_TEST_IGNORED" "$FGE_TEST_LOG" > "$CASE_RESULT"
 fge_assert_exit CONTROL 0 "$rc" 'controlled child completed'
@@ -191,7 +198,8 @@ fi
 
 
 class CargoHarness(unittest.TestCase):
-    def run_case(self, mode, *targets, plant=False, expected=0, check_absence=False):
+    def run_case(self, mode, *targets, plant=False, expected=0, check_absence=False, programs=None,
+                 tests="chosen -- --nocapture"):
         directory = tempfile.TemporaryDirectory(prefix="fg-test control ")
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -207,8 +215,10 @@ class CargoHarness(unittest.TestCase):
         env.update(PATH=f"{root}:{env['PATH']}", MODE=mode, PLANT="yes" if plant else "no",
                    CARGO_TARGET_DIR=str(root / "target"), CASE_RESULT=str(root / "result"),
                    TEST_CHILD=str(root / "child"), LOCAL_INPUT=str(root / "corpus"),
-                   CHECK_ABSENCE="yes" if check_absence else "no",
+                   CHECK_ABSENCE="yes" if check_absence else "no", TESTS=tests,
                    FGE_RUN_DIR=str(root / "artifacts"), FGE_KEEP_TEMP="1")
+        if programs:
+            env["FGE_TEST_PROGRAMS"] = str(programs(root))
         command = ["bash", str(root / "suite.sh"), *(targets or ("--test", "account_security"))]
         run = subprocess.run(command, env=env, cwd=ROOT, capture_output=True, timeout=30)
         self.assertTrue((root / "result").exists(), run.stderr[-1500:])
@@ -323,6 +333,117 @@ class CargoHarness(unittest.TestCase):
     def test_restart_uses_the_same_build_and_refuses_changed_bytes(self):
         self.assertEqual(self.run_case("repeat")[:3], ("ok", "remote", (1, 0, 0)))
         self.assertEqual(self.run_case("repeat_changed", expected=2)[0], "environment")
+
+    def prepared_programs(self, change=None, names=(("test", "account_security"),)):
+        """A folder as the build job leaves it, for the source of this checkout."""
+        def make(root):
+            folder = root / "programs"
+            folder.mkdir()
+            rows = []
+            for kind, name in names:
+                file = f"fgit-identity-{kind}-{name}"
+                shutil.copy(root / "child", folder / file)
+                rows.append(dict(package="fgit-identity", kind=kind, name=name, file=file,
+                                 sha256=prepared.digest(folder / file), build_path=False))
+            files = dict(self.source)
+            data = dict(schema=prepared.SCHEMA, compiler=RUSTC, sources=files, programs=rows,
+                        source_digest=prepared.source_digest(files))
+            if change:
+                change(folder, data)
+            (folder / "programs.json").write_text(json.dumps(data))
+            return folder
+        return make
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = prepared.sources(ROOT)
+
+    def test_prepared_programs_run_without_a_build(self):
+        # Mode 103 lets every Cargo build fail, so a pass proves that none ran.
+        both = (("test", "account_security"), ("lib", "fgit_identity"))
+        status, build, counts, log, _ = self.run_case("103", programs=self.prepared_programs())
+        self.assertEqual((status, build, counts), ("ok", "prepared", (1, 0, 0)))
+        self.assertIn("fgit-identity-test-account_security", (log.parent / "build.stdout").read_text())
+        self.assertEqual(self.run_case("103", "--lib", "--test", "account_security",
+                                       programs=self.prepared_programs(names=both))[:3], ("ok", "prepared", (2, 0, 0)))
+        self.assertEqual(self.run_case("103", plant=True, expected=1, programs=self.prepared_programs())[:3],
+                         ("failed", "prepared", (0, 1, 0)))
+        self.assertEqual(self.run_case("repeat", programs=self.prepared_programs())[:3], ("ok", "prepared", (1, 0, 0)))
+
+    def test_a_target_that_is_not_prepared_is_built(self):
+        other = self.prepared_programs(names=(("test", "auth_adversarial_recovery"),))
+        self.assertEqual(self.run_case("local", programs=other)[:3], ("ok", "local", (1, 0, 0)))
+        # Same name, other kind.
+        binary = self.prepared_programs(names=(("bin", "account_security"),))
+        self.assertEqual(self.run_case("local", programs=binary)[:3], ("ok", "local", (1, 0, 0)))
+
+    def test_a_program_with_the_build_path_runs_only_named_tests(self):
+        programs = self.prepared_programs(lambda _folder, data: data["programs"][0].update(build_path=True))
+        for tests, host in (("chosen -- --nocapture", "prepared"), ("-- chosen --nocapture", "prepared"),
+                            ("-- --nocapture", "local"), ("-- --nocapture chosen", "local")):
+            with self.subTest(tests):
+                self.assertEqual(self.run_case("local", programs=programs, tests=tests)[:3], ("ok", host, (1, 0, 0)))
+        # Without that path in it a program may run all its tests.
+        self.assertEqual(self.run_case("103", programs=self.prepared_programs(), tests="-- --nocapture")[:3],
+                         ("ok", "prepared", (1, 0, 0)))
+
+    def test_prepared_programs_of_another_source_compiler_or_content_never_run(self):
+        def source(name, value):
+            def change(_folder, data):
+                if value is None:
+                    del data["sources"][name]
+                else:
+                    data["sources"][name] = value
+                data["source_digest"] = prepared.source_digest(data["sources"])
+            return change
+
+        def claim(_folder, data):
+            data["sources"]["Cargo.lock"] = "0" * 64
+
+        def content(folder, _data):
+            with (folder / "fgit-identity-test-account_security").open("a") as file:
+                file.write("# changed\n")
+
+        def link(folder, data):
+            path = folder / "fgit-identity-test-account_security"
+            path.rename(folder / "elsewhere")
+            path.symlink_to("elsewhere")
+
+        def escape(_folder, data):
+            data["programs"][0]["file"] = "../child"
+
+        cases = {
+            "changed file": (source("Cargo.lock", "0" * 64), b"1 files differ, first ['Cargo.lock']"),
+            "file missing here": (source("crates/fgit-identity/src/gone.rs", "0" * 64), b"first ['crates/fgit-identity/src/gone.rs']"),
+            "file unknown to the build": (source("Cargo.toml", None), b"first ['Cargo.toml']"),
+            "changed source list": (claim, b"the source list was changed"),
+            "compiler": (lambda _f, d: d.update(compiler="host: other-host\n"), b"another compiler"),
+            "schema": (lambda _f, d: d.update(schema=0), b"unknown schema"),
+            "content": (content, b"was changed after the build"),
+            "link": (link, b"is missing or not executable"),
+            "path": (escape, b"invalid file name"),
+            "twice": (lambda _f, d: d["programs"].append(d["programs"][0]), b"listed twice"),
+        }
+        for name, (change, reason) in cases.items():
+            with self.subTest(name):
+                # A build would succeed here: refusing must not turn into building.
+                status, _, counts, log, events = self.run_case("local", expected=2, programs=self.prepared_programs(change))
+                self.assertEqual((status, counts, log.read_bytes()), ("environment", (0, 0, 0), b""))
+                self.assertIn(reason, events + b"".join(
+                    p.read_bytes() for p in log.parents[2].rglob("*.stderr")))
+
+    def test_the_build_job_finds_inputs_outside_its_source_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "target"
+            target.mkdir()
+            with self.assertRaisesRegex(ValueError, "no dependency files"):
+                prepared.unlisted_inputs(root, target)
+            listed = f"{target}/debug/x: crates/a/src/lib.rs\n\ncrates/a/src/lib.rs:\n{root}/docs/a.md:\n/elsewhere/serde/lib.rs:\n{target}/out/made.rs:\n"
+            (target / "a.d").write_text(listed)
+            self.assertEqual(prepared.unlisted_inputs(root, target), [])
+            (target / "b.d").write_text("crates/a/src/../../../web/my\\ page.html:\n")
+            self.assertEqual(prepared.unlisted_inputs(root, target), ["web/my page.html"])
 
     def test_signal_and_normal_exit_are_distinct(self):
         self.assertEqual(self.run_case("abort", expected=134)[0], "signal_6")

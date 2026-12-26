@@ -3,6 +3,9 @@
 
 The machine doing the compilation may have neither the loopback services nor
 the corpus under test. Keep compiler diagnostics separate from test output.
+
+FGE_TEST_PROGRAMS names a folder of suite_test_programs.py. A target found there
+is not built again, after the source, the compiler and the program were checked.
 """
 
 import argparse
@@ -17,8 +20,9 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path[:0] = [str(Path(__file__).resolve().parents[2]), str(Path(__file__).resolve().parent)]
 import run_host_integration_test as host
+import suite_test_programs as prepared
 
 SUMMARY = re.compile(
     rb"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;"
@@ -173,14 +177,19 @@ def build(args, dest, scratch):
     host.require(os.environ.get("RCH_CARGO_WRAPPER_BYPASS", "").lower() in ("", "0", "false", "no", "off"),
                  "forced local Cargo bypass is not permitted")
     host.capture(["rustc", "-vV"], scratch / "rustc")
-    native, = re.findall(r"^host: ([a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)+)$",
-                         host.read_text(scratch / "rustc"), re.M)
+    compiler = host.read_text(scratch / "rustc")
+    native, = re.findall(r"^host: ([a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)+)$", compiler, re.M)
     host.capture(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
                  scratch / "metadata")
     metadata = json.loads(host.read_text(scratch / "metadata"))
     host.require(host.absolute_path(metadata["target_directory"]).resolve() == target,
                  "Cargo changed the private target directory")
     directory, wanted = selection(args, metadata)
+    ready = prepared.find(os.environ.get("FGE_TEST_PROGRAMS"), host.ROOT, args.package, wanted, compiler,
+                          args.named_tests)
+    if ready:
+        (dest / "build.stdout").write_text("".join(f"prepared {path}\n" for path in ready))
+        return directory, ready, "prepared"
     command = ["cargo", "test", "--locked", "--no-run", "--target", native,
                "--message-format=json,json-render-diagnostics", "-p", args.package]
     env = os.environ.copy()
@@ -334,6 +343,7 @@ def main(argv):
     cut = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:cut])
     test_args = ([args.filter] if args.filter else []) + argv[cut + 1:]
+    args.named_tests = bool(test_args) and not test_args[0].startswith("-")
     dest = args.dest
     dest.mkdir(mode=0o700)
     for name in ("combined", "test.stdout", "test.stderr", "build.stdout", "build.stderr"):
