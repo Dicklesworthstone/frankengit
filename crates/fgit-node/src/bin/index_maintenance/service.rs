@@ -107,6 +107,13 @@ impl MaintenanceConfig {
         self.initialize
     }
 
+    /// A supervised profile initializes its progress at most once.
+    #[must_use]
+    pub(super) const fn with_initialize(mut self, initialize: bool) -> Self {
+        self.initialize = initialize;
+        self
+    }
+
     #[must_use]
     pub const fn interval(&self) -> Duration {
         self.interval
@@ -327,6 +334,32 @@ impl Error for MaintenanceError {
     }
 }
 
+impl MaintenanceError {
+    /// Whether the same configuration can work later without the operator.
+    /// Storage trouble can pass. Progress that is missing, foreign, corrupt,
+    /// not private or held by a live process cannot be repaired by waiting.
+    pub(super) fn may_pass(&self) -> bool {
+        match self {
+            Self::Open(_) | Self::Authority(_) => true,
+            Self::Progress(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Unsupported
+            ),
+            Self::Configuration(_)
+            | Self::Ready(_)
+            | Self::Controller(_)
+            | Self::Shutdown { .. }
+            | Self::Release { .. } => false,
+        }
+    }
+}
+
 pub fn increment(value: &mut u64) -> io::Result<()> {
     *value = value
         .checked_add(1)
@@ -372,6 +405,22 @@ pub fn run_service_with_ready(
     control: MaintenanceControl,
     on_ready: impl FnOnce() -> io::Result<()>,
 ) -> Result<MaintenanceReceipt, MaintenanceError> {
+    let mut receipt = MaintenanceReceipt::default();
+    run_once(node_config, config, &control, on_ready, || {}, &mut receipt)?;
+    Ok(receipt)
+}
+
+/// One run from opening the node to its confirmed shutdown. `after_pass` follows
+/// every complete pass. The receipt keeps counting across runs, and its pending
+/// references are those of the last run, also after a failure.
+pub(super) fn run_once(
+    node_config: NodeConfig,
+    config: MaintenanceConfig,
+    control: &MaintenanceControl,
+    on_ready: impl FnOnce() -> io::Result<()>,
+    mut after_pass: impl FnMut(),
+    receipt: &mut MaintenanceReceipt,
+) -> Result<(), MaintenanceError> {
     if !cfg!(unix)
         || internal_algorithm_id(IdentityDomain::Generation).code_point() != 2
         || CANONICAL_CODEC_VERSION != fgit_types::CodecVersion::new(1, 0)
@@ -439,16 +488,8 @@ pub fn run_service_with_ready(
         // healthy ownership and retain any pending recovery debt in the
         // drained receipt, without announcing readiness.
         if control.is_stop_requested() && stop.error.is_none() {
-            let receipt = MaintenanceReceipt {
-                pending: progress
-                    .state
-                    .rows
-                    .values()
-                    .filter(|row| row.pending.is_some())
-                    .count(),
-                ..MaintenanceReceipt::default()
-            };
-            return finish(node, Some(progress), Ok(receipt), true);
+            receipt.pending = pending(&progress);
+            return finish(node, Some(progress), Ok(()), true);
         }
         let error = invalid(
             stop.error
@@ -486,7 +527,6 @@ pub fn run_service_with_ready(
         search_limits: config.search_limits,
         output: ProgressOutput::Stderr,
     };
-    let mut receipt = MaintenanceReceipt::default();
     let mut session = ControllerSession::default();
     let result = (|| {
         loop {
@@ -501,11 +541,14 @@ pub fn run_service_with_ready(
                 &options,
                 &mut progress,
                 Some(control.clone()),
-                &mut receipt,
+                receipt,
                 &mut session,
             )
             .map_err(MaintenanceError::Controller)?;
             stop.observe(&options.directory);
+            if !stop.requested {
+                after_pass();
+            }
             wait(
                 &node,
                 &options.directory,
@@ -518,36 +561,39 @@ pub fn run_service_with_ready(
                 "Stop control failed after drain: {error}"
             ))));
         }
-        receipt.pending = progress
-            .state
-            .rows
-            .values()
-            .filter(|row| row.pending.is_some())
-            .count();
-        Ok(receipt)
+        Ok(())
     })();
+    receipt.pending = pending(&progress);
     finish(node, Some(progress), result, false)
 }
 
-/// Only an observed native shutdown permits progress release. Controller
-/// failures preserve the original owner/marker, matching the standalone worker.
-/// Effect-free readiness failure may release after that same explicit shutdown.
+fn pending(progress: &ProgressFile) -> usize {
+    let rows = progress.state.rows.values();
+    rows.filter(|row| row.pending.is_some()).count()
+}
+
+/// Only an observed native shutdown ends progress ownership. A controller
+/// failure keeps the marker and all progress for a matching resume, in this
+/// process or the next one. Effect-free readiness failure may release instead.
+/// Without that shutdown the lock stays held until this process ends.
 fn finish(
     node: OneNode,
     progress: Option<ProgressFile>,
-    result: Result<MaintenanceReceipt, MaintenanceError>,
+    result: Result<(), MaintenanceError>,
     release_after_error: bool,
-) -> Result<MaintenanceReceipt, MaintenanceError> {
+) -> Result<(), MaintenanceError> {
     if let Err(error) = node.shutdown() {
         return Err(MaintenanceError::Shutdown {
             error: error.to_string(),
             preceding: result.err().map(Box::new),
         });
     }
-    if (result.is_ok() || release_after_error)
-        && let Some(progress) = progress
-        && let Err(error) = progress.release()
-    {
+    let Some(progress) = progress else {
+        return result;
+    };
+    if result.is_err() && !release_after_error {
+        progress.suspend();
+    } else if let Err(error) = progress.release() {
         return Err(MaintenanceError::Release {
             error,
             preceding: result.err().map(Box::new),

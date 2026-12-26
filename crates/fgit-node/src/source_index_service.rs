@@ -1,6 +1,8 @@
 //! A service owns a bounded group of existing durable index controllers.
 //! Progress authentication and ownership complete before any child may build.
 //! Every return requests stop and releases launch gates before joining children.
+//! The service does not depend on them: a child in trouble is started again, and
+//! neither its failure nor its end stops the service or a sibling.
 
 use std::io;
 use std::sync::Arc;
@@ -10,8 +12,8 @@ use std::time::Duration;
 
 use crate::OneNode;
 use crate::index_maintenance::{
-    MaintenanceConfig, MaintenanceControl, MaintenanceGroup, MaintenanceReceipt,
-    run_service_with_ready,
+    MaintenanceConfig, MaintenanceControl, MaintenanceGroup, MaintenanceReceipt, MaintenanceStatus,
+    supervise_service,
 };
 
 /// Owned background maintenance for a locally configured service. Remote reads
@@ -25,22 +27,17 @@ pub struct SourceIndexService {
 
 struct Child {
     control: MaintenanceControl,
+    status: MaintenanceStatus,
     finished: Arc<AtomicBool>,
     join: Option<Box<dyn FnOnce()>>,
     launch: Option<SyncSender<()>>,
     outcome: Receiver<Result<MaintenanceReceipt, String>>,
 }
 
-struct Completion {
-    finished: Arc<AtomicBool>,
-    control: MaintenanceControl,
-}
+struct Completion(Arc<AtomicBool>);
 impl Drop for Completion {
     fn drop(&mut self) {
-        // An idle synchronous client need not poll its owner to stop siblings.
-        // A terminal child, including unwinding, stops the whole configured group.
-        self.control.request_stop();
-        self.finished.store(true, Ordering::Release);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -48,6 +45,8 @@ impl SourceIndexService {
     /// Authenticate and lock every configured progress owner while holding all
     /// first-attempt launch gates. A stop callback may cancel startup. No index
     /// work runs until `activate`; failed startup drains every acquired child.
+    /// Storage trouble with a progress directory does not fail startup: that
+    /// child is reported as interrupted and tries again after activation.
     /// The parent runtime must reserve room for all children and one request.
     pub fn start(
         node: &OneNode,
@@ -130,13 +129,24 @@ impl SourceIndexService {
         }
     }
 
-    /// Whether any child has returned. A child exit also stops its siblings;
-    /// callers must retire service admission and retain terminal results via `finish`.
+    /// Whether any child has returned, on request or because its native work was
+    /// not confirmed as drained. The service and the other child go on; retain
+    /// the terminal result via `finish`.
     #[must_use]
     pub fn finished(&self) -> bool {
         self.children
             .iter()
             .any(|child| child.finished.load(Ordering::Acquire))
+    }
+
+    /// Live observations of every configured profile, in profile order. They
+    /// stay readable after `finish`.
+    #[must_use]
+    pub fn status(&self) -> Vec<MaintenanceStatus> {
+        self.children
+            .iter()
+            .map(|child| child.status.clone())
+            .collect()
     }
 
     /// Request stop on the original active contexts and release unactivated gates.
@@ -227,11 +237,10 @@ impl Child {
             .with_expected_repository_incarnation(node.repository_incarnation_id());
         let child_control = control.clone();
         let gate_control = control.clone();
+        let status = MaintenanceStatus::new(config.kind());
+        let child_status = status.clone();
         let finished = Arc::new(AtomicBool::new(false));
-        let completion = Completion {
-            finished: Arc::clone(&finished),
-            control: control.clone(),
-        };
+        let completion = Completion(Arc::clone(&finished));
         let (ready_sender, ready) = mpsc::sync_channel(1);
         let (launch, launched) = mpsc::sync_channel(1);
         let (outcome_sender, outcome) = mpsc::sync_channel(1);
@@ -239,7 +248,7 @@ impl Child {
             .runtime()
             .submit_blocking(move || {
                 let _completion = completion;
-                let result = run_service_with_ready(node_config, config, child_control, || {
+                let on_ready = || {
                     ready_sender.send(()).map_err(|_| {
                         io::Error::other("index maintenance owner left before readiness")
                     })?;
@@ -250,8 +259,10 @@ impl Child {
                             "index maintenance startup owner left before readiness",
                         )),
                     }
-                })
-                .map_err(|error| error.to_string());
+                };
+                let result =
+                    supervise_service(node_config, config, child_control, child_status, on_ready)
+                        .map_err(|error| error.to_string());
                 // Bounded channels retain the terminal observation even when
                 // acceptance is busy; no callback borrows the listener thread.
                 let _ = outcome_sender.send(result);
@@ -264,6 +275,7 @@ impl Child {
             })?;
         let worker = Self {
             control,
+            status,
             finished,
             join: Some(Box::new(move || {
                 task.wait();

@@ -168,8 +168,9 @@ Both controllers must authenticate and acquire their progress ownership before
 the HTTP readiness callback runs. A launch barrier holds every controller until
 that callback succeeds. Invalid second-profile progress or a readiness-output
 failure therefore cannot start an index build in the first profile. Startup
-failure, stop and runtime failure signal all owned controllers before joining
-them, and cleanup errors remain visible alongside the original failure.
+failure and stop signal all owned controllers before joining them, and cleanup
+errors remain visible alongside the original failure. A runtime failure stays
+with its own profile; see [trouble while serving](#trouble-while-serving).
 
 The generations still publish independently. During catch-up, a required-symbol
 Initial query can refuse until both indexes match its selected source. The
@@ -197,11 +198,12 @@ retry receives a new context only after the previous owner has returned.
 One runtime-owned blocking child opens and runs each configured profile, with
 at most two maintenance children. HTTP readiness is announced only after
 repository authentication, profile/ref binding, exclusive progress ownership
-and checkpoint loading succeed for every child. A missing or foreign resume
-checkpoint, legacy unresolved attempt or existing stop marker prevents readiness;
-it cannot silently disable a requested worker. Ordinary bounded reconcile
-refusals are observations that permit a later independent pass. Fatal progress,
-controller or shutdown errors retire acceptance and are returned to the owner.
+and checkpoint loading succeed for every child, or after storage trouble has
+prevented that for a child. A missing or foreign resume checkpoint, a progress
+directory that others can read, a live second owner, a legacy unresolved attempt
+or an existing stop marker prevents readiness: waiting repairs none of them, and
+they cannot silently disable a requested worker. Ordinary bounded reconcile
+refusals are observations that permit a later independent pass.
 The runtime must have capacity for every long-lived controller plus at least
 one HTTP request lane; insufficient capacity refuses before starting workers.
 The existing blocking-pool ceiling is never increased implicitly.
@@ -213,9 +215,33 @@ as in the finite command. Clean stop may retain an unresolved original candidate
 for a later guarded recovery; it does not imply rollback. Service observations
 use stderr so they do not corrupt the HTTP command's stdout receipt.
 
+### Trouble while serving
+
+An index is derived state. Clones, fetches, pushes and reads without an index do
+not need it, so trouble with its maintenance never ends the service:
+
+- When a run fails, for example because its progress file cannot be written on a
+  full disk, the node of that run shuts down and the progress keeps its last
+  saved state. The next run starts one interval later. The pause doubles with
+  every further failure, up to 60 seconds or the interval, whichever is longer.
+- The other profile and all requests go on. A query of the index that stays
+  behind is refused as stale, as always. Its `detail` then says that maintenance
+  is interrupted.
+- The first complete pass ends the interruption. No restart is needed.
+- The operator sees one line on stderr for each new cause and one for the
+  recovery. [Two metrics](METRICS.md#metric-families) show the state of each index.
+- If a native node does not confirm its shutdown, its progress stays locked until
+  the process ends. That profile is not maintained again before a restart; the
+  service goes on.
+
+A stop file in a progress directory ends the maintenance of that profile only.
+A restart of the service then refuses until the operator has removed the file.
+
 Embedded callers can use `fgit_node::index_maintenance::MaintenanceConfig::try_new`,
 optionally select a tighter ceiling with `with_attempt_timeout`, and run
-`run_service_with_ready` on their own runtime-owned blocking lane.
+`run_service_with_ready` on their own runtime-owned blocking lane. It returns the
+first failure. `supervise_service` adds the restarts described above and reports
+through a `MaintenanceStatus`.
 `MaintenanceControl::request_stop` is irreversible and cooperative; the owner
 must still join the service result. The callback acknowledges startup before
 any index attempt. It must not wait for this same lane to perform work.
@@ -243,17 +269,17 @@ independent of remote tool permissions; read calls never create or renew them.
 The shared `fgit_node::SourceIndexService` owns the existing durable controllers
 for HTTP and MCP. `start` authenticates all configured progress owners and keeps
 their launch gates closed; `activate` releases them after service readiness;
-`finished` observes a terminal child; `finish` stops and joins the complete group
-and returns its maintenance receipts before parent-node shutdown.
+`status` shows whether each profile is maintained; `finished` observes a terminal
+child; `finish` stops and joins the complete group and returns its maintenance
+receipts before parent-node shutdown.
 The parent runtime reserves room for the children and at least one request lane.
 This owner adds no index publication, checkpoint, recovery or scheduling protocol.
 
 MCP activation follows successful initialization-response output and flush.
 Initial EOF or output failure cannot start indexing. Subsequent EOF, framing or
 output failure, and message exhaustion drain original active attempts before
-node shutdown. A terminal controller requests sibling cancellation even while
-stdin is idle; the synchronous protocol observes the failure at its next I/O
-boundary. Native cancellation still polls each original future through its
+node shutdown. A controller that fails or ends stops neither its sibling nor the
+session. Native cancellation still polls each original future through its
 terminal result, preserving pending candidates and checkpoint floors.
 
 ## Candidate recording BEFORE publication
@@ -262,7 +288,7 @@ Lexical maintenance calls `reconcile_source_index_with_metadata_local_in`, which
 one write-ahead barrier through both native build and refresh. After complete
 verified preparation, and BEFORE any successor index put or root write, the
 barrier durably records the ORIGINAL candidate. A failed barrier prevents those
-native effects and stops the worker, preserving the lock and suspect files.
+native effects and ends this run, preserving the last saved checkpoint.
 The existing explicit build/refresh/query APIs and HTTP permissions are unchanged.
 
 The progress codec is `frankengit-index-worker-v2`. It retains the same namespace,
@@ -290,8 +316,9 @@ Before native work, the worker saves Preparing. Within the native barrier it
 replaces that marker with Pending and synchronizes the replacement file and its
 directory before returning success. Only then can native staging/publication
 begin. After confirmed publication or a no-op, it saves the verified checkpoint
-before emitting the JSON acknowledgement. A failed save is fatal, not a normal
-refusal permitting further work. Output/shutdown failures never imply rollback.
+before emitting the JSON acknowledgement. A failed save ends the run and is not a
+normal refusal permitting further work. The next run starts from the last saved
+checkpoint. Output/shutdown failures never imply rollback.
 
 A returned definitive failed-precondition/CAS result can clear this invocation's
 matching candidate, preserving its floor. Other publication failures keep the
@@ -313,9 +340,17 @@ operator intervention; this change does not promise all-crash automatic recovery
 repository authority. A matching crash marker can be resumed only after the
 kernel grants exclusive ownership of the original anchor. Legacy, foreign or
 corrupt markers still require inspection. The anchor is never unlinked, stolen
-or expired, and a controller error retains its locked descriptor until process
-termination. Normal release removes only the run marker after native shutdown.
-Leftover checkpoint replacement files are never silently overwritten. Preparing
+or expired. After a controller error and a confirmed native shutdown the lock is
+closed and the run marker stays, as after a process death; without that shutdown
+the locked descriptor stays until process termination. Normal release removes
+only the run marker after native shutdown.
+
+A save writes `checkpoint.next` and renames it over `checkpoint`. It reports
+success only after the rename, so a `checkpoint.next` that is still there belongs
+to a save that failed or was cut off, and nothing was published on the strength
+of it. The next owner discards it, with a line on stderr, once it holds the lock
+and has authenticated `checkpoint`. It touches nothing if `checkpoint` is foreign
+or corrupt, or if the leftover is not a small private regular file. Preparing
 semantics do not authorize deleting a live owner's marker or resetting a floor.
 The directory is trusted operator state, not a hostile same-user filesystem
 sandbox. Live HTTP maintenance uses the same durable backend and recovery path
@@ -344,8 +379,8 @@ Output is bounded JSON per result, with raw reference hex and available source/
 index identities. `preparation_recovered` is not itself an index-freshness claim.
 The finite command yields nonzero exit status on refusal, unresolved candidate,
 controller or shutdown failure. The continuous service instead retains ordinary
-refusals for the next bounded pass and returns fatal lifecycle failures to the
-HTTP owner. Holding a checkpoint does not pin source/index payloads against GC.
+refusals for the next bounded pass and starts a failed run again.
+Holding a checkpoint does not pin source/index payloads against GC.
 
 ## Verification
 

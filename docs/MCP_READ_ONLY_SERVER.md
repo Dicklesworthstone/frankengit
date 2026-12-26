@@ -177,9 +177,10 @@ publish independently, and a required-symbol query can refuse while they catch
 up. Once current, unchanged-source observations do not create new generations.
 
 EOF, framing/output failure and the message limit request stop and join every
-controller before the parent node shuts down. A terminal controller signals its
-siblings through their existing cancellation path. Blocking stdio reports that
-failure at its next input/output boundary; an idle stdin read is not interrupted.
+controller before the parent node shuts down. A controller that fails or ends does
+not end the session: tools that need no index keep working, and the server
+[tries again by itself](SOURCE_INDEX_WORKER.md#trouble-while-serving). A refusal of
+an index that stays behind then carries a `detail` that says so.
 An interrupted or failed response does not prove rollback of a submitted mutation
 or index candidate. The runtime must have capacity for the maintenance children
 and one request lane; insufficient capacity refuses before worker startup.

@@ -214,21 +214,146 @@ fn unknown_crash_and_pending_candidate_survive_file_reopen_without_reset() {
 }
 #[test]
 #[cfg(unix)]
-fn missing_resume_symlinks_and_interrupted_replacement_fail_without_overwrite() {
+fn missing_resume_and_a_symlinked_checkpoint_fail_without_overwrite() {
     use std::os::unix::fs::symlink;
     let scratch = Scratch::new();
     assert!(ProgressFile::open(&scratch.0, false, state()).is_err());
     let file = ProgressFile::open(&scratch.0, true, state()).unwrap();
     file.release().unwrap();
     let original = fs::read(scratch.0.join("checkpoint")).unwrap();
-    fs::write(scratch.0.join("checkpoint.next"), b"interrupted").unwrap();
-    assert!(ProgressFile::open(&scratch.0, false, state()).is_err());
-    assert_eq!(fs::read(scratch.0.join("checkpoint")).unwrap(), original);
-    fs::remove_file(scratch.0.join("checkpoint.next")).unwrap();
     fs::rename(scratch.0.join("checkpoint"), scratch.0.join("target")).unwrap();
     symlink("target", scratch.0.join("checkpoint")).unwrap();
     assert!(ProgressFile::open(&scratch.0, false, state()).is_err());
     assert_eq!(fs::read(scratch.0.join("target")).unwrap(), original);
+}
+
+/// The creation mode of a real save, which a plain `fs::write` lacks.
+#[cfg(unix)]
+fn private_write(path: &Path, bytes: &[u8]) {
+    private_new(path).unwrap().write_all(bytes).unwrap();
+}
+
+/// Progress with one armed candidate, as a failed run leaves it.
+#[cfg(unix)]
+fn suspended_with_candidate(scratch: &Scratch) -> Vec<u8> {
+    let mut file = ProgressFile::open(&scratch.0, true, state()).unwrap();
+    file.state.begin_preparation(REF).unwrap();
+    file.arm(REF, [6; 32]).unwrap();
+    file.suspend();
+    assert!(scratch.0.join("run.lock").is_file());
+    fs::read(scratch.0.join("checkpoint")).unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn a_save_that_was_cut_off_is_discarded_and_the_recorded_candidate_is_kept() {
+    let mut later = state();
+    later.begin_preparation(REF).unwrap();
+    let later = later.encode().unwrap();
+    for leftover in [&b""[..], &later[..later.len() / 2], &later[..]] {
+        let scratch = Scratch::new();
+        let original = suspended_with_candidate(&scratch);
+        let next = scratch.0.join("checkpoint.next");
+        private_write(&next, leftover);
+        let file = ProgressFile::open(&scratch.0, false, state()).unwrap();
+        assert!(!next.exists());
+        assert_eq!(fs::read(scratch.0.join("checkpoint")).unwrap(), original);
+        assert_eq!(file.state.rows[REF].pending, Some([6; 32]));
+        file.save().unwrap(); // The name is free again for the next save.
+        file.release().unwrap();
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_leftover_that_no_save_can_have_written_stays_refused_and_untouched() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let places: [(&str, fn(&Path, &Path)); 5] = [
+        ("symlink", |next, target| symlink(target, next).unwrap()),
+        ("second link", |next, target| {
+            fs::hard_link(target, next).unwrap();
+        }),
+        ("readable by others", |next, _| {
+            private_write(next, b"content");
+            fs::set_permissions(next, fs::Permissions::from_mode(0o644)).unwrap();
+        }),
+        ("directory", |next, _| fs::create_dir(next).unwrap()),
+        ("too large", |next, _| {
+            private_write(next, &vec![b'x'; MAX_STATE_BYTES + 1]);
+        }),
+    ];
+    for (name, place) in places {
+        let scratch = Scratch::new();
+        let original = suspended_with_candidate(&scratch);
+        let next = scratch.0.join("checkpoint.next");
+        let target = scratch.0.join("target");
+        private_write(&target, b"content");
+        place(&next, &target);
+        let before = fs::symlink_metadata(&next).unwrap();
+        let error = ProgressFile::open(&scratch.0, false, state())
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("checkpoint.next"),
+            "{name}: {error}"
+        );
+        let after = fs::symlink_metadata(&next).unwrap();
+        assert_eq!(after.file_type(), before.file_type(), "{name}");
+        assert_eq!(after.len(), before.len(), "{name}");
+        assert_eq!(
+            after.modified().unwrap(),
+            before.modified().unwrap(),
+            "{name}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"content", "{name}");
+        assert_eq!(fs::read(scratch.0.join("checkpoint")).unwrap(), original);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_leftover_beside_untrusted_progress_is_never_discarded() {
+    let foreign = State::new("another owner".into(), &[REF.to_vec()]).unwrap();
+    for (corrupt, expected) in [(true, state()), (false, foreign)] {
+        let scratch = Scratch::new();
+        let mut checkpoint = suspended_with_candidate(&scratch);
+        if corrupt {
+            checkpoint.pop();
+            fs::write(scratch.0.join("checkpoint"), &checkpoint).unwrap();
+        }
+        let next = scratch.0.join("checkpoint.next");
+        private_write(&next, b"cut off");
+        assert!(ProgressFile::open(&scratch.0, false, expected).is_err());
+        assert_eq!(fs::read(&next).unwrap(), b"cut off");
+        assert_eq!(fs::read(scratch.0.join("checkpoint")).unwrap(), checkpoint);
+        assert!(scratch.0.join("run.lock").is_file());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn an_initialization_can_be_repeated_until_its_checkpoint_exists() {
+    let scratch = Scratch::new();
+    let checkpoint = scratch.0.join("checkpoint");
+    // Cut off while the run marker was written.
+    private_write(&scratch.0.join("run.lock.next"), b"frankengit-index-ow");
+    let file = ProgressFile::open(&scratch.0, true, state()).unwrap();
+    assert!(!scratch.0.join("run.lock.next").exists());
+    file.suspend();
+    // Cut off while the first checkpoint was written.
+    fs::rename(&checkpoint, scratch.0.join("checkpoint.next")).unwrap();
+    let error = ProgressFile::open(&scratch.0, false, state())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(scratch.0.join("checkpoint.next").exists());
+    let file = ProgressFile::open(&scratch.0, true, state()).unwrap();
+    file.suspend();
+    // From here on it is progress, which `init` never replaces.
+    let original = fs::read(&checkpoint).unwrap();
+    let error = ProgressFile::open(&scratch.0, true, state()).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&checkpoint).unwrap(), original);
 }
 
 #[test]

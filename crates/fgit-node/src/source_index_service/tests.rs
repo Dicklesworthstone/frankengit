@@ -14,7 +14,7 @@ fn configured_capacity_keeps_one_request_lane_and_refuses_overflow() {
 mod native {
     use super::*;
     use crate::NodeConfig;
-    use crate::index_maintenance::IndexKind;
+    use crate::index_maintenance::{IndexKind, MaintenanceState};
     use fgit_types::{GitHashAlgorithm, HeadGeneration, RefName, RepositoryId, TenantId};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -172,7 +172,7 @@ mod native {
     }
 
     #[test]
-    fn a_finished_child_stops_and_releases_siblings_without_owner_polling() {
+    fn a_stopped_child_releases_its_progress_and_leaves_its_sibling_running() {
         let fixture = Fixture::new(GitHashAlgorithm::Sha256);
         let mut owner = SourceIndexService::start(fixture.node(), fixture.group(true), None)
             .unwrap()
@@ -180,19 +180,18 @@ mod native {
         owner.activate().unwrap();
         fs::write(fixture.root.join("lexical/stop"), b"").unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
-        // Deliberately never call owner.finished/request_stop during the wait.
-        // The child's completion must cancel its sibling even with idle stdio.
-        while ["lexical", "symbols"]
-            .iter()
-            .any(|name| fixture.root.join(name).join("run.lock").exists())
-        {
-            assert!(
-                Instant::now() < deadline,
-                "a sibling retained progress after group stop"
-            );
+        let [lexical, symbols] = <[_; 2]>::try_from(owner.status()).unwrap();
+        while lexical.state() != MaintenanceState::Stopped {
+            assert!(Instant::now() < deadline, "the stop file had no effect");
             fixture.node().runtime().wait_for(Duration::from_millis(10));
         }
-        assert_eq!(owner.finish().unwrap().len(), 2);
+        assert!(!fixture.root.join("lexical/run.lock").exists());
+        assert!(fixture.root.join("symbols/run.lock").exists());
+        assert_eq!(symbols.state(), MaintenanceState::Running);
+        let receipts = owner.finish().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(!fixture.root.join("symbols/run.lock").exists());
+        assert_eq!(symbols.state(), MaintenanceState::Stopped);
     }
 
     #[test]

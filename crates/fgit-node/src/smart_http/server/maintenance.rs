@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{Controllers, NodeSmartHttpRefusal, io_error, lifetime::Acceptance};
-use crate::index_maintenance::{MaintenanceGroup, MaintenanceReceipt};
+use crate::index_maintenance::{MaintenanceGroup, MaintenanceReceipt, MaintenanceStatus};
 use crate::{GitDaemonServerLimits, GitDaemonServerReceipt, OneNode, SourceIndexService};
 
 pub(super) use crate::source_index_service::startup_stop;
@@ -22,8 +22,8 @@ impl Worker {
             .map(|worker| worker.map(Self))
             .map_err(|error| io_error("start HTTP source index maintenance", error))
     }
-    pub(super) fn finished(&self) -> bool {
-        self.0.finished()
+    pub(super) fn status(&self) -> Vec<MaintenanceStatus> {
+        self.0.status()
     }
     pub(super) fn request_stop(&mut self) {
         self.0.request_stop();
@@ -46,8 +46,9 @@ impl OneNode {
     ///
     /// The readiness callback runs on the accepting thread only after exclusive
     /// progress ownership and repository authentication succeed. It must not
-    /// block or panic. A controller failure retires acceptance and drains every
-    /// child; ordinary bounded reconcile refusals stay in the retry loop.
+    /// block or panic. After readiness no controller failure ends acceptance:
+    /// a controller in trouble, for instance with a full disk, is started again
+    /// until it works. Metrics and refused index queries report it meanwhile.
     /// This enables source reads under the existing credential grant. It never
     /// grants remote index maintenance or changes repository authority.
     pub fn serve_repository_http_with_index_maintenance_bounded(

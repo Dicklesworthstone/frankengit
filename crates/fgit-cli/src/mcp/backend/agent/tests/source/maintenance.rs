@@ -3,7 +3,9 @@
 #![cfg(unix)]
 use super::*;
 use crate::mcp::protocol;
-use fgit_node::index_maintenance::{IndexKind, MaintenanceConfig, MaintenanceGroup};
+use fgit_node::index_maintenance::{
+    IndexKind, MaintenanceConfig, MaintenanceGroup, MaintenanceState,
+};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -302,7 +304,7 @@ fn initial_eof_and_output_faults_drain_both_owners_without_building_indexes() {
 }
 
 #[test]
-fn owner_failure_retires_agent_dispatch_and_maintenance_does_not_grant_source_scope() {
+fn an_ended_index_leaves_the_session_working_and_maintenance_does_not_grant_source_scope() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha1, false);
     let mut options = fixture.options.clone();
     options.agent_token_file = fixture.fixture.replacement(0x42).agent_token_file;
@@ -315,34 +317,21 @@ fn owner_failure_retires_agent_dispatch_and_maintenance_does_not_grant_source_sc
     );
     fs::write(fixture.fixture.root.join("lexical/stop"), b"").unwrap();
     let until = Instant::now() + Duration::from_secs(15);
-    while ["lexical", "symbols"]
-        .iter()
-        .any(|name| fixture.fixture.root.join(name).join("run.lock").exists())
-    {
-        assert!(Instant::now() < until, "group failed to stop");
+    while !backend.maintenance.as_ref().unwrap().finished() {
+        assert!(Instant::now() < until, "the lexical child failed to stop");
         backend.node.runtime().wait_for(Duration::from_millis(10));
     }
-    while !backend.maintenance.as_ref().unwrap().finished() {
-        assert!(
-            Instant::now() < until,
-            "group release did not reach terminal observation"
-        );
-        backend.node.runtime().wait_for(Duration::from_millis(1));
-    }
+    let status = backend.maintenance.as_ref().unwrap().status();
+    assert_eq!(status[0].state(), MaintenanceState::Stopped);
+    assert_eq!(status[1].state(), MaintenanceState::Running);
+    assert!(!fixture.fixture.root.join("lexical/run.lock").exists());
+    assert!(fixture.fixture.root.join("symbols/run.lock").exists());
+    // The next call is still answered under its own grant, and so is a session.
     assert_eq!(
         backend.call(CONTEXT, &required_context()).unwrap_err().code,
-        "index_maintenance_stopped"
+        "agent_operation_not_granted"
     );
-    assert!(
-        protocol::serve(
-            &mut Cursor::new(format!("{INIT}\n")),
-            &mut Vec::new(),
-            &mut backend,
-            2
-        )
-        .unwrap_err()
-        .contains("background service stopped")
-    );
+    start(&mut backend);
     backend.close().unwrap();
     assert_released(&fixture);
 }

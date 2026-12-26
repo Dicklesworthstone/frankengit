@@ -8,7 +8,6 @@ const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"p
 #[derive(Default)]
 struct State {
     flushed: Cell<bool>,
-    stopped: Cell<bool>,
 }
 struct Backend {
     state: Rc<State>,
@@ -20,13 +19,6 @@ impl ReadTools for Backend {
         assert!(self.state.flushed.get());
         self.ready += 1;
         Ok(())
-    }
-    fn service_checkpoint(&self) -> Result<(), &'static str> {
-        if self.state.stopped.get() {
-            Err("stopped")
-        } else {
-            Ok(())
-        }
     }
     fn tools(&self) -> Vec<Tool> {
         vec![Tool {
@@ -138,37 +130,4 @@ fn initial_eof_and_failed_write_or_flush_never_release_the_launch_barrier() {
     )
     .unwrap();
     assert_eq!(backend.ready, 0);
-}
-struct StopsWhileReading {
-    bytes: Cursor<Vec<u8>>,
-    state: Rc<State>,
-}
-impl io::Read for StopsWhileReading {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        io::Read::read(&mut self.bytes, bytes)
-    }
-}
-impl BufRead for StopsWhileReading {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.state.stopped.set(true);
-        self.bytes.fill_buf()
-    }
-    fn consume(&mut self, amount: usize) {
-        self.bytes.consume(amount);
-    }
-}
-#[test]
-fn controller_failure_while_blocked_on_input_precedes_parsing_and_dispatch() {
-    let (mut backend, mut output) = pair();
-    let mut input = StopsWhileReading {
-        bytes: Cursor::new(format!("{INIT}\n").into_bytes()),
-        state: backend.state.clone(),
-    };
-    assert!(
-        serve(&mut input, &mut output, &mut backend, 2)
-            .unwrap_err()
-            .contains("background service stopped")
-    );
-    assert_eq!(backend.ready, 0);
-    assert!(output.bytes.is_empty());
 }

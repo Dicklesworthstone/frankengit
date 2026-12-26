@@ -89,10 +89,18 @@ fn child_owner() {
         )
         .unwrap();
     file.state.begin_preparation(REF).unwrap();
-    if std::env::var("FGIT_PROGRESS_OWNER_TEST_PHASE").unwrap() == "pending" {
-        file.arm(REF, [8; 32]).unwrap();
-    } else {
+    let phase = std::env::var("FGIT_PROGRESS_OWNER_TEST_PHASE").unwrap();
+    if phase == "preparing" {
         file.save().unwrap();
+    } else {
+        file.arm(REF, [8; 32]).unwrap();
+    }
+    if phase == "saving" {
+        // Inside `save`: the new file exists, its rename has not happened.
+        let bytes = file.state.encode().unwrap();
+        private_new(&directory.join("checkpoint.next"))
+            .and_then(|mut next| next.write_all(&bytes[..bytes.len() / 2]))
+            .unwrap();
     }
     fs::write(directory.join("ready"), b"durable").unwrap();
     // Deliberately remain alive with progress owned until the parent kills us.
@@ -143,28 +151,27 @@ fn process_death_allows_exclusive_resume_without_losing_floor_or_pending_candida
 }
 
 #[test]
-fn crashed_owner_does_not_authorize_wrong_scope_or_discard_an_interrupted_replacement() {
+fn a_save_cut_off_by_process_death_is_resumed_only_by_the_matching_owner() {
     let scratch = Scratch::new();
-    let mut child = Process::start(&scratch.0, "pending");
+    let mut child = Process::start(&scratch.0, "saving");
+    let read = |name: &str| fs::read(scratch.0.join(name)).unwrap();
+    let names = ["checkpoint", "run.lock", "checkpoint.next"];
+    let original = names.map(read);
+    // The save of a live owner is not a leftover.
+    let live = ProgressFile::open(&scratch.0, false, state())
+        .err()
+        .unwrap();
+    assert_eq!(live.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(names.map(read), original);
     child.kill();
-    let original = fs::read(scratch.0.join("checkpoint")).unwrap();
-    let marker = fs::read(scratch.0.join("run.lock")).unwrap();
     let foreign = State::new("different owner".into(), &[REF.to_vec()]).unwrap();
     assert!(ProgressFile::open(&scratch.0, false, foreign).is_err());
-    fs::write(scratch.0.join("checkpoint.next"), b"interrupted").unwrap();
-    assert!(ProgressFile::open(&scratch.0, false, state()).is_err());
-    assert_eq!(
-        fs::read(scratch.0.join("checkpoint.next")).unwrap(),
-        b"interrupted"
-    );
-    assert_eq!(fs::read(scratch.0.join("checkpoint")).unwrap(), original);
-    assert_eq!(fs::read(scratch.0.join("run.lock")).unwrap(), marker);
-    // Remove only our known injected test artifact, never an operator recovery rule.
-    fs::remove_file(scratch.0.join("checkpoint.next")).unwrap();
-    ProgressFile::open(&scratch.0, false, state())
-        .unwrap()
-        .release()
-        .unwrap();
+    assert_eq!(names.map(read), original);
+    let file = ProgressFile::open(&scratch.0, false, state()).unwrap();
+    assert!(!scratch.0.join("checkpoint.next").exists());
+    assert_eq!(read("checkpoint"), original[0]);
+    assert_eq!(file.state.rows[REF].pending, Some([8; 32]));
+    file.release().unwrap();
 }
 
 #[test]
@@ -257,7 +264,8 @@ fn a_transient_anchor_holder_inside_the_grace_does_not_refuse_the_next_owner() {
     // A second open description of the same anchor stands in for the copy a
     // child forked by a sibling thread holds until it execs.
     let holder = fs::File::open(scratch.0.join("owner.lock")).unwrap();
-    holder.try_lock().unwrap();
+    // Waits, because a child of another test may still hold such a copy.
+    holder.lock().unwrap();
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
         drop(holder);

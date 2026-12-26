@@ -132,10 +132,10 @@ ceiling, and preserves its own pending publication recovery
 across restarts. --index-attempt-timeout-secs only narrows inherited budgets.
 The interval is a polling delay, not a catch-up deadline. Readiness follows
 authentication and exclusive progress ownership for every configured profile;
-no index attempt starts before readiness succeeds. A controller failure drains
-the HTTP service. Stopping the listener also cancels and drains maintenance
-before node shutdown. Index work does not run inside requests and does not
-publish repository state.
+no index attempt starts before readiness succeeds. Later index trouble never
+ends the HTTP service: the worker reports it on stderr, waits and tries again.
+Stopping the listener also cancels and drains maintenance before node shutdown.
+Index work does not run inside requests and does not publish repository state.
 
 On Linux, the optional workflow service runs selected committed scripts as a
 native sibling of the HTTP listener. It requires --credentials-file, --continuous,

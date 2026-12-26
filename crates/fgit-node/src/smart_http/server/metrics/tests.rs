@@ -128,6 +128,34 @@ fn prometheus_encoder_escapes_help_and_labels_and_formats_micros_without_floats(
 }
 
 #[test]
+fn index_maintenance_series_exist_only_where_maintenance_is_configured() {
+    use crate::index_maintenance::IndexKind;
+    let metrics = MetricsRegistry::new();
+    assert!(
+        !metrics
+            .render_prometheus(0, 0)
+            .contains("index_maintenance")
+    );
+    assert_eq!(metrics.index_maintenance_notice("source_index_stale"), None);
+    metrics.observe_index_maintenance(
+        [IndexKind::Lexical, IndexKind::Symbols]
+            .map(MaintenanceStatus::new)
+            .to_vec(),
+    );
+    let rendered = metrics.render_prometheus(0, 0);
+    for sample in [
+        "# TYPE frankengit_index_maintenance_running gauge\n",
+        "frankengit_index_maintenance_running{index=\"lexical\"} 1\n",
+        "frankengit_index_maintenance_running{index=\"symbols\"} 1\n",
+        "# TYPE frankengit_index_maintenance_interruptions_total counter\n",
+        "frankengit_index_maintenance_interruptions_total{index=\"symbols\"} 0\n",
+    ] {
+        assert!(rendered.contains(sample), "{sample}: {rendered}");
+    }
+    assert_eq!(metrics.index_maintenance_notice("source_index_stale"), None);
+}
+
+#[test]
 fn closed_label_enumerations_and_exhaustive_status_to_refusal_cause_mapping() {
     assert_eq!(ServiceClass::ALL.len(), 10);
     assert_eq!(RequestOutcome::ALL.len(), 2);

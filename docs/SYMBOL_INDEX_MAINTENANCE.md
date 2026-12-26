@@ -72,8 +72,9 @@ not-in-selected-history observations stay pending and do not trigger a rebuild.
 Recovery and new preparation are separate attempts. Ambiguity and cancellation
 never prove rollback. Only a definite failed-precondition/CAS result from that
 same invocation permits clearing its matching recorded candidate. A checkpoint
-write failure or unexpected post-barrier error retains ownership until explicit
-shutdown/release or process termination; it never authorizes clearing progress.
+write failure or unexpected post-barrier error ends the run. It keeps the last
+saved progress and the run marker, and never authorizes clearing progress. Inside
+a service the next run [follows by itself](SOURCE_INDEX_WORKER.md#trouble-while-serving).
 
 ## Exclusive restart after process death
 
@@ -100,10 +101,14 @@ to clear a busy worker; it is a stable lock inode, not a disposable stale marker
 The implementation checks file identities before checkpoint publication/release
 and refuses observed symlinks, hardlinks, nonprivate files or replaced anchors.
 
+An interrupted `checkpoint.next` replacement needs no inspection: `resume`
+discards it after it owns the directory and has authenticated `checkpoint`.
+`init` repeats an initialization that was cut off before its first checkpoint.
+
 This does not turn arbitrary legacy locks into restart permission. Empty old
-sentinels, malformed/foreign markers, missing resume checkpoints, unknown legacy
-`running` phases and interrupted `checkpoint.next` replacements still require
-inspection. A failed wrong-profile/corrupt-checkpoint open preserves an inherited
+sentinels, malformed/foreign markers, missing resume checkpoints and unknown
+legacy `running` phases still require inspection.
+A failed wrong-profile/corrupt-checkpoint open preserves an inherited
 crash marker and all checkpoint bytes. Cleanly released v1/v2 checkpoints retain
 their exact codec and lexical/symbol namespace bindings; no migration or floor
 reset is performed. Local progress resides in a trusted operator-owned 0700

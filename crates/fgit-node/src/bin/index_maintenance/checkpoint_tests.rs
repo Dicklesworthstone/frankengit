@@ -204,9 +204,34 @@ fn failed_durable_barrier_does_not_permit_effects_or_overwrite_interrupted_repla
         fs::read(scratch.0.join("checkpoint.next")).unwrap(),
         b"interrupted"
     );
-    drop(file); // Fatal progress failure deliberately retains ownership.
+    drop(file); // Without a confirmed native shutdown the lock stays held.
     assert!(scratch.0.join("run.lock").exists());
     assert!(ProgressFile::open(&scratch.0, false, state()).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_failed_save_can_be_resumed_after_a_confirmed_shutdown() {
+    let scratch = Scratch::new();
+    let mut file = ProgressFile::open(&scratch.0, true, floor()).unwrap();
+    file.state.begin_preparation(REF).unwrap();
+    file.save().unwrap();
+    let preparing = fs::read(scratch.0.join("checkpoint")).unwrap();
+    // Stands in for any failing write, also when the test runs as root.
+    let next = scratch.0.join("checkpoint.next");
+    fs::create_dir(&next).unwrap();
+    let error = file.arm(REF, [8; 32]).unwrap_err();
+    assert!(error.to_string().contains("checkpoint.next"), "{error}");
+    file.suspend();
+    fs::remove_dir(&next).unwrap();
+    // The candidate was never recorded, so nothing can have been published.
+    let mut file = ProgressFile::open(&scratch.0, false, state()).unwrap();
+    assert_eq!(fs::read(scratch.0.join("checkpoint")).unwrap(), preparing);
+    file.state.abandon_preparation(REF).unwrap();
+    file.state.begin_preparation(REF).unwrap();
+    file.arm(REF, [9; 32]).unwrap();
+    assert_eq!(file.state.rows[REF].pending, Some([9; 32]));
+    file.release().unwrap();
 }
 
 #[test]

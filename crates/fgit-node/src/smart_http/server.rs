@@ -972,6 +972,9 @@ fn serve_smart_http_profiles_on_runtime(
         },
         _ => (None, false),
     };
+    if let Some(worker) = &maintenance {
+        metrics_registry.observe_index_maintenance(worker.status());
+    }
     #[cfg(target_os = "linux")]
     let on_workflow_drained = controllers.on_workflow_drained;
     #[cfg(target_os = "linux")]
@@ -1107,16 +1110,6 @@ fn serve_smart_http_profiles_on_runtime(
         }
         sweep_retired_profiles(&mut retired_profiles);
         // Check lifetime control even while all connection slots are full.
-        if maintenance
-            .as_ref()
-            .is_some_and(maintenance::Worker::finished)
-        {
-            failure = Some(io_error(
-                "supervise source index maintenance",
-                io::Error::other("index maintenance stopped while HTTP acceptance was active"),
-            ));
-            break;
-        }
         #[cfg(target_os = "linux")]
         if workflow.as_ref().is_some_and(workflow::Worker::finished) {
             failure = Some(io_error(
@@ -3556,8 +3549,13 @@ fn serve_connection_with_ingress(
                     recovery_error.unwrap_or_else(|| outcomes::ApiError::from_status(status));
                 let _ = error.send(&mut writer, version);
             } else if native {
-                let error = api_error
+                let mut error = api_error
                     .unwrap_or_else(|| issues::ApiError::from_status(status, native_mutation));
+                if let Some(notice) =
+                    metrics_ref.and_then(|metrics| metrics.index_maintenance_notice(error.code))
+                {
+                    error = error.with_detail(notice);
+                }
                 if default_branch_api {
                     let _ = error.send_named_for_context(
                         &mut writer,

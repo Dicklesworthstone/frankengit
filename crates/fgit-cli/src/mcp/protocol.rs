@@ -80,10 +80,6 @@ pub trait ReadTools {
     fn service_ready(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
-    /// Observe owned-service failure at each synchronous transport boundary.
-    fn service_checkpoint(&self) -> Result<(), &'static str> {
-        Ok(())
-    }
     fn tools(&self) -> Vec<Tool>;
     fn call(&mut self, name: &str, arguments: &Object) -> Result<Value, ToolError>;
     fn is_mutation(&self, _name: &str) -> bool {
@@ -472,9 +468,7 @@ pub fn serve(
     }
     let mut server = Server::new(backend).map_err(str::to_owned)?;
     for _ in 0..max_messages {
-        backend.service_checkpoint().map_err(|_| "MCP background service stopped; session closed; prior mutations may have committed")?;
         let message = read_message(reader).map_err(|_| "MCP input failed or exceeded its framing bound; prior mutations may have committed")?;
-        backend.service_checkpoint().map_err(|_| "MCP background service stopped; session closed; prior mutations may have committed")?;
         let Some(message) = message else {
             return Ok(());
         };

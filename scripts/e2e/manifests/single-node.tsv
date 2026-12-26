@@ -116,6 +116,7 @@ suites-node-time_travel	frankengit-fg038-time-travel-0hb.1	single-node	scripts/e
 suites-obligations-quiescence	frankengit-fg012b-quiescence-oracle-jp5	single-node	scripts/e2e/suites/obligations/quiescence.sh	linux	optional	mechanism	pass
 suites-obligations-runtime_evidence	frankengit-fg011b-runtime-evidence-ng0l	g1	scripts/e2e/suites/obligations/runtime_evidence.sh	any	required	mechanism	pass
 suites-operator-hosted_topology	frankengit-epic-zy8q.44	single-node	scripts/e2e/suites/operator/hosted_topology.sh	linux	optional	mechanism	pass
+suites-operator-index_maintenance_outage	frankengit-90qpo	single-node	scripts/e2e/suites/operator/index_maintenance_outage.sh	linux	optional	fault	pass
 suites-operator-interrupted_issue_backup_recovery	frankengit-arji	single-node	scripts/e2e/suites/operator/interrupted_issue_backup_recovery.sh	linux	optional	mechanism	pass
 suites-pack-atp_delta_campaign	frankengit-fg016c-pack-differential-md7	single-node	scripts/e2e/suites/pack/atp_delta_campaign.sh	linux	optional	mechanism	pass
 suites-pack-materializers_equivalence	frankengit-fg016c-pack-differential-md7	single-node	scripts/e2e/suites/pack/materializers_equivalence.sh	linux	optional	mechanism	pass

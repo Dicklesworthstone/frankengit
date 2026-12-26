@@ -354,7 +354,9 @@ pub(super) fn classify_symbol_failure(
 }
 
 impl IndexKind {
-    pub(super) const fn name(self) -> &'static str {
+    /// Stable name in progress output and metric labels.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Lexical => "lexical",
             Self::Symbols => "symbols",

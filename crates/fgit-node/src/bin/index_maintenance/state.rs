@@ -16,6 +16,9 @@ const MAGIC_V3: &str = "frankengit-index-worker-v3";
 const MAGIC: &str = "frankengit-index-worker-v2";
 const LEGACY_MAGIC: &str = "frankengit-index-worker-v1";
 const MAX_REFUSAL_CLASS_BYTES: usize = 64;
+pub const CHECKPOINT: &str = "checkpoint";
+/// The next checkpoint while it is being written.
+const UNFINISHED: &str = "checkpoint.next";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CodecVersion {
@@ -507,7 +510,8 @@ impl State {
 /// Exclusive operator progress ownership, not a lock on Git refs or authority.
 /// Process-owned locking permits restart after process death, without changing
 /// any pending candidate or checkpoint. Drop never releases a live owner; normal
-/// release follows explicit native-node shutdown. Legacy sentinels stay blocked.
+/// release and suspension follow explicit native-node shutdown. Legacy sentinels
+/// stay blocked.
 pub struct ProgressFile {
     directory: PathBuf,
     owner: ownership::Owner,
@@ -515,15 +519,21 @@ pub struct ProgressFile {
 }
 impl ProgressFile {
     pub fn open(directory: &Path, initialize: bool, expected: State) -> io::Result<Self> {
-        let metadata = fs::symlink_metadata(directory)?;
+        let metadata = fs::symlink_metadata(directory).map_err(|e| at(directory, e))?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(invalid("progress directory must be a real directory"));
+            return Err(at(
+                directory,
+                invalid("progress directory must be a real directory"),
+            ));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if metadata.permissions().mode() & 0o077 != 0 {
-                return Err(invalid("progress directory must be private (0700)"));
+                return Err(at(
+                    directory,
+                    invalid("progress directory must be private (0700)"),
+                ));
             }
         }
         if !cfg!(unix) {
@@ -532,50 +542,36 @@ impl ProgressFile {
                 "durable maintenance progress requires the Unix profile",
             ));
         }
-        let owner = ownership::Owner::acquire(directory, initialize)?;
+        let owner = ownership::Owner::acquire(directory)?;
         let mut result = Self {
             directory: directory.to_path_buf(),
             owner,
             state: expected,
         };
-        let load = (|| {
-            let path = directory.join("checkpoint");
+        let opened = (|| {
+            let path = directory.join(CHECKPOINT);
             if initialize {
                 match fs::symlink_metadata(&path) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(at(&path, e)),
                     Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "checkpoint exists; use resume",
+                        return Err(at(
+                            &path,
+                            io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "checkpoint exists; use resume",
+                            ),
                         ));
                     }
                 }
-                result.save()?;
+                result.discard_unfinished()?;
+                result.save()
             } else {
-                let metadata = fs::symlink_metadata(&path)?;
-                if !metadata.is_file()
-                    || metadata.file_type().is_symlink()
-                    || metadata.len() > MAX_STATE_BYTES as u64
-                {
-                    return Err(invalid("invalid checkpoint file"));
-                }
-                let mut bytes = Vec::new();
-                File::open(&path)?
-                    .take(MAX_STATE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                result.state = State::decode(&bytes, &result.state)?;
-            }
-            // Never automatically overwrite a leftover interrupted replacement.
-            match fs::symlink_metadata(directory.join("checkpoint.next")) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-                Ok(_) => Err(invalid(
-                    "interrupted checkpoint replacement requires inspection",
-                )),
+                result.state = load(&path, &result.state).map_err(|e| at(&path, e))?;
+                result.discard_unfinished()
             }
         })();
-        if let Err(error) = load {
+        if let Err(error) = opened {
             // No native operation has started. Leave suspect checkpoint bytes
             // intact, but do not strand our newly acquired local ownership.
             result.owner.abort_open();
@@ -584,8 +580,8 @@ impl ProgressFile {
         Ok(result)
     }
     /// Return success ONLY after the candidate file and containing directory
-    /// have been synchronized. A failure is fatal for this controller run;
-    /// keep the lock and any replacement file rather than allowing publication.
+    /// have been synchronized. A failure ends this controller run, so that no
+    /// publication can follow it. The next open discards the replacement.
     pub fn arm(&mut self, reference: &[u8], candidate: [u8; 32]) -> io::Result<()> {
         self.state.arm(reference, candidate)?;
         self.save()
@@ -593,18 +589,72 @@ impl ProgressFile {
     pub fn save(&self) -> io::Result<()> {
         self.owner.check()?;
         let bytes = self.state.encode()?;
-        let next = self.directory.join("checkpoint.next");
-        let mut file = private_new(&next)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
+        let next = self.directory.join(UNFINISHED);
+        private_new(&next)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .map_err(|e| at(&next, e))?;
         self.owner.check()?;
-        fs::rename(&next, self.directory.join("checkpoint"))?;
-        File::open(&self.directory)?.sync_all()
+        let path = self.directory.join(CHECKPOINT);
+        fs::rename(&next, &path).map_err(|e| at(&path, e))?;
+        sync_directory(&self.directory)
+    }
+    /// `save` returns success only after its replacement has been renamed and
+    /// the directory synchronized. A replacement that still has its own name
+    /// therefore belongs to a save that failed or was cut off, and no effect
+    /// was permitted on the strength of it. `checkpoint` holds the last state
+    /// that counts, including any pending candidate. The caller owns this
+    /// directory exclusively and has authenticated `checkpoint` or its absence.
+    fn discard_unfinished(&self) -> io::Result<()> {
+        self.owner.check()?;
+        let next = self.directory.join(UNFINISHED);
+        let Some(bytes) = ownership::unfinished_size(&next, MAX_STATE_BYTES as u64)? else {
+            return Ok(());
+        };
+        fs::remove_file(&next).map_err(|e| at(&next, e))?;
+        sync_directory(&self.directory)?;
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Index maintenance: discarded {} ({bytes} bytes). Its save was cut off; the last saved progress is kept.",
+            next.display()
+        );
+        Ok(())
     }
     pub fn release(self) -> io::Result<()> {
         self.owner.release()
     }
+    /// End the ownership of a failed run after its native node has confirmed
+    /// shutdown. The run marker and all progress stay as after a process death,
+    /// so that only a matching resume can continue.
+    pub fn suspend(self) {
+        self.owner.suspend();
+    }
+}
+fn load(path: &Path, expected: &State) -> io::Result<State> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > MAX_STATE_BYTES as u64
+    {
+        return Err(invalid("invalid checkpoint file"));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    State::decode(&bytes, expected)
+}
+/// Name the file concerned. The kind stays: it tells storage trouble, which can
+/// pass, from a refusal, which needs the operator.
+fn at(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    File::open(directory)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| at(directory, e))
 }
 fn private_new(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();

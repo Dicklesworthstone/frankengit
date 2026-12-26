@@ -42,6 +42,7 @@ mod verified_ref;
 use super::Options;
 use super::json::{self, Object, Value, object, text};
 use super::protocol::{ReadTools, Tool, ToolError, fields};
+use fgit_node::index_maintenance::maintenance_notice;
 use fgit_node::{IssueReadRefusal, NodeConfig, OneNode};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, RepositoryAuthorityHeadId,
@@ -166,15 +167,15 @@ impl NodeTools {
             (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
         }
     }
-    fn maintenance_checkpoint(&self) -> Result<(), &'static str> {
-        if self
-            .maintenance
-            .as_ref()
-            .is_some_and(fgit_node::SourceIndexService::finished)
+    /// Tools that need no index keep working while an index cannot be maintained.
+    /// A refusal for a stale or missing index says when that is the reason.
+    fn explain_index(&self, mut error: ToolError) -> ToolError {
+        if error.detail.is_none()
+            && let Some(service) = &self.maintenance
         {
-            return Err("index_maintenance_stopped");
+            error.detail = maintenance_notice(&service.status(), error.code).map(str::to_owned);
         }
-        Ok(())
+        error
     }
     fn header(&self, head: RepositoryAuthorityHeadId) -> Object {
         let Value::Object(fields) = object([
@@ -381,7 +382,6 @@ pub(super) fn all_registered_tool_names() -> Vec<&'static str> {
 
 impl ReadTools for NodeTools {
     fn service_ready(&mut self) -> Result<(), &'static str> {
-        self.maintenance_checkpoint()?;
         if let Some(service) = &mut self.maintenance {
             service
                 .activate()
@@ -389,16 +389,12 @@ impl ReadTools for NodeTools {
         }
         Ok(())
     }
-    fn service_checkpoint(&self) -> Result<(), &'static str> {
-        self.maintenance_checkpoint()
-    }
     fn begin_message(&mut self) {
         if let Some(profile) = &mut self.agent {
             profile.response = None;
         }
     }
     fn response_checkpoint(&self, output_bytes: u64) -> Result<(), &'static str> {
-        self.maintenance_checkpoint()?;
         if let Some(profile) = &self.agent {
             agent::response_checkpoint(profile, output_bytes)?;
         }
@@ -448,11 +444,12 @@ impl ReadTools for NodeTools {
                     == Some("refused"))
     }
     fn call(&mut self, name: &str, args: &Object) -> Result<Value, ToolError> {
-        self.maintenance_checkpoint().map_err(ToolError::failed)?;
-        if self.options.agent_token_file.is_some() {
-            return agent::call(self, name, args);
-        }
-        self.call_granted(name, args)
+        let result = if self.options.agent_token_file.is_some() {
+            agent::call(self, name, args)
+        } else {
+            self.call_granted(name, args)
+        };
+        result.map_err(|error| self.explain_index(error))
     }
 }
 

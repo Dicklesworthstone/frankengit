@@ -590,6 +590,72 @@ fn live_http_maintenance_builds_and_refreshes_lexical_and_symbols_in_both_format
     }
 }
 #[test]
+fn a_blocked_progress_file_delays_one_index_and_neither_the_other_nor_http() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let config = root.config(format);
+        let (node, original) = fixture(&root, format);
+        let base = add_file(&node, original, "before.rs", "pub fn ServiceBefore() {}", 1);
+        let directories = [
+            named_progress(&root, "lexical-maintenance"),
+            named_progress(&root, "symbol-maintenance"),
+        ];
+        let server = MaintainedServer::start(node, &root, group(format, &directories, true));
+        wait_for_initial(&server.client, format, b"ServiceBefore", base);
+        // A directory under this name fails every save, whoever runs the test.
+        let blocker = directories[1].join("checkpoint.next");
+        fs::create_dir(&blocker).unwrap();
+        let writer = reopen(&config);
+        let commit = add_file(&writer, base, "after.rs", "pub fn ServiceAfter() {}", 2);
+        writer.shutdown().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let refused = loop {
+            let reply = query(
+                &server.client,
+                IndexKind::Symbols,
+                format,
+                b"ServiceAfter",
+                commit,
+            );
+            status(&reply, 409);
+            assert!(reply.body.contains("symbol_index_stale"), "{}", reply.raw);
+            if reply
+                .body
+                .contains("\"detail\":\"maintenance of this index is interrupted")
+            {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "{}", reply.raw);
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(!refused.raw.contains("checkpoint"), "{}", refused.raw);
+        // The other index and reads that need no index go on.
+        wait_for_index(
+            &server.client,
+            IndexKind::Lexical,
+            format,
+            b"serviceafter",
+            commit,
+        );
+        status(
+            &post(&server.client, "tree", 'a', &common(format), false),
+            200,
+        );
+        fs::remove_dir(&blocker).unwrap();
+        wait_for_index(
+            &server.client,
+            IndexKind::Symbols,
+            format,
+            b"ServiceAfter",
+            commit,
+        );
+        let _ = server.finish();
+        for directory in &directories {
+            assert!(!directory.join("run.lock").exists());
+        }
+    }
+}
+#[test]
 fn invalid_maintenance_progress_refuses_http_readiness_and_preserves_checkpoint() {
     let root = Scratch::new();
     let format = GitHashAlgorithm::Sha1;

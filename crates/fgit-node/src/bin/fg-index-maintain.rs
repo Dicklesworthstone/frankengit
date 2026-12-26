@@ -7,6 +7,8 @@ mod backend;
 mod service;
 #[path = "index_maintenance/state.rs"]
 mod state;
+#[path = "index_maintenance/supervision.rs"]
+mod supervision;
 use backend::AttemptFailure;
 pub use backend::{IndexKind, config_digest};
 use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
@@ -41,6 +43,7 @@ use std::pin::pin;
 use std::process::ExitCode;
 use std::task::Poll;
 use std::time::Duration;
+pub use supervision::{MaintenanceState, MaintenanceStatus, maintenance_notice, supervise_service};
 
 const USAGE: &str = "fg-index-maintain [--symbols | --token-profile PROFILE] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\n--token-profile pins ascii-word-postings-v1 or unicode-word-postings-v1. Repeat on resume. Default: ASCII genesis, inherit existing profile.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
 const TICK: Duration = Duration::from_millis(250);
@@ -316,6 +319,11 @@ fn suppression_fields(
     ));
     out
 }
+/// A diagnostic that cannot be written must not end the controller. The log may
+/// lie on the same full disk as the progress it reports about.
+fn say(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
 fn emit(options: &Options, reference: &RefName, status: &str, fields: &str) -> io::Result<()> {
     let line = format!(
         "{{\"type\":\"index_maintenance\",\"index_kind\":\"{}\",\"ref_hex\":\"{}\",\"state\":\"{status}\",\"repository_transaction_created\":false{fields}}}",
@@ -324,7 +332,10 @@ fn emit(options: &Options, reference: &RefName, status: &str, fields: &str) -> i
     );
     match options.output {
         ProgressOutput::Stdout => writeln!(io::stdout().lock(), "{line}"),
-        ProgressOutput::Stderr => writeln!(io::stderr().lock(), "{line}"),
+        ProgressOutput::Stderr => {
+            say(format_args!("{line}"));
+            Ok(())
+        }
     }
 }
 fn pin_fields(value: &IndexPin) -> String {
@@ -437,7 +448,7 @@ fn run_controlled_with_budget(
                 Ok(request) => request,
                 Err(error) => {
                     stop.observe(&options.directory);
-                    eprintln!("{error}");
+                    say(format_args!("{error}"));
                     break 'passes;
                 }
             };
@@ -492,7 +503,7 @@ fn run_controlled_with_budget(
                         saw_transient = true;
                         service::increment(&mut receipt.refused)?;
                         emit(options, reference, "recovery_unavailable", "")?;
-                        eprintln!("Index recovery: {error}");
+                        say(format_args!("Index recovery: {error}"));
                     }
                 }
                 continue; // Recovery and a new build are separate invocations.
@@ -543,7 +554,9 @@ fn run_controlled_with_budget(
                             "refused",
                             ",\"refusal_class\":\"authority_unavailable\"",
                         )?;
-                        eprintln!("Index maintenance: authority observation refused: {error}");
+                        say(format_args!(
+                            "Index maintenance: authority observation refused: {error}"
+                        ));
                         continue;
                     }
                 }
@@ -568,7 +581,9 @@ fn run_controlled_with_budget(
                         "refused",
                         ",\"refusal_class\":\"authority_unavailable\"",
                     )?;
-                    eprintln!("Index maintenance: authority observation refused: {error}");
+                    say(format_args!(
+                        "Index maintenance: authority observation refused: {error}"
+                    ));
                     continue;
                 }
             };
@@ -715,7 +730,7 @@ fn run_controlled_with_budget(
                             &format!(",\"candidate_token\":\"alg:2:{}\"", hex(&candidate)),
                         )?;
                     }
-                    eprintln!("Index publication not confirmed: {error}");
+                    say(format_args!("Index publication not confirmed: {error}"));
                 }
                 Err(AttemptFailure::PermanentForSource {
                     source_head,
@@ -746,7 +761,7 @@ fn run_controlled_with_budget(
                         suppression_fields(&source_head, tip_commit, &config_digest, refusal_class)
                     );
                     emit(options, reference, "refused", &fields)?;
-                    eprintln!("Index maintenance: {message}");
+                    say(format_args!("Index maintenance: {message}"));
                 }
                 Err(AttemptFailure::Transient {
                     refusal_class,
@@ -768,7 +783,7 @@ fn run_controlled_with_budget(
                         "refused",
                         &format!(",\"refusal_class\":\"{refusal_class}\""),
                     )?;
-                    eprintln!("Index maintenance: {message}");
+                    say(format_args!("Index maintenance: {message}"));
                 }
             }
         }
@@ -795,9 +810,9 @@ fn run_controlled_with_budget(
         return Err(invalid(format!("Stop control failed after drain: {error}")));
     }
     if stop.deadline_expired {
-        eprintln!(
+        say(format_args!(
             "ResourceBudgetExceeded: operator command deadline expired; native work drained; preserve recorded candidates"
-        );
+        ));
     }
     Ok(healthy
         && !stop.deadline_expired

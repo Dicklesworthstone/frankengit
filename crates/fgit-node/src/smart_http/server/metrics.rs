@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ use fgit_wire::smart_http::{BodyFraming, HttpLimits, HttpVersion, head};
 use super::discovery;
 use super::routing::Profiles;
 use super::{Profile, Status, issues};
+use crate::index_maintenance::{MaintenanceState, MaintenanceStatus, maintenance_notice};
 use crate::source_retrieval::backup::installation_receipt::{
     BackupCompleteness, DEFAULT_MAX_UNPROVEN_SECS, RestoreDrillStatus,
     classify_repository_restore_drills, parse_installation_backup_receipt, sanitize_route_label,
@@ -455,6 +456,7 @@ pub(super) struct MetricsRegistry {
     pre_request_refusals: AtomicU64,
     transient_accept_errors: AtomicU64,
     auth_rate_limited: AtomicU64,
+    index_maintenance: OnceLock<Vec<MaintenanceStatus>>,
     sampled: SampledAtomics,
 }
 
@@ -474,6 +476,7 @@ impl MetricsRegistry {
             pre_request_refusals: AtomicU64::new(0),
             transient_accept_errors: AtomicU64::new(0),
             auth_rate_limited: AtomicU64::new(0),
+            index_maintenance: OnceLock::new(),
             sampled: SampledAtomics::default(),
         }
     }
@@ -540,6 +543,16 @@ impl MetricsRegistry {
 
     pub(super) fn record_auth_rate_limited(&self) {
         self.auth_rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Called once, after the configured controllers have started.
+    pub(super) fn observe_index_maintenance(&self, statuses: Vec<MaintenanceStatus>) {
+        let _ = self.index_maintenance.set(statuses);
+    }
+
+    /// Why a refused index does not catch up, if its maintenance is the reason.
+    pub(super) fn index_maintenance_notice(&self, code: &str) -> Option<&'static str> {
+        maintenance_notice(self.index_maintenance.get()?, code)
     }
 
     pub(super) fn apply_sample(&self, sample: &StorageSample) {
@@ -1186,6 +1199,36 @@ impl MetricsRegistry {
                     "frankengit_joint_budget_escalations_total",
                     &[("class", class.as_str())],
                     jb.escalations_total[class.index()],
+                );
+            }
+        }
+
+        if let Some(statuses) = self.index_maintenance.get() {
+            enc.help(
+                "frankengit_index_maintenance_running",
+                "1 while the server maintains this index, 0 while maintenance is interrupted or has ended.",
+            );
+            enc.metric_type("frankengit_index_maintenance_running", "gauge");
+            for status in statuses {
+                enc.sample_u64(
+                    "frankengit_index_maintenance_running",
+                    &[("index", status.kind().name())],
+                    u64::from(status.state() == MaintenanceState::Running),
+                );
+            }
+            enc.help(
+                "frankengit_index_maintenance_interruptions_total",
+                "Times that maintenance of this index failed and was started again.",
+            );
+            enc.metric_type(
+                "frankengit_index_maintenance_interruptions_total",
+                "counter",
+            );
+            for status in statuses {
+                enc.sample_u64(
+                    "frankengit_index_maintenance_interruptions_total",
+                    &[("index", status.kind().name())],
+                    status.interruptions(),
                 );
             }
         }
