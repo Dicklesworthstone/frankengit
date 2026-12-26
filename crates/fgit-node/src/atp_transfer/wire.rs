@@ -63,6 +63,7 @@ pub enum AtpWireError {
     DeflateFailed,
     InflateFailed,
     CorruptPayloadEncoding,
+    Sha1CollisionDetected(String),
     MissingThinBase(GitOid),
     Atp(String),
 }
@@ -94,6 +95,12 @@ impl std::fmt::Display for AtpWireError {
                 write!(
                     f,
                     "decoded payload length disagrees with declared logical size"
+                )
+            }
+            Self::Sha1CollisionDetected(detail) => {
+                write!(
+                    f,
+                    "SHA-1 collision attack detected during ATP transfer reconstruction: {detail}"
                 )
             }
             Self::MissingThinBase(oid) => {

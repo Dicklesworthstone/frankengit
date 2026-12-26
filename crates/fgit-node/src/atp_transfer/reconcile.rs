@@ -732,7 +732,7 @@ pub fn decode_compact_delta_segment(
         // Mandatory collision-screened SHA-1 / SHA-256 GitOid computation on
         // every reconstructed object.
         let computed = screened_git_object_id(format, git_object_kind(obj_type), &body)
-            .map_err(|_| AtpWireError::CorruptPayloadEncoding)?;
+            .map_err(|err| AtpWireError::Sha1CollisionDetected(err.to_string()))?;
         if !seen_oids.insert(computed) {
             return Err(AtpWireError::InvalidObjectOrder);
         }

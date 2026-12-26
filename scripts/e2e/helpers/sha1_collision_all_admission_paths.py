@@ -47,6 +47,22 @@ ZERO_SHA1 = "0" * 40
 ZERO_SHA256 = "0" * 64
 
 
+def assert_collision_refusal_reason(
+    path_label: str,
+    proc: subprocess.CompletedProcess[str],
+    extra_text: str = "",
+) -> str:
+    """AC 2: Every admission path must fail closed AND name the SHA-1 collision reason."""
+    assert proc.returncode != 0, f"{path_label} collision must refuse: {proc.stdout} {proc.stderr}"
+    combined = "\n".join(part for part in (proc.stderr, proc.stdout, extra_text) if part).strip()
+    lowered = combined.lower()
+    assert "collision" in lowered or "sha1collisiondetected" in lowered, (
+        f"{path_label} refused without naming typed SHA-1 collision reason "
+        f"(rc={proc.returncode}): {combined!r}"
+    )
+    return (proc.stderr.strip() or proc.stdout.strip() or extra_text.strip())[:240]
+
+
 def write_private(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as fh:
@@ -262,8 +278,12 @@ def start_atp_server(
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if ready_file.is_file() and ready_file.stat().st_size > 0:
-            doc = json.loads(ready_file.read_text(encoding="utf-8"))
-            addr = doc.get("listen_addr") or doc.get("address") or doc.get("listen")
+            raw_ready = ready_file.read_text(encoding="utf-8").strip()
+            if raw_ready.startswith("{"):
+                doc = json.loads(raw_ready)
+                addr = doc.get("listen_addr") or doc.get("address") or doc.get("listen")
+            else:
+                addr = raw_ready
             if addr:
                 return proc, str(addr), tok_file
         if proc.poll() is not None:
@@ -297,7 +317,7 @@ def test_push_path(fg: Path, git: Path, root: Path, bad_bytes: bytes, twin_bytes
         )
     finally:
         stop_http(proc, stop_f)
-    assert r_bad.returncode != 0, f"push collision must refuse: {r_bad.stdout} {r_bad.stderr}"
+    push_reason = assert_collision_refusal_reason("push", r_bad)
     assert doctor_head_gen(fg, st_bad) == gen_before, "head generation changed after push collision refusal"
     assert count_stored_objects(st_bad) == objs_before, "objects stored after push collision refusal"
 
@@ -334,7 +354,7 @@ def test_push_path(fg: Path, git: Path, root: Path, bad_bytes: bytes, twin_bytes
         "object_kind": "blob",
         "size": len(bad_bytes),
         "screened": True,
-        "refusal_reason": (r_bad.stderr.strip() or err_f.read_text(errors="replace").strip())[:240],
+        "refusal_reason": push_reason,
         "twin_accepted": True,
         "sha256_bypassed": True,
     }
@@ -364,7 +384,7 @@ def test_import_path(
         [str(fg), "import", str(st_bad), TENANT, REPO, OWNER, f"{label}-bad", str(work_bad / ".git")],
         env={"FGIT_TEST_SHA1_COLLISION_OID": bad_oid},
     )
-    assert r_bad.returncode != 0, f"{label} collision must refuse: {r_bad.stdout} {r_bad.stderr}"
+    import_reason = assert_collision_refusal_reason(label, r_bad)
     assert doctor_head_gen(fg, st_bad) == gen_before, f"{label} head changed on refusal"
     assert count_stored_objects(st_bad) == objs_before, f"{label} objects stored on refusal"
 
@@ -389,7 +409,7 @@ def test_import_path(
         "object_kind": "blob",
         "size": len(bad_bytes),
         "screened": True,
-        "refusal_reason": (r_bad.stderr.strip() or r_bad.stdout.strip())[:240],
+        "refusal_reason": import_reason,
         "twin_accepted": True,
         "sha256_bypassed": True,
     }
@@ -428,7 +448,7 @@ def test_bundle_sync_import_paths(
             [
                 str(fg),
                 "bundle",
-                "sync-export",
+                "export",
                 str(donor),
                 TENANT,
                 REPO,
@@ -436,11 +456,9 @@ def test_bundle_sync_import_paths(
                 "--trusted-local",
                 "--object-format",
                 fmt,
-                "--ref",
-                "refs/heads/main",
             ]
         )
-        assert r_exp.returncode == 0, f"sync-export {tag} failed: {r_exp.stdout} {r_exp.stderr}"
+        assert r_exp.returncode == 0, f"bundle export {tag} failed: {r_exp.stdout} {r_exp.stderr}"
         bundles[tag] = bnd
 
     results = []
@@ -454,11 +472,11 @@ def test_bundle_sync_import_paths(
                 str(fg),
                 "bundle",
                 "sync-import",
-                *extra,
                 str(st_bad),
                 TENANT,
                 REPO,
                 str(bundles["bad"]),
+                *extra,
                 "--trusted-local",
                 "--principal",
                 OWNER,
@@ -472,7 +490,7 @@ def test_bundle_sync_import_paths(
             ],
             env={"FGIT_TEST_SHA1_COLLISION_OID": bad_oid},
         )
-        assert r_bad.returncode != 0, f"{mode_name} collision must refuse: {r_bad.stdout} {r_bad.stderr}"
+        bundle_reason = assert_collision_refusal_reason(mode_name, r_bad)
         assert doctor_head_gen(fg, st_bad) == gen_before, f"{mode_name} head changed on refusal"
         assert count_stored_objects(st_bad) == objs_before, f"{mode_name} objects stored on refusal"
 
@@ -483,11 +501,11 @@ def test_bundle_sync_import_paths(
                 str(fg),
                 "bundle",
                 "sync-import",
-                *extra,
                 str(st_twin),
                 TENANT,
                 REPO,
                 str(bundles["twin"]),
+                *extra,
                 "--trusted-local",
                 "--principal",
                 OWNER,
@@ -510,11 +528,11 @@ def test_bundle_sync_import_paths(
                 str(fg),
                 "bundle",
                 "sync-import",
-                *extra,
                 str(st_256),
                 TENANT,
                 REPO,
                 str(bundles["s256"]),
+                *extra,
                 "--trusted-local",
                 "--principal",
                 OWNER,
@@ -536,7 +554,7 @@ def test_bundle_sync_import_paths(
                 "object_kind": "blob",
                 "size": len(bad_bytes),
                 "screened": True,
-                "refusal_reason": (r_bad.stderr.strip() or r_bad.stdout.strip())[:240],
+                "refusal_reason": bundle_reason,
                 "twin_accepted": True,
                 "sha256_bypassed": True,
             }
@@ -594,7 +612,7 @@ def test_atp_fetch_path(fg: Path, git: Path, root: Path, bad_bytes: bytes, twin_
         except subprocess.TimeoutExpired:
             srv.kill()
             srv.wait(timeout=5)
-    assert r_bad.returncode != 0, f"fetch-atp collision must refuse: {r_bad.stdout} {r_bad.stderr}"
+    atp_reason = assert_collision_refusal_reason("fetch-atp", r_bad)
     assert doctor_head_gen(fg, target_bad) == gen_before, "fetch-atp head changed on refusal"
     assert count_stored_objects(target_bad) == objs_before, "fetch-atp objects stored on refusal"
 
@@ -689,7 +707,7 @@ def test_atp_fetch_path(fg: Path, git: Path, root: Path, bad_bytes: bytes, twin_
         "object_kind": "blob",
         "size": len(bad_bytes),
         "screened": True,
-        "refusal_reason": (r_bad.stderr.strip() or r_bad.stdout.strip())[:240],
+        "refusal_reason": atp_reason,
         "twin_accepted": True,
         "sha256_bypassed": True,
     }
@@ -752,7 +770,7 @@ def test_backup_restore_path(
         ],
         env={"FGIT_TEST_SHA1_COLLISION_OID": bad_oid},
     )
-    assert r_bad.returncode != 0, f"backup restore collision must refuse: {r_bad.stdout} {r_bad.stderr}"
+    backup_reason = assert_collision_refusal_reason("backup_restore", r_bad)
     assert not (dest_bad / "authority.fsqlite").exists(), "authority.fsqlite published despite collision refusal"
 
     # 2. Ordinary twin restores cleanly
@@ -799,7 +817,7 @@ def test_backup_restore_path(
         "object_kind": "blob",
         "size": len(bad_bytes),
         "screened": True,
-        "refusal_reason": (r_bad.stderr.strip() or r_bad.stdout.strip())[:240],
+        "refusal_reason": backup_reason,
         "twin_accepted": True,
         "sha256_bypassed": True,
     }
@@ -861,6 +879,8 @@ def run_import_benchmark(
     home.mkdir()
     env = git_env(home)
     assert run_cmd([str(git), "init", "-q", "-b", "main", str(work)], env=env).returncode == 0
+    for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
+        assert run_cmd([str(git), "config", key, value], cwd=work, env=env).returncode == 0
     for c in range(10):
         for f in range(12):
             data = hashlib.sha256(f"commit-{c}-file-{f}".encode()).digest() * 256  # 8 KiB each

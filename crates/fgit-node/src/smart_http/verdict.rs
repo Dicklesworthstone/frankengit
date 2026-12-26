@@ -26,6 +26,7 @@ pub(super) const fn command_verdict_phrase(code: RefusalCode) -> Option<&'static
         RefusalCode::NonFastForwardRefused => "non-fast-forward",
         RefusalCode::RefNameInvalid => "invalid ref name",
         RefusalCode::HashAlgorithmDomainMismatch => "object format mismatch",
+        RefusalCode::Sha1CollisionDetected => "SHA-1 collision attack detected",
         _ => return None,
     })
 }
@@ -58,6 +59,7 @@ mod tests {
             RefusalCode::NonFastForwardRefused,
             RefusalCode::RefNameInvalid,
             RefusalCode::HashAlgorithmDomainMismatch,
+            RefusalCode::Sha1CollisionDetected,
         ] {
             assert!(command_verdict_phrase(code).is_some(), "{code:?}");
         }

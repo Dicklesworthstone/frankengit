@@ -327,6 +327,10 @@ pub enum RefusalCode {
     /// Upstream receive-pack refuses the affected ref with
     /// "shallow update not allowed".
     ShallowUpdateNotAllowed,
+    /// SHA-1DC collision screening detected a suspected SHA-1 collision attack
+    /// (or screening could not run) on an incoming object; admission is refused
+    /// fail-closed before staging or publication.
+    Sha1CollisionDetected,
 }
 
 impl RefusalCode {
@@ -395,6 +399,7 @@ impl RefusalCode {
         Self::CanonicalBoundExceeded,
         Self::RefNameConflict,
         Self::ShallowUpdateNotAllowed,
+        Self::Sha1CollisionDetected,
     ];
 
     /// Compile-time completeness guard for [`RefusalCode::ALL`].
@@ -485,7 +490,8 @@ impl RefusalCode {
             | Self::CanonicalFramingInvalid
             | Self::CanonicalBoundExceeded
             | Self::RefNameConflict
-            | Self::ShallowUpdateNotAllowed => (),
+            | Self::ShallowUpdateNotAllowed
+            | Self::Sha1CollisionDetected => (),
         }
     }
 
@@ -556,6 +562,7 @@ impl RefusalCode {
             Self::CanonicalBoundExceeded => 0x021f,
             Self::RefNameConflict => 0x0220,
             Self::ShallowUpdateNotAllowed => 0x0221,
+            Self::Sha1CollisionDetected => 0x0222,
         }
     }
 
@@ -626,6 +633,7 @@ impl RefusalCode {
             Self::CanonicalBoundExceeded => "CanonicalBoundExceeded",
             Self::RefNameConflict => "RefNameConflict",
             Self::ShallowUpdateNotAllowed => "ShallowUpdateNotAllowed",
+            Self::Sha1CollisionDetected => "Sha1CollisionDetected",
         }
     }
 

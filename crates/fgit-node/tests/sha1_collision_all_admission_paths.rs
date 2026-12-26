@@ -427,3 +427,30 @@ fn streaming_screened_hasher_matches_buffered_across_all_chunk_sizes_1_to_130_an
     assert_eq!(oid_sha256.algorithm(), GitHashAlgorithm::Sha256);
     assert_ne!(oid_sha1.to_string(), oid_sha256.to_string());
 }
+
+#[test]
+fn typed_collision_refusal_codes_and_atp_wire_diagnostics_name_sha1_collision() {
+    use fgit_node::atp_transfer::wire::AtpWireError;
+    use fgit_types::RefusalCode;
+
+    assert_eq!(RefusalCode::Sha1CollisionDetected.code_point(), 0x0222);
+    assert_eq!(
+        RefusalCode::Sha1CollisionDetected.as_str(),
+        "Sha1CollisionDetected"
+    );
+    assert_eq!(
+        RefusalCode::from_code_point(0x0222),
+        Ok(RefusalCode::Sha1CollisionDetected)
+    );
+
+    let atp_err = AtpWireError::Sha1CollisionDetected("suspected collision at block 0".into());
+    let rendered = atp_err.to_string();
+    assert!(
+        rendered.contains("SHA-1 collision"),
+        "ATP wire collision error must name SHA-1 collision, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains("decoded payload length"),
+        "ATP wire collision error must not masquerade as CorruptPayloadEncoding: {rendered}"
+    );
+}

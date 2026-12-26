@@ -48,7 +48,10 @@ fn an_unknown_refusal_code_point_is_refused_rather_than_defaulted() {
         }
     );
     // Permitted counterpart: the highest allocated code point still resolves.
-    assert!(RefusalCode::from_code_point(0x0221).is_ok());
+    assert_eq!(
+        RefusalCode::from_code_point(0x0222),
+        Ok(RefusalCode::Sha1CollisionDetected)
+    );
 }
 
 #[test]
@@ -60,8 +63,8 @@ fn the_two_ranges_split_agent_protocol_from_ref_transaction_dimensions() {
     let ref_txn = RefusalCode::ALL.len() - agent;
     assert_eq!(agent, 30, "the agent-protocol taxonomy has thirty members");
     assert_eq!(
-        ref_txn, 33,
-        "the ref-transaction and admission dimensions have thirty-three members"
+        ref_txn, 34,
+        "the ref-transaction and admission dimensions have thirty-four members"
     );
     assert!(RefusalCode::IntentExpired.is_agent_protocol_dimension());
     assert!(!RefusalCode::ExpectedOldRefMismatch.is_agent_protocol_dimension());

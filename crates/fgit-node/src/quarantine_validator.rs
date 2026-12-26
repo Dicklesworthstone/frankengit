@@ -1311,6 +1311,7 @@ fn staging_refusal(error: NodeRefusal) -> RefusalCode {
         NodeRefusal::Fabric(refusal) if matches!(*refusal, StoreRefusal::StorageIo { .. }) => {
             RefusalCode::DurabilityProfileUnavailable
         }
+        NodeRefusal::Sha1CollisionDetected(_) => RefusalCode::Sha1CollisionDetected,
         _ => RefusalCode::EvidenceInvalid,
     }
 }
@@ -1420,6 +1421,9 @@ const fn map_pack_error(error: PackError) -> RefusalCode {
         PackError::MissingDeltaBase => RefusalCode::ThinPackBaseMissing,
         PackError::NativeObjectIdMismatch => RefusalCode::NativeObjectIdMismatch,
         PackError::ObjectFormatMismatch { .. } => RefusalCode::HashAlgorithmDomainMismatch,
+        PackError::ObjectParse(fgit_git_object::ObjectError::CollisionAttackDetected(_)) => {
+            RefusalCode::Sha1CollisionDetected
+        }
         PackError::ObjectParse(_) | PackError::InvalidEntryType(_) => {
             RefusalCode::ObjectHeaderInvalid
         }

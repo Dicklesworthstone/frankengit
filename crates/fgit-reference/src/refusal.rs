@@ -184,8 +184,11 @@ impl RefusalClass {
             | RefusalCode::EvidenceMissing
             | RefusalCode::EvidenceInvalid => Self::Policy,
 
-            // An object failed validation against its own commitments.
-            RefusalCode::NativeObjectIdMismatch => Self::ObjectInvalidity,
+            // An object failed validation against its own commitments, including
+            // suspected SHA-1 collision attacks.
+            RefusalCode::NativeObjectIdMismatch | RefusalCode::Sha1CollisionDetected => {
+                Self::ObjectInvalidity
+            }
 
             // A promised object was not in the admitted closure.
             RefusalCode::ObjectClosureIncomplete
