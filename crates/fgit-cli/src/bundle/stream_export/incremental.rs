@@ -31,9 +31,11 @@ are 128 MiB, with independent ceilings of 16384 MiB. Buffered object default
 and ceiling are 32 MiB; the separate blob allowance defaults to 32 MiB and can
 be raised through 16384 MiB without increasing metadata or aggregate limits.
 Object count defaults to 100000 (ceiling 1000000), ref-header count to 4096
-(ceiling 1000000), graph edges to 1000000 (ceiling 8000000), compression work
-to 1000000000 (ceiling 1000000000000). Timeout is 1..3600 seconds, default 300,
-narrowed by an explicit global timeout. Discovery and omitted-history validation
+(ceiling 1000000), graph edges to 1000000 (ceiling 8000000). Without
+--max-compression-work the work allowance follows --max-expanded-mib; an explicit
+N (1..10000000000000) is exact. A refusal names the option that was too small.
+Timeout is 1..3600 seconds, default 300, narrowed by an explicit global timeout.
+Discovery and omitted-history validation
 are bounded too; a tiny incremental pack does not imply tiny source work.
 Visible source discovery also retains the native reader's 4000000-edge ceiling.
 

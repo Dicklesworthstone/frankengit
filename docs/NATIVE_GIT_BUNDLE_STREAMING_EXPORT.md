@@ -61,9 +61,19 @@ allowance.
 `Deflater::work_units()` exposes the exact deterministic work already charged by
 each member. The stream subtracts it before starting the next member; neither a
 new object nor a retry within an encoder replenishes that operation's budget.
-The default graph allowance is 1,000,000 edges and the default aggregate
-compression allowance is 1,000,000,000 work units. These are finite admission
+The default graph allowance is 1,000,000 edges. The default compression
+allowance is `StreamFullBundleLimits::ample_compression_work()`: 195 work units
+for each byte of the expanded-byte limit and 3 for each permitted object. The
+frozen encoder cannot charge more than that for any content, so with this
+allowance an oversized source always meets the byte limit first. A library
+caller that raises a byte or object limit sets the allowance again. Measured
+need for each byte: zeros 2, random bytes 3.5, Rust source 11, generated log
+lines 37, a file made of three-byte near matches 40. These are finite admission
 limits, not elapsed-time or total-process-RSS promises.
+
+An exhausted compression allowance is refused as
+`FullBundleError::CompressionWork` with the whole allowance and with the number
+and the bytes of the objects that were complete.
 
 Cancellation is sticky and is checked around source reads and parsing, between
 hashing/encoding chunks, throughout graph traversal and around output writes.
@@ -151,13 +161,12 @@ complete native object graph from one authority-selected repository snapshot:
 ```sh
 frankengit bundle export /srv/frankengit TENANT_ID REPOSITORY_ID /srv/backups/source.bundle \
   --streaming --trusted-local --object-format sha256 \
-  --max-output-mib 256 --max-expanded-mib 256 \
-  --max-compression-work 4000000000 --timeout-secs 600
+  --max-output-mib 256 --max-expanded-mib 256 --timeout-secs 600
 ```
 
 Replace the IDs with the repository's actual 32-character hexadecimal IDs, and
 choose the repository's actual object format. The example explicitly increases
-both byte allowances and the separate compression-work allowance. It is an
+both byte allowances; the compression-work allowance follows them. It is an
 operator-selected ceiling, not a promise that every repository of that size
 fits the remaining independent limits. Omitting `--streaming` retains the
 existing materializing export behavior. Streaming requires the explicit
@@ -174,7 +183,7 @@ an idempotency key. Canonical hidden-ref policy still applies.
 | `--max-objects` | 100000 | 1 through 1000000 |
 | `--max-refs` | 4096 | 1 through 1000000, including advertised HEAD |
 | `--max-edges` | 1000000 | 1 through 8000000 |
-| `--max-compression-work` | 1000000000 | 1 through 1000000000000 |
+| `--max-compression-work` | follows `--max-expanded-mib` and `--max-objects` (26172756960 for their defaults) | 1 through 10000000000000 |
 | Leaf `--timeout-secs` | 300 | 1 through 3600 seconds |
 
 Numeric leaf options require positive canonical decimal integers; duplicate and
@@ -189,9 +198,15 @@ expanded-byte limit before payload reads. Full export discovers blob leaves
 from checked headers; emission verifies their complete original commitments.
 
 For example, add `--max-blob-mib 256` to export a 100 MiB blob without widening
-the 32 MiB metadata allowance. Set `--max-expanded-mib`, `--max-output-mib` and
-`--max-compression-work` separately when the whole selected repository needs
-more than their defaults. When verifying or recovering that full bundle, pass
+the 32 MiB metadata allowance. Set `--max-expanded-mib` and `--max-output-mib`
+separately when the whole selected repository needs more than their defaults.
+An explicit `--max-compression-work` is an exact limit and bounds the processor
+time of an export; it is never widened by another option.
+
+A limit that ends the export is named in the error with its option and value,
+for example `the bundle would be larger than the 128 MiB that --max-output-mib
+allows`. The visible-history walk has one refusal for all of its limits; that
+message lists every option that can be meant. When verifying or recovering that full bundle, pass
 an adequate independent `--max-blob-mib` to the file-backed receiver as well.
 
 ### Deadline and cancellation

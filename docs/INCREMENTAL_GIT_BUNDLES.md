@@ -48,8 +48,7 @@ pack plan or whole-bundle output buffer:
 frankengit bundle sync-export "$SOURCE" "$TENANT" "$REPOSITORY" change.bundle \
   --streaming --trusted-local --object-format sha256 \
   --ref refs/heads/main --prerequisite "$BASE_COMMIT" \
-  --max-output-mib 256 --max-expanded-mib 256 \
-  --max-compression-work 4000000000 --timeout-secs 600
+  --max-output-mib 256 --max-expanded-mib 256 --timeout-secs 600
 ```
 
 The streaming path keeps bounded native metadata, a blob input chunk and

@@ -458,6 +458,181 @@ fn independent_budgets_are_aggregate_and_the_exact_permitted_boundary_succeeds()
     }
 }
 
+/// A repository with one file of `body` on one branch.
+fn one_file(
+    format: ObjectFormat,
+    body: Vec<u8>,
+) -> (Source, Vec<BundleReference>, Vec<ObjectId>, usize) {
+    let mut source = Source::new();
+    let blob = source.add(format, ObjectType::Blob, body);
+    let mut tree = b"100644 file\0".to_vec();
+    tree.extend_from_slice(blob.as_bytes());
+    let tree = source.add(format, ObjectType::Tree, tree);
+    let commit = source.add(format, ObjectType::Commit,
+        format!("tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\none\n").into_bytes());
+    let refs = vec![reference(commit, b"refs/heads/main")];
+    let ids = source.objects.keys().copied().collect();
+    let bytes = source
+        .objects
+        .values()
+        .map(|object| object.body().len())
+        .sum();
+    (source, refs, ids, bytes)
+}
+
+/// Contents that make the 64-candidate matcher work hard, next to easy ones.
+fn contents() -> Vec<(&'static str, Vec<u8>)> {
+    const BYTES: usize = 200_000;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()[3]
+    };
+    let noise: Vec<u8> = (0..BYTES).map(|_| next()).collect();
+    let near_matches = noise
+        .iter()
+        .take(BYTES / 4)
+        .flat_map(|&byte| [b'a', b'b', b'c', byte])
+        .collect();
+    let two_letters = noise.iter().map(|byte| b'a' + (byte & 1)).collect();
+    // (x, y, 251) and (x, y + 1, 0) share a hash chain and only one byte.
+    let shared_chains = noise
+        .iter()
+        .take(BYTES / 3)
+        .flat_map(|&byte| {
+            if byte < 4 {
+                [b'x', 8, 0]
+            } else {
+                [b'x', 7, 251]
+            }
+        })
+        .collect();
+    let log = (0..BYTES / 48)
+        .flat_map(|line| {
+            format!(
+                "2026-12-25T00:00:{:02} served request {line} in {} us\n",
+                line % 60,
+                line * 7919 % 9973
+            )
+            .into_bytes()
+        })
+        .collect();
+    vec![
+        ("empty", Vec::new()),
+        ("one byte", vec![7]),
+        ("zeros", vec![0; BYTES]),
+        ("noise", noise),
+        ("near matches", near_matches),
+        ("two letters", two_letters),
+        ("shared chains", shared_chains),
+        ("log", log),
+    ]
+}
+
+#[test]
+fn no_content_within_the_byte_limit_needs_more_than_the_derived_work() {
+    let defaults = StreamFullBundleLimits::default();
+    assert_eq!(
+        defaults.max_compression_work,
+        defaults.ample_compression_work()
+    );
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let mut hardest = 0;
+        for (name, body) in contents() {
+            let (source, refs, ids, bytes) = one_file(format, body);
+            // The limits hold exactly this repository, so nothing else in the
+            // allowance can cover for a content that needs too much.
+            let mut limits = StreamFullBundleLimits::default();
+            limits.pack.max_total_expanded_bytes = bytes;
+            limits.pack.max_entries = 3;
+            limits.max_compression_work = limits.ample_compression_work();
+            let (_, receipt) = export(&source, format, &refs, None, &ids, &limits)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            hardest = hardest.max(receipt.compression_work() / bytes as u64);
+        }
+        // The contents really are hard: more than twice what source code needs.
+        assert!(hardest > 25, "{hardest} units for each byte at most");
+    }
+    let mut endless = defaults;
+    endless.pack.max_total_expanded_bytes = usize::MAX;
+    assert_eq!(endless.ample_compression_work(), u64::MAX);
+}
+
+#[test]
+fn a_work_refusal_names_the_whole_allowance_and_what_was_complete() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let (source, refs, ids, _) = one_file(format, vec![b'x'; 50_000]);
+        let mut limits = StreamFullBundleLimits::default();
+        let (_, receipt) = export(&source, format, &refs, None, &ids, &limits).unwrap();
+        for limit in [0, 1, 1_000, receipt.compression_work() - 1] {
+            limits.max_compression_work = limit;
+            let error = export(&source, format, &refs, None, &ids, &limits).unwrap_err();
+            let StreamFullBundleError::Bundle(FullBundleError::CompressionWork {
+                limit: named,
+                objects,
+                bytes,
+            }) = &error
+            else {
+                panic!("limit {limit}: {error:?}");
+            };
+            assert_eq!(*named, limit);
+            let complete: usize = ids[..*objects]
+                .iter()
+                .map(|id| source.objects[id].body().len())
+                .sum();
+            assert!(*objects < ids.len());
+            assert_eq!(*bytes, complete);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("more than {limit} work units"))
+            );
+        }
+        limits.max_compression_work = receipt.compression_work();
+        export(&source, format, &refs, None, &ids, &limits).unwrap();
+    }
+}
+
+#[test]
+fn every_output_limit_that_is_too_small_is_refused_as_an_output_limit() {
+    let format = ObjectFormat::Sha1;
+    let (source, refs, commit) = corpus(format);
+    let ids: Vec<_> = source.objects.keys().copied().collect();
+    let baseline = StreamFullBundleLimits::default();
+    let (_, receipt) = export(&source, format, &refs, Some(commit), &ids, &baseline).unwrap();
+    for (of_pack, exact, from) in [
+        (false, receipt.bundle_bytes(), receipt.header_bytes()),
+        (true, receipt.pack_bytes(), 0),
+    ] {
+        for bytes in from..=exact {
+            let mut limits = baseline.clone();
+            if of_pack {
+                limits.pack.max_input_bytes = bytes;
+            } else {
+                limits.envelope.max_bundle_bytes = bytes;
+            }
+            let result = export(&source, format, &refs, Some(commit), &ids, &limits);
+            if bytes == exact {
+                result.unwrap();
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    StreamFullBundleError::Bundle(
+                        FullBundleError::Limit("bundle bytes")
+                            | FullBundleError::Write(PackWriteError::OutputLimit { .. })
+                    )
+                ),
+                "{bytes} of {exact} bytes: {error:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn cancellation_at_preflight_source_hashing_compression_or_output_never_completes() {
     let format = ObjectFormat::Sha1;

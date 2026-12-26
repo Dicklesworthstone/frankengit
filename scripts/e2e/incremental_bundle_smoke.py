@@ -68,7 +68,8 @@ def run_format(binary, algorithm, streaming=False):
                 refused_path = root / "limited.bundle"
                 limited = list(command)
                 limited[5] = refused_path
-                invoke(binary, limited + extra, code=2)
+                refusal = invoke(binary, limited + extra, code=2).stderr.decode()
+                require(extra[0] in refusal and "fg serve" not in refusal, f"refusal names {extra[0]}: {refusal}")
                 require(not refused_path.exists() and refs(source) == before_source, "limit refusal published output or changed source")
                 no_stages()
             for invalid in (f["blob"], "f" * len(f["base"])):

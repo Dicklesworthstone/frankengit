@@ -15,7 +15,10 @@ use fgit_crypto::{
     DigestHasher, GitHashAlgorithm, GitObjectHasher, NativeObjectIdentity, Sha1, Sha1Hasher,
     Sha256, Sha256Hasher,
 };
-use fgit_deflate::{CancellationProbe, DeflateLimits, Deflater};
+use fgit_deflate::{
+    CancellationProbe, DeflateBlockKind, DeflateLimits, DeflateProfile, DeflateRefusal, Deflater,
+    Resource,
+};
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, TagTargetType, parse_annotated_tag,
     parse_object_body, required_ref_target_kind,
@@ -30,6 +33,27 @@ use crate::{
 };
 
 const CHUNK_BYTES: usize = 16 * 1024;
+
+/// The frozen compression policy of every stream that this module encodes.
+const COMPRESSION: DeflateProfile = PackWriteProfile::COMPRESSED_NO_DELTA_V1.compression;
+
+/// Work that one input byte can cost at most. The encoder charges one unit to
+/// accept the byte and one for each match decision. A candidate costs at most
+/// one unit more than the bytes it has in common, and a decision looks at no
+/// more than `max_match_chain` candidates. Without a match (fewer than three
+/// common bytes) that is 1 + 3 * chain units for one byte; a match of L bytes
+/// costs at most 1 + (L + 1) * chain for L bytes, which is less per byte. The
+/// last unit covers the charges for each input chunk and each 32 KiB block.
+///
+/// Measured: zeros 2, random bytes 3.5, Rust source 11, generated log lines
+/// 37, a file made of three-byte near matches 40 units for each byte.
+const MAX_WORK_PER_BYTE: u64 = 3 + 3 * COMPRESSION.max_match_chain as u64;
+/// Rounding of the two per-chunk charges, and the end of the stream.
+const MAX_WORK_PER_OBJECT: u64 = 3;
+const _: () = assert!(
+    matches!(COMPRESSION.block_kind, DeflateBlockKind::Fixed) && !COMPRESSION.lazy_matching,
+    "MAX_WORK_PER_BYTE was derived for the greedy fixed-Huffman encoder"
+);
 
 /// OID ordering is separate from the materializing planner's type/recency/path
 /// ordering. Only its frozen no-delta compression policy is shared.
@@ -59,18 +83,35 @@ pub struct StreamFullBundleLimits {
     /// Counts every parsed graph edge, including repeated edges and gitlinks.
     pub max_graph_edges: usize,
     /// One exact deterministic encoder-work allowance across all zlib members.
+    /// The default is [`Self::ample_compression_work`] of the default limits. A
+    /// caller that raises a byte or object limit sets this value again.
     pub max_compression_work: u64,
+}
+
+impl StreamFullBundleLimits {
+    /// The compression work that no selection within these object and byte
+    /// limits can exceed. With this allowance the byte limit always ends an
+    /// oversized export, never the work limit. It stays finite.
+    #[must_use]
+    pub fn ample_compression_work(&self) -> u64 {
+        let bytes = u64::try_from(self.pack.max_total_expanded_bytes).unwrap_or(u64::MAX);
+        bytes
+            .saturating_mul(MAX_WORK_PER_BYTE)
+            .saturating_add(u64::from(self.pack.max_entries).saturating_mul(MAX_WORK_PER_OBJECT))
+    }
 }
 
 impl Default for StreamFullBundleLimits {
     fn default() -> Self {
-        Self {
+        let mut limits = Self {
             pack: PackLimits::default(),
             envelope: FullBundleLimits::default(),
             max_streamed_blob_bytes: 32 * 1024 * 1024,
             max_graph_edges: 1_000_000,
-            max_compression_work: 1_000_000_000,
-        }
+            max_compression_work: 0,
+        };
+        limits.max_compression_work = limits.ample_compression_work();
+        limits
     }
 }
 
@@ -316,7 +357,12 @@ fn write_bundle_stream<W: Write + ?Sized>(
     };
     checkpoint(&mut control)?;
     if limits.max_compression_work == 0 {
-        return Err(FullBundleError::Limit("compression work").into());
+        return Err(FullBundleError::CompressionWork {
+            limit: 0,
+            objects: 0,
+            bytes: 0,
+        }
+        .into());
     }
     let ids = selected_ids(format, selected, limits, &mut control)?;
     let boundary = prerequisite_ids(format, prerequisites, &ids, external, &mut control)?;
@@ -347,7 +393,7 @@ fn write_bundle_stream<W: Write + ?Sized>(
     emitter.emit(&pack_header(count), true, &mut control)?;
     let mut total_object_bytes = 0_usize;
     let mut compression_work = 0_u64;
-    for id in &ids {
+    for (complete, id) in ids.iter().enumerate() {
         checkpoint(&mut control)?;
         let opened = source.open_blob(id);
         checkpoint(&mut control)?;
@@ -398,6 +444,7 @@ fn write_bundle_stream<W: Write + ?Sized>(
             }
             .into());
         }
+        let complete_bytes = total_object_bytes;
         total_object_bytes = total_object_bytes
             .checked_add(length)
             .ok_or(FullBundleError::Limit("source bytes"))?;
@@ -420,27 +467,50 @@ fn write_bundle_stream<W: Write + ?Sized>(
             true,
             &mut control,
         )?;
+        let out_of_work = FullBundleError::CompressionWork {
+            limit: limits.max_compression_work,
+            objects: complete,
+            bytes: complete_bytes,
+        };
+        // Each member gets the rest of the shared allowances. Its own refusal
+        // would name that rest, a number that no caller has ever set.
+        let refused = |error: DeflateRefusal| -> StreamFullBundleError {
+            match error {
+                DeflateRefusal::ResourceLimit {
+                    resource: Resource::WorkUnits,
+                    ..
+                } => out_of_work.clone().into(),
+                DeflateRefusal::ResourceLimit {
+                    resource: Resource::OutputBytes,
+                    ..
+                } => FullBundleError::Limit("bundle bytes").into(),
+                error => PackWriteError::from(error).into(),
+            }
+        };
         let remaining_work = limits
             .max_compression_work
             .checked_sub(compression_work)
             .filter(|left| *left > 0)
-            .ok_or(FullBundleError::Limit("compression work"))?;
+            .ok_or_else(|| out_of_work.clone())?;
+        let room = emitter.remaining_pack_bytes().min(
+            limits
+                .envelope
+                .max_bundle_bytes
+                .saturating_sub(emitter.bytes),
+        );
+        // No member fits into fewer bytes, and the encoder would refuse such an
+        // allowance as an invalid configuration.
+        if room < 6 {
+            return Err(FullBundleError::Limit("bundle bytes").into());
+        }
         let compression_limits = DeflateLimits {
             max_input_bytes: input_limit.max(1),
-            max_output_bytes: emitter.remaining_pack_bytes().min(
-                limits
-                    .envelope
-                    .max_bundle_bytes
-                    .saturating_sub(emitter.bytes),
-            ),
+            max_output_bytes: room,
             max_work_units: remaining_work,
             ..DeflateLimits::GIT_OBJECT
         };
-        let mut encoder = Deflater::new(
-            compression_limits,
-            PackWriteProfile::COMPRESSED_NO_DELTA_V1.compression,
-        )
-        .map_err(PackWriteError::from)?;
+        let mut encoder =
+            Deflater::new(compression_limits, COMPRESSION).map_err(PackWriteError::from)?;
         emitter.emit(&encoder.take_output(), true, &mut control)?;
         match object {
             SourceBody::Buffered(object) => {
@@ -448,7 +518,7 @@ fn write_bundle_stream<W: Write + ?Sized>(
                     checkpoint(&mut control)?;
                     encoder
                         .push_with_control(chunk, &mut control)
-                        .map_err(PackWriteError::from)?;
+                        .map_err(refused)?;
                     emitter.emit(&encoder.take_output(), true, &mut control)?;
                 }
             }
@@ -475,7 +545,7 @@ fn write_bundle_stream<W: Write + ?Sized>(
                     }
                     encoder
                         .push_with_control(&chunk[..filled], &mut control)
-                        .map_err(PackWriteError::from)?;
+                        .map_err(refused)?;
                     emitter.emit(&encoder.take_output(), true, &mut control)?;
                     if filled < chunk.len() {
                         break;
@@ -486,9 +556,7 @@ fn write_bundle_stream<W: Write + ?Sized>(
                 checkpoint(&mut control)?;
             }
         }
-        encoder
-            .finish_with_control(&mut control)
-            .map_err(PackWriteError::from)?;
+        encoder.finish_with_control(&mut control).map_err(refused)?;
         emitter.emit(&encoder.take_output(), true, &mut control)?;
         encoder
             .receipt()

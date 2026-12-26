@@ -42,7 +42,10 @@ fn streaming_options_keep_byte_object_and_work_bounds_independent() {
     assert_eq!(defaults.query.limits.pack.max_index_entries, 100_000);
     assert_eq!(defaults.query.limits.envelope.max_references, 4096);
     assert_eq!(defaults.query.limits.max_graph_edges, 1_000_000);
-    assert_eq!(defaults.query.limits.max_compression_work, 1_000_000_000);
+    assert_eq!(
+        defaults.query.limits.max_compression_work,
+        defaults.query.limits.ample_compression_work()
+    );
     let wide = parse(&arguments(&[
         "--max-output-mib",
         "16384",
@@ -122,7 +125,7 @@ fn every_limit_has_a_permitted_boundary_and_refused_successor() {
         ("--max-objects", 1_000_000),
         ("--max-refs", 1_000_000),
         ("--max-edges", 8_000_000),
-        ("--max-compression-work", 1_000_000_000_000),
+        ("--max-compression-work", MAX_WORK),
         ("--timeout-secs", 3600),
     ] {
         assert!(parse(&arguments(&[flag, "1"])).is_ok(), "{flag}");
@@ -235,4 +238,43 @@ fn receipt_observer_failure_never_erases_durable_publication() {
             assert_eq!(output.bytes, b"{\"bundle_created\":true}\n");
         }
     }
+}
+
+#[test]
+fn the_work_allowance_follows_the_byte_limit_unless_it_is_given() {
+    let work = |extra: &[&str]| {
+        parse(&arguments(extra))
+            .unwrap()
+            .query
+            .limits
+            .max_compression_work
+    };
+    let default = work(&[]);
+    // FrankenGit's own source needs 11.1 units for each byte, ordinary log
+    // files more than 37 (frankengit-vdkb1).
+    assert!(default >= 128 * MIB * 40);
+    assert!(work(&["--max-expanded-mib", "256"]) > 2 * default - default / 100);
+    assert!(work(&["--max-expanded-mib", "1"]) < default / 100);
+    // The order of the two options does not matter, and an explicit value is
+    // never widened.
+    for given in [
+        ["--max-compression-work", "7", "--max-expanded-mib", "256"],
+        ["--max-expanded-mib", "256", "--max-compression-work", "7"],
+    ] {
+        assert_eq!(work(&given), 7);
+    }
+    // Every derived allowance can also be given explicitly.
+    let largest = work(&["--max-expanded-mib", "16384", "--max-objects", "1000000"]);
+    assert!(largest <= MAX_WORK);
+    assert_eq!(
+        work(&["--max-compression-work", &largest.to_string()]),
+        largest
+    );
+    assert!(
+        parse(&arguments(&[
+            "--max-compression-work",
+            &(MAX_WORK + 1).to_string()
+        ]))
+        .is_err()
+    );
 }

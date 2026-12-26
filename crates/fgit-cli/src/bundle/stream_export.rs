@@ -1,5 +1,6 @@
 //! Explicit streaming Git-only export with caller-owned local publication.
 mod incremental;
+mod limits;
 mod local_file;
 
 use std::collections::BTreeSet;
@@ -15,6 +16,8 @@ use super::quote;
 use local_file::OwnedExport;
 
 const MIB: u64 = 1024 * 1024;
+/// Above the allowance that the largest byte and object limits lead to.
+const MAX_WORK: u64 = 10_000_000_000_000;
 pub(super) const USAGE: &str =
     "usage: fg bundle export <storage-root> <tenant-id> <repository-id> <new-bundle-file>
   --streaming --trusted-local [--object-format sha1|sha256]
@@ -40,10 +43,13 @@ The buffered object-byte default and ceiling are 32 MiB. The independent blob
 allowance defaults to 32 MiB and accepts 1..16384 MiB. A larger blob allowance
 does not widen metadata allocation or aggregate expanded bytes. Object count defaults to 100000,
 and ref-header count to 4096 (including HEAD); both have a ceiling of 1000000.
-Graph edges default to 1000000 (ceiling 8000000); compression work defaults to
-1000000000 (ceiling 1000000000000). Limits are independent; raising a byte limit
-does not raise work, object, header or graph limits. Timeout defaults to 300
-seconds, accepts 1..3600, and is narrowed by an explicit global timeout.
+Graph edges default to 1000000 (ceiling 8000000). Limits are independent; raising
+a byte limit does not raise object, header or graph limits. Without
+--max-compression-work the work allowance follows --max-expanded-mib and never
+ends an export before the byte limit does; an explicit N (1..10000000000000) is
+exact and bounds processor time. A refusal names the option that was too small.
+Timeout defaults to 300 seconds, accepts 1..3600, and is narrowed by an explicit
+global timeout.
 
 The Unix output parent must already exist, use ordinary non-symlink components,
 and stay under the local operator's control. A fresh private file is staged
@@ -174,13 +180,16 @@ fn parse_full(args: &[String]) -> Result<Options, String> {
                 query.limits.max_graph_edges = number(flag, value, 8_000_000)? as usize;
             }
             "--max-compression-work" => {
-                query.limits.max_compression_work = number(flag, value, 1_000_000_000_000)?;
+                query.limits.max_compression_work = number(flag, value, MAX_WORK)?;
             }
             "--timeout-secs" => {
                 query.timeout = Duration::from_secs(number(flag, value, 3600)?);
             }
             _ => return Err(format!("unknown streaming export option {flag}")),
         }
+    }
+    if !seen.contains("--max-compression-work") {
+        query.limits.max_compression_work = query.limits.ample_compression_work();
     }
     if !seen.contains("--streaming") || !seen.contains("--trusted-local") {
         return Err("streaming export requires both --streaming and --trusted-local".into());
@@ -305,7 +314,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
                     &mut allow_work,
                 ))
         };
-        exported.map_err(|error| error.to_string())
+        exported.map_err(|error| limits::refusal_text(&error, &options.query))
     })();
     // Every successfully opened node closes, including after failed reads.
     let shutdown = node.shutdown().map_err(|error| error.to_string());

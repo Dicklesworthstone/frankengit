@@ -40,6 +40,13 @@ pub enum FullBundleError {
     Invalid(&'static str),
     Unsupported(&'static str),
     Limit(&'static str),
+    /// The shared compression allowance ran out. `objects` with `bytes` of
+    /// source were complete by then; `limit` is the whole allowance.
+    CompressionWork {
+        limit: u64,
+        objects: usize,
+        bytes: usize,
+    },
     FormatMismatch,
     MissingObject(ObjectId),
     UnreachableObject(ObjectId),
@@ -48,6 +55,17 @@ pub enum FullBundleError {
 }
 impl std::fmt::Display for FullBundleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::CompressionWork {
+            limit,
+            objects,
+            bytes,
+        } = self
+        {
+            return write!(
+                f,
+                "full Git bundle refused: compression needs more than {limit} work units; {objects} objects with {bytes} bytes were done"
+            );
+        }
         write!(f, "full Git bundle refused: {self:?}")
     }
 }
