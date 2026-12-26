@@ -77,6 +77,40 @@ class PowerCutStatesUnitTests(unittest.TestCase):
         self.assertGreaterEqual(counts_a["possible"], counts_a["pruned_unique"])
         self.assertEqual(counts_a["pruned_irrelevant_files"], 1)
 
+    def test_mid_operation_cut_excludes_files_created_and_synced_after_cut_ts(self) -> None:
+        root = Path("/tmp/fake-store")
+        trace = "\n".join(
+            [
+                f'100 1002.000000 openat(AT_FDCWD, "{root}/objects/early.bin", O_WRONLY|O_CREAT|O_EXCL, 0600) = 5<{root}/objects/early.bin> <0.000010>',
+                f'100 1002.100000 write(5<{root}/objects/early.bin>, "EARLY", 5) = 5 <0.000010>',
+                f'100 1005.100000 openat(AT_FDCWD, "{root}/objects/later.bin", O_WRONLY|O_CREAT|O_EXCL, 0600) = 6<{root}/objects/later.bin> <0.000010>',
+                f'100 1005.150000 write(6<{root}/objects/later.bin>, "LATER", 5) = 5 <0.000010>',
+                f"100 1005.200000 fsync(6<{root}/objects/later.bin>) = 0 <0.000010>",
+                f"100 1005.250000 fsync(7<{root}/objects>) = 0 <0.000010>",
+            ]
+        )
+        before_map = {"authority.fsqlite": b"A" * 4096}
+        after_map = {
+            "authority.fsqlite": b"A" * 4096,
+            "objects/early.bin": b"EARLY",
+            "objects/later.bin": b"LATER",
+        }
+        info = pcs.parse_trace_operations(trace, root)
+        cut = pcs.evaluate_cut_durability(info, set(before_map), set(after_map), cut_ts=1003.0)
+        self.assertIn("objects/later.bin", cut["created_after_cut"])
+        self.assertIn("objects/early.bin", cut["relevant_unsynced"])
+        self.assertNotIn("objects/later.bin", cut["relevant_unsynced"])
+
+        states, _ = pcs.plan_power_cut_states(before_map, after_map, cut, seed=7, random_samples=1)
+        self.assertGreaterEqual(len(states), 2)
+        for st in states:
+            self.assertNotIn(
+                "objects/later.bin",
+                st["files"],
+                f"file created after cut_ts leaked into state {st['name']}",
+            )
+            self.assertIsNone(st["overrides"].get("objects/later.bin"))
+
     def test_ac2_planted_missing_pack_sync_surfaces_file(self) -> None:
         root = Path("/tmp/fake-store")
         trace = "\n".join(

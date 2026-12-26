@@ -683,6 +683,7 @@ def evaluate_cut_durability(
     synced_files: set[str] = set()
     synced_dirs: set[str] = set()
     written_files: set[str] = set()
+    existed_at_cut: set[str] = set(before_files)
 
     for ev in trace_info["ops"]:
         if cut_ts is not None and ev["ts"] > cut_ts:
@@ -691,6 +692,7 @@ def evaluate_cut_durability(
         rel = ev["rel"]
         if kind in ("write", "truncate"):
             written_files.add(rel)
+            existed_at_cut.add(rel)
             if is_shm_or_mmap_only(rel):
                 mmap_touched.add(rel)
             else:
@@ -699,10 +701,14 @@ def evaluate_cut_durability(
             if is_shm_or_mmap_only(rel):
                 mmap_touched.add(rel)
         elif kind == "creat":
+            existed_at_cut.add(rel)
             if rel not in before_files:
                 unsynced_names[rel] = ev.get("dir_rel", os.path.dirname(rel) or ".")
         elif kind in ("rename", "link"):
             src_rel = ev.get("src_rel")
+            existed_at_cut.add(rel)
+            if src_rel and kind == "rename":
+                existed_at_cut.discard(src_rel)
             if src_rel and src_rel in dirty_data:
                 dirty_data.add(rel)
                 if kind == "rename":
@@ -712,6 +718,7 @@ def evaluate_cut_durability(
             unsynced_names[rel] = ev.get("dir_rel", os.path.dirname(rel) or ".")
             written_files.add(rel)
         elif kind == "unlink":
+            existed_at_cut.discard(rel)
             dirty_data.discard(rel)
             unsynced_names.pop(rel, None)
         elif kind == "sync":
@@ -726,12 +733,20 @@ def evaluate_cut_durability(
             dirty_data.clear()
             unsynced_names.clear()
 
-    # Any -shm file present in before or after ALWAYS counts as never synced.
-    for rel in before_files | after_files:
+    created_after_cut = (
+        sorted(rel for rel in after_files if rel not in existed_at_cut)
+        if cut_ts is not None
+        else []
+    )
+    created_after_set = set(created_after_cut)
+    visible_files = before_files | (after_files - created_after_set)
+
+    # Any -shm file present in visible files ALWAYS counts as never synced.
+    for rel in visible_files:
         if is_shm_or_mmap_only(rel):
             mmap_touched.add(rel)
 
-    all_unsynced = (dirty_data | set(unsynced_names.keys()) | mmap_touched) & (before_files | after_files)
+    all_unsynced = (dirty_data | set(unsynced_names.keys()) | mmap_touched) & visible_files
     relevant_unsynced = sorted(p for p in all_unsynced if is_startup_relevant(p))
     pruned_irrelevant = sorted(p for p in all_unsynced if not is_startup_relevant(p))
 
@@ -743,6 +758,7 @@ def evaluate_cut_durability(
         "dirty_data": sorted(dirty_data),
         "unsynced_names": sorted(unsynced_names.keys()),
         "mmap_or_shm": sorted(mmap_touched),
+        "created_after_cut": created_after_cut,
         "all_unsynced": sorted(all_unsynced),
         "relevant_unsynced": relevant_unsynced,
         "pruned_irrelevant": pruned_irrelevant,
@@ -783,12 +799,18 @@ def plan_power_cut_states(
     """
     relevant_unsynced: list[str] = cut_eval["relevant_unsynced"]
     all_unsynced: list[str] = cut_eval["all_unsynced"]
+    created_after_cut: set[str] = set(cut_eval.get("created_after_cut", []))
+    base_after_map: dict[str, bytes] = {
+        k: v for k, v in after_map.items() if k not in created_after_cut
+    }
 
     # Combinatorial upper bound across all unsynced files (including startup-irrelevant ones).
     possible_total = 1 << min(len(all_unsynced), 30)
 
     def make_state(name: str, overrides: dict[str, bytes | None]) -> dict[str, Any]:
-        files: dict[str, bytes | None] = dict(after_map)
+        full_overrides: dict[str, bytes | None] = {rel: None for rel in created_after_cut}
+        full_overrides.update(overrides)
+        files: dict[str, bytes | None] = dict(base_after_map)
         for rel, val in overrides.items():
             if val is None:
                 files.pop(rel, None)
@@ -804,7 +826,7 @@ def plan_power_cut_states(
             h.update(hashlib.sha256(data).digest())
         return {
             "name": name,
-            "overrides": overrides,
+            "overrides": full_overrides,
             "files": files,
             "signature": h.hexdigest(),
         }
@@ -994,6 +1016,8 @@ def run_traced_cmd(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     timeout: int = 90,
+    kill_on_sync_when: int | None = None,
+    kill_on_sync_path: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = ["strace", "-f"]
     if use_seccomp:
@@ -1010,6 +1034,12 @@ def run_traced_cmd(
         "inject=io_uring_setup:error=ENOSYS",
         "-o",
         str(trace_out),
+    ]
+    if kill_on_sync_path is not None:
+        cmd += ["-P", str(kill_on_sync_path)]
+    if kill_on_sync_when is not None:
+        cmd += ["-e", f"inject=fsync,fdatasync:signal=KILL:when={kill_on_sync_when}"]
+    cmd += [
         "--",
         *argv,
     ]
@@ -1078,6 +1108,8 @@ def start_http_server(
     use_seccomp: bool = True,
     allow_receive: bool = True,
     allow_pulls: bool = True,
+    kill_on_sync_when: int | None = None,
+    kill_on_sync_path: Path | None = None,
 ) -> tuple[subprocess.Popen[str], Any, str]:
     if stop_file.exists():
         stop_file.unlink()
@@ -1115,6 +1147,12 @@ def start_http_server(
             "inject=io_uring_setup:error=ENOSYS",
             "-o",
             str(strace_out),
+        ]
+        if kill_on_sync_path is not None:
+            cmd += ["-P", str(kill_on_sync_path)]
+        if kill_on_sync_when is not None:
+            cmd += ["-e", f"inject=fsync,fdatasync:signal=KILL:when={kill_on_sync_when}"]
+        cmd += [
             "--",
             *fg_argv,
         ]
@@ -1621,6 +1659,224 @@ def seed_repository(
         "incarnation": incarnation,
         "main_oid": main_oid,
         "pr_oid": pr_oid,
+    }
+
+
+def run_mid_checkpoint_torn_db_cut(
+    *,
+    op_name: str,
+    cut_label: str,
+    fg_bin: Path,
+    git_bin: Path,
+    fmt: str,
+    area: Path,
+    seed_storage: Path,
+    src: Path,
+    base_oid: str,
+    home: Path,
+    owner_token: str,
+    reviewer_token: str,
+    seed: int,
+    use_seccomp: bool,
+    disk_budget: DiskBudget,
+    logger: StepLogger,
+    num_pushes: int = 4,
+    num_states: int = 4,
+    expect_failure: bool = False,
+) -> dict[str, Any]:
+    """Real mid-checkpoint cut using `strace -P authority.fsqlite -e inject=fsync,fdatasync:signal=KILL:when=1`.
+
+    Pass 1 runs an unkilled traced checkpoint to determine from the actual syscall trace
+    whether `authority.fsqlite-wal` was synced before the first DB write during checkpoint.
+    Pass 2 kills the server on entering the FIRST sync of `authority.fsqlite`, capturing
+    the genuine on-disk files at that exact instant, diffs the written-but-unsynced DB pages,
+    and tests torn DB page subsets (reverting the WAL ONLY when the trace proves the WAL
+    was NOT synced before the first DB write).
+    """
+    t0 = time.monotonic()
+    area.mkdir(parents=True, exist_ok=True)
+    env_auth = git_env(git_bin, home, token=owner_token)
+    db_name = "authority.fsqlite"
+    wal_name = "authority.fsqlite-wal"
+
+    def run_pushes_and_stop(root: Path, trace_file: Path, kill_at_db_sync: bool, tag: str) -> tuple[str, Path]:
+        creds_p = area / f"creds-{tag}"
+        stop_p = area / f"stop-{tag}"
+        err_p = area / f"err-{tag}"
+        make_credentials_file(fg_bin, root, creds_p, owner_token, reviewer_token)
+        proc, fh, url = start_http_server(
+            fg_bin,
+            root,
+            creds_p,
+            stop_p,
+            err_p,
+            strace_out=trace_file,
+            use_seccomp=use_seccomp,
+            allow_pulls=False,
+            kill_on_sync_path=(root / db_name) if kill_at_db_sync else None,
+            kill_on_sync_when=1 if kill_at_db_sync else None,
+        )
+        try:
+            assert run_cmd([str(git_bin), "checkout", "-q", "-B", f"ckpt-{tag}", base_oid], cwd=src, env=env_auth).returncode == 0
+            for idx in range(num_pushes):
+                (src / f"ckpt_{tag}_{idx}.txt").write_text(
+                    f"ckpt-{tag}-{idx}-" + ("Q" * 3072) + "\n", encoding="utf-8"
+                )
+                assert run_cmd([str(git_bin), "add", "."], cwd=src, env=env_auth).returncode == 0
+                assert run_cmd([str(git_bin), "commit", "-q", "-m", f"ckpt {tag} {idx}"], cwd=src, env=env_auth).returncode == 0
+                p = run_cmd([str(git_bin), "push", "-q", url, "HEAD:refs/heads/main"], cwd=src, env=env_auth)
+                if p.returncode != 0:
+                    raise RuntimeError(f"checkpoint push {tag}/{idx} failed: {p.stderr}")
+            tip = run_cmd([str(git_bin), "rev-parse", "HEAD"], cwd=src, env=env_auth).stdout.strip()
+            before_stop = area / f"before-stop-{tag}"
+            if before_stop.exists():
+                shutil.rmtree(before_stop)
+            shutil.copytree(root, before_stop, symlinks=True)
+        finally:
+            stop_http_server(proc, fh, stop_p, kill=False)
+        return tip, before_stop
+
+    # Pass 1: full trace (unkilled) to prove whether WAL was synced before first DB write.
+    probe_root = area / "probe_store"
+    shutil.copytree(seed_storage, probe_root, symlinks=True)
+    probe_trace = area / "probe_trace.log"
+    _, probe_before = run_pushes_and_stop(probe_root, probe_trace, False, "probe")
+    probe_info = parse_trace_operations(probe_trace.read_text(encoding="utf-8", errors="replace"), probe_root)
+    db_writes = [o["ts"] for o in probe_info["ops"] if o["kind"] == "write" and o["rel"] == db_name]
+    db_syncs = [o["ts"] for o in probe_info["ops"] if o["kind"] == "sync" and o["rel"] == db_name]
+    wal_writes = [o["ts"] for o in probe_info["ops"] if o["kind"] == "write" and o["rel"] == wal_name]
+    wal_syncs = [o.get("end_ts", o["ts"]) for o in probe_info["ops"] if o["kind"] == "sync" and o["rel"] == wal_name]
+    if not db_writes or not db_syncs:
+        raise RuntimeError(
+            f"{op_name}:{cut_label} observed no DB checkpoint writes/syncs "
+            f"(writes={len(db_writes)}, syncs={len(db_syncs)})"
+        )
+    ckpt_start = (
+        min(w for w in db_writes if w > max(wal_writes))
+        if (wal_writes and max(wal_writes) < max(db_writes))
+        else min(db_writes)
+    )
+    prior_wal_writes = [w for w in wal_writes if w < ckpt_start]
+    if prior_wal_writes:
+        last_wal_write_before_ckpt = max(prior_wal_writes)
+        log_safe = any(last_wal_write_before_ckpt < s < ckpt_start for s in wal_syncs)
+    else:
+        log_safe = True
+    shutil.rmtree(probe_root, ignore_errors=True)
+    shutil.rmtree(probe_before, ignore_errors=True)
+
+    # Pass 2: real strace SIGKILL on entering the FIRST sync of authority.fsqlite!
+    cut_store = area / "cut_store"
+    shutil.copytree(seed_storage, cut_store, symlinks=True)
+    log_at_start = (cut_store / wal_name).read_bytes() if (cut_store / wal_name).is_file() else b""
+    kill_trace = area / "kill_trace.log"
+    tip, before_stop = run_pushes_and_stop(cut_store, kill_trace, True, "kill")
+    at_cut = area / "at_cut"
+    shutil.copytree(cut_store, at_cut, symlinks=True)
+
+    old_db = (before_stop / db_name).read_bytes()
+    new_db = (at_cut / db_name).read_bytes()
+    n_pages = (max(len(old_db), len(new_db)) + PAGE_SIZE - 1) // PAGE_SIZE
+    changed_pages = [
+        p
+        for p in range(n_pages)
+        if old_db[p * PAGE_SIZE : (p + 1) * PAGE_SIZE] != new_db[p * PAGE_SIZE : (p + 1) * PAGE_SIZE]
+    ]
+    if not changed_pages:
+        raise RuntimeError(
+            f"{op_name}:{cut_label} cut at first DB sync yielded 0 written-but-unsynced DB pages"
+        )
+
+    rng = random.Random(seed)
+    failures: list[dict[str, Any]] = []
+    verdicts: list[dict[str, Any]] = []
+    for n in range(num_states):
+        disk_budget.check(f"{op_name}/{cut_label}/state-{n}")
+        st_dir = area / f"torn_state_{n}"
+        sc_dir = area / f"torn_verify_{n}"
+        shutil.copytree(at_cut, st_dir, symlinks=True)
+        image = bytearray(old_db.ljust(max(len(old_db), len(new_db)), b"\x00"))
+        if n == 0:
+            kept = changed_pages[: max(1, len(changed_pages) // 2)]
+        else:
+            kept = [p for p in changed_pages if rng.random() < 0.5]
+            if not kept:
+                kept = [changed_pages[n % len(changed_pages)]]
+        for p in kept:
+            s_off = p * PAGE_SIZE
+            chunk = new_db[s_off : s_off + PAGE_SIZE].ljust(PAGE_SIZE, b"\x00")
+            image[s_off : s_off + PAGE_SIZE] = chunk
+        trimmed_len = max(len(old_db), (max(kept, default=0) + 1) * PAGE_SIZE)
+        trimmed_len = min(trimmed_len, max(len(old_db), len(new_db)))
+        (st_dir / db_name).write_bytes(bytes(image[:trimmed_len]))
+        if not log_safe:
+            # Trace proved WAL was NOT synced before the first DB write: power cut may drop it.
+            (st_dir / wal_name).write_bytes(log_at_start)
+
+        res = verify_recovered_state(
+            fg_bin=fg_bin,
+            git_bin=git_bin,
+            state_dir=st_dir,
+            scratch_dir=sc_dir,
+            fmt=fmt,
+            owner_token=owner_token,
+            reviewer_token=reviewer_token,
+            expected_check={"refs_equal": {"refs/heads/main": tip}},
+        )
+        verdict = {
+            "state": f"torn_db_pages:{len(kept)}/{len(changed_pages)}:log_safe={log_safe}",
+            "kept_pages": len(kept),
+            "changed_pages": len(changed_pages),
+            **res,
+        }
+        verdicts.append(verdict)
+        if not res["ok"]:
+            failures.append(verdict)
+        shutil.rmtree(st_dir, ignore_errors=True)
+        shutil.rmtree(sc_dir, ignore_errors=True)
+
+    shutil.rmtree(cut_store, ignore_errors=True)
+    shutil.rmtree(before_stop, ignore_errors=True)
+    shutil.rmtree(at_cut, ignore_errors=True)
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    passed = (len(failures) > 0) if expect_failure else (len(failures) == 0)
+    counts = {
+        "possible": 1 << min(len(changed_pages), 30),
+        "generated_raw": num_states,
+        "pruned_unique": num_states,
+        "built": num_states,
+        "changed_db_pages": len(changed_pages),
+        "log_synced_before_first_db_write": log_safe,
+        "selection_policy": f"real strace SIGKILL on first {db_name} sync + {num_states} seeded torn page subsets (seed={seed})",
+    }
+    logger.log(
+        step=f"{op_name}:{cut_label}",
+        fmt=fmt,
+        inp=(
+            f"op={op_name} cut={cut_label} changed_db_pages={len(changed_pages)} "
+            f"log_safe={log_safe} states={num_states}"
+        ),
+        expected="defect_detected" if expect_failure else "all_torn_db_states_recover_all_pushes",
+        actual=(
+            f"failures={len(failures)}/{num_states} changed_db_pages={len(changed_pages)} "
+            f"log_safe={log_safe}"
+            + (f" first_fail={failures[0]['state']}:{failures[0]['reason']}" if failures else "")
+        ),
+        exit_code=0 if passed else 1,
+        elapsed_ms=elapsed_ms,
+        extra={"counts": counts},
+    )
+    return {
+        "op": op_name,
+        "cut": cut_label,
+        "passed": passed,
+        "counts": counts,
+        "unsynced": [db_name] + ([] if log_safe else [wal_name]),
+        "changed_db_pages": len(changed_pages),
+        "log_synced_before_first_db_write": log_safe,
+        "failures": failures,
+        "verdicts": verdicts,
     }
 
 
@@ -2310,32 +2566,62 @@ def run_shard(
         )
         results.append(res)
 
-        # Cut 2: between two consecutive syncs during pack publication (either old or new state,
-        # must stay openable and consistent; doctor must agree with clone!).
+        # Cut 2: real mid-operation cuts inside pack publication using strace SIGKILL on
+        # entering sync #1 and sync #(N/2) on fresh copies of `before_d` so the files on disk
+        # ARE literally the state at that sync (zero later-synced files can ever leak in!).
         syncs = parsed_tr["sync_timestamps"]
-        if len(syncs) >= 2:
-            mid_ts = (syncs[0][0] + syncs[-1][0]) / 2.0
+        mid_whens = [1]
+        if len(syncs) >= 4:
+            mid_whens.append(max(2, len(syncs) // 2))
+        for cut_idx, when_n in enumerate(mid_whens, start=1):
+            mid_area = op_area / f"mid_sync_{when_n}"
+            mid_area.mkdir(exist_ok=True)
+            mid_store = mid_area / "store"
+            shutil.copytree(before_d, mid_store, symlinks=True)
+            mid_creds = mid_area / "creds"
+            make_credentials_file(fg_bin, mid_store, mid_creds, owner_token, reviewer_token)
+            mid_tr = mid_area / "kill_trace.log"
+            mid_proc, mid_fh, mid_url = start_http_server(
+                fg_bin,
+                mid_store,
+                mid_creds,
+                mid_area / "stop",
+                mid_area / "err",
+                strace_out=mid_tr,
+                use_seccomp=use_seccomp,
+                allow_pulls=False,
+                kill_on_sync_when=when_n,
+            )
+            try:
+                # Push the exact same commit onto the copy; server is SIGKILLed on sync #when_n.
+                _ = run_cmd([str(git_bin), "push", mid_url, "refs/heads/main"], cwd=src, env=env_auth)
+            finally:
+                stop_http_server(mid_proc, mid_fh, mid_area / "stop", kill=True)
+            mid_after = mid_area / "at_cut"
+            shutil.copytree(mid_store, mid_after, symlinks=True)
             res_mid = run_cut_and_verify(
                 op_name="pack_publication",
-                cut_label="between_syncs",
+                cut_label=f"mid_sync_when_{when_n}",
                 fg_bin=fg_bin,
                 git_bin=git_bin,
                 fmt=fmt,
-                area=op_area,
+                area=mid_area,
                 before_root=before_d,
-                after_root=after_d,
-                trace_text=trace_text,
-                traced_storage=storage,
+                after_root=mid_after,
+                trace_text=mid_tr.read_text(encoding="utf-8", errors="replace"),
+                traced_storage=mid_store,
                 owner_token=owner_token,
                 reviewer_token=reviewer_token,
                 expected_check={},
-                seed=seed + 8,
+                seed=seed + 80 + cut_idx,
                 disk_budget=budget,
                 logger=logger,
-                cut_ts=mid_ts,
+                random_samples=1,
                 allow_clean_refusal=True,
             )
             results.append(res_mid)
+            shutil.rmtree(mid_store, ignore_errors=True)
+            shutil.rmtree(mid_after, ignore_errors=True)
 
         # Optional AC 2 planted fault: strip one pack/object sync from the trace and prove
         # the suite catches the missing sync and names the exact file and cut.
@@ -2426,11 +2712,15 @@ def run_shard(
         shutil.rmtree(after_d, ignore_errors=True)
 
     # ------------------------------------------------------------------
-    # Operation: checkpoint (cuts inside checkpoint: torn DB + synced WAL + stale -shm)
+    # Operation: checkpoint (cuts inside checkpoint: stale -shm + real mid-checkpoint torn DB)
     # ------------------------------------------------------------------
     if "checkpoint" in ops_to_run:
         op_area = shard_root / "op_checkpoint"
         op_area.mkdir(exist_ok=True)
+        seed_for_ckpt = op_area / "seed_for_ckpt"
+        shutil.copytree(storage, seed_for_ckpt, symlinks=True)
+        base_ckpt_oid = ctx["main_oid"]
+
         before_d, after_d = op_area / "before", op_area / "after"
         shutil.copytree(storage, before_d, symlinks=True)
         tr = op_area / "trace.log"
@@ -2473,37 +2763,31 @@ def run_shard(
         )
         results.append(res_ckpt)
 
-        # Cut 2: torn DB mid-checkpoint with synced WAL vs unsynced WAL (based on trace!).
-        parsed_tr = parse_trace_operations(trace_text, storage)
-        db_writes = [ev["ts"] for ev in parsed_tr["ops"] if ev["kind"] == "write" and ev["rel"] == "authority.fsqlite"]
-        wal_syncs = [ev["end_ts"] for ev in parsed_tr["ops"] if ev["kind"] == "sync" and ev["rel"] == "authority.fsqlite-wal"]
-        db_syncs = [ev["ts"] for ev in parsed_tr["ops"] if ev["kind"] == "sync" and ev["rel"] == "authority.fsqlite"]
-        # Cut right before the DB sync (so DB writes are unsynced -> torn pages generated!).
-        cut_before_db_sync = (db_syncs[-1] - 1e-6) if db_syncs else None
-        wal_synced_before_db_write = bool(
-            wal_syncs and (not db_writes or min(wal_syncs) < max(db_writes))
-        )
-        res_torn = run_cut_and_verify(
+        # Cut 2: real strace SIGKILL on entering the FIRST sync of authority.fsqlite during
+        # checkpoint, producing genuinely torn DB pages + trace-verified WAL safety!
+        res_torn = run_mid_checkpoint_torn_db_cut(
             op_name="checkpoint",
             cut_label="mid_checkpoint_torn_db",
             fg_bin=fg_bin,
             git_bin=git_bin,
             fmt=fmt,
-            area=op_area,
-            before_root=before_d,
-            after_root=after_d if wal_synced_before_db_write else after_d,
-            trace_text=trace_text,
-            traced_storage=storage,
+            area=op_area / "real_mid_ckpt",
+            seed_storage=seed_for_ckpt,
+            src=src,
+            base_oid=base_ckpt_oid,
+            home=home,
             owner_token=owner_token,
             reviewer_token=reviewer_token,
-            expected_check={"refs_equal": {"refs/heads/main": oid_ckpt}},
             seed=seed + 11,
+            use_seccomp=use_seccomp,
             disk_budget=budget,
             logger=logger,
-            cut_ts=cut_before_db_sync,
-            random_samples=2,
+            num_pushes=4,
+            num_states=4,
+            expect_failure=False,
         )
         results.append(res_torn)
+        shutil.rmtree(seed_for_ckpt, ignore_errors=True)
         shutil.rmtree(before_d, ignore_errors=True)
         shutil.rmtree(mid_d, ignore_errors=True)
         shutil.rmtree(after_d, ignore_errors=True)
@@ -2661,6 +2945,56 @@ def run_shard(
                     logger=logger,
                 )
                 results.append(res)
+
+                # Real mid-operation cut inside outbox compaction (strace SIGKILL on sync #1).
+                cmp_mid_area = op_area / "compact_mid_sync_1"
+                cmp_mid_area.mkdir(exist_ok=True)
+                cmp_mid_store = cmp_mid_area / "store"
+                shutil.copytree(before_d, cmp_mid_store, symlinks=True)
+                cmp_mid_tr = cmp_mid_area / "kill_trace.log"
+                _ = run_traced_cmd(
+                    [
+                        str(fg_bin),
+                        "webhook",
+                        "compact",
+                        str(cmp_mid_store),
+                        TENANT_ID,
+                        REPO_ID,
+                        "--trusted-local",
+                        "--principal",
+                        PRINCIPAL_OWNER,
+                        "--object-format",
+                        fmt,
+                    ],
+                    cmp_mid_tr,
+                    use_seccomp=use_seccomp,
+                    kill_on_sync_when=1,
+                )
+                cmp_mid_after = cmp_mid_area / "at_cut"
+                shutil.copytree(cmp_mid_store, cmp_mid_after, symlinks=True)
+                res_cmp_mid = run_cut_and_verify(
+                    op_name="outbox_compaction",
+                    cut_label="mid_sync_when_1",
+                    fg_bin=fg_bin,
+                    git_bin=git_bin,
+                    fmt=fmt,
+                    area=cmp_mid_area,
+                    before_root=before_d,
+                    after_root=cmp_mid_after,
+                    trace_text=cmp_mid_tr.read_text(encoding="utf-8", errors="replace"),
+                    traced_storage=cmp_mid_store,
+                    owner_token=owner_token,
+                    reviewer_token=reviewer_token,
+                    expected_check={"refs_equal": {"refs/heads/main": ctx["main_oid"]}},
+                    seed=seed + 113,
+                    disk_budget=budget,
+                    logger=logger,
+                    random_samples=1,
+                    allow_clean_refusal=True,
+                )
+                results.append(res_cmp_mid)
+                shutil.rmtree(cmp_mid_store, ignore_errors=True)
+                shutil.rmtree(cmp_mid_after, ignore_errors=True)
                 shutil.rmtree(before_d, ignore_errors=True)
                 shutil.rmtree(after_d, ignore_errors=True)
 
@@ -2783,6 +3117,54 @@ def run_shard(
             logger=logger,
         )
         results.append(res)
+
+        # Real mid-operation cut inside garbage collection (strace SIGKILL on sync #1).
+        gc_mid_area = op_area / "gc_mid_sync_1"
+        gc_mid_area.mkdir(exist_ok=True)
+        gc_mid_store = gc_mid_area / "store"
+        shutil.copytree(before_d, gc_mid_store, symlinks=True)
+        gc_mid_tr = gc_mid_area / "kill_trace.log"
+        _ = run_traced_cmd(
+            [
+                str(fg_bin),
+                "gc",
+                str(gc_mid_store),
+                TENANT_ID,
+                REPO_ID,
+                "--trusted-local",
+                "--object-format",
+                fmt,
+                "--apply",
+            ],
+            gc_mid_tr,
+            use_seccomp=use_seccomp,
+            kill_on_sync_when=1,
+        )
+        gc_mid_after = gc_mid_area / "at_cut"
+        shutil.copytree(gc_mid_store, gc_mid_after, symlinks=True)
+        res_gc_mid = run_cut_and_verify(
+            op_name="garbage_collection",
+            cut_label="mid_sync_when_1",
+            fg_bin=fg_bin,
+            git_bin=git_bin,
+            fmt=fmt,
+            area=gc_mid_area,
+            before_root=before_d,
+            after_root=gc_mid_after,
+            trace_text=gc_mid_tr.read_text(encoding="utf-8", errors="replace"),
+            traced_storage=gc_mid_store,
+            owner_token=owner_token,
+            reviewer_token=reviewer_token,
+            expected_check={"refs_equal": {"refs/heads/main": ctx["main_oid"]}},
+            seed=seed + 115,
+            disk_budget=budget,
+            logger=logger,
+            random_samples=1,
+            allow_clean_refusal=True,
+        )
+        results.append(res_gc_mid)
+        shutil.rmtree(gc_mid_store, ignore_errors=True)
+        shutil.rmtree(gc_mid_after, ignore_errors=True)
         shutil.rmtree(before_d, ignore_errors=True)
         shutil.rmtree(after_d, ignore_errors=True)
 
@@ -2900,77 +3282,33 @@ def run_before_fg_control(
         elapsed_ms=0,
     )
 
-    # 3. Defect iq68j: torn checkpoint DB without prior WAL sync leaves store unreadable.
-    pre_ckpt = area / "d3_pre_ckpt"
-    # Orderly stop to flush baseline DB pages first.
-    proc, fh, url = start_http_server(before_fg, storage, creds, area / "d3_init_stop", area / "d3_init_err", allow_pulls=False)
-    stop_http_server(proc, fh, area / "d3_init_stop", kill=False)
-    shutil.copytree(storage, pre_ckpt, symlinks=True)
-
-    tr_c = area / "d3_trace.log"
-    proc, fh, url = start_http_server(
-        before_fg, storage, creds, area / "d3_stop", area / "d3_err", strace_out=tr_c, use_seccomp=use_seccomp, allow_pulls=False
-    )
-    try:
-        for idx in range(5):
-            oid_3 = push_one(url, f"iq_{idx}.txt", f"iq-{idx}-" + ("Q" * 4096))
-    finally:
-        stop_http_server(proc, fh, area / "d3_stop", kill=False)
-    post_ckpt = area / "d3_post_ckpt"
-    shutil.copytree(storage, post_ckpt, symlinks=True)
-
-    # Build torn DB (half of checkpoint-changed pages) with empty/old unsynced WAL.
-    old_db = (pre_ckpt / "authority.fsqlite").read_bytes()
-    new_db = (post_ckpt / "authority.fsqlite").read_bytes()
-    n_pages = (max(len(old_db), len(new_db)) + PAGE_SIZE - 1) // PAGE_SIZE
-    changed_pages = [
-        p
-        for p in range(n_pages)
-        if old_db[p * PAGE_SIZE : (p + 1) * PAGE_SIZE] != new_db[p * PAGE_SIZE : (p + 1) * PAGE_SIZE]
-    ]
-    d3_caught = False
-    d3_detail = "no torn failure"
-    rng = random.Random(seed + 303)
-    for attempt in range(8):
-        buf = bytearray(old_db)
-        if len(new_db) > len(buf):
-            buf.extend(b"\x00" * (len(new_db) - len(buf)))
-        picked = [p for p in changed_pages if rng.random() < 0.5]
-        if not picked and changed_pages:
-            picked = changed_pages[: max(1, len(changed_pages) // 2)]
-        for p in picked:
-            s = p * PAGE_SIZE
-            e = min(len(new_db), (p + 1) * PAGE_SIZE)
-            buf[s:e] = new_db[s:e]
-        d3_state = area / f"d3_torn_{attempt}"
-        shutil.copytree(pre_ckpt, d3_state, symlinks=True)
-        (d3_state / "authority.fsqlite").write_bytes(bytes(buf))
-        (d3_state / "authority.fsqlite-wal").write_bytes(b"")
-        v3 = verify_recovered_state(
-            fg_bin=before_fg,
-            git_bin=git_bin,
-            state_dir=d3_state,
-            scratch_dir=area / f"d3_verify_{attempt}",
-            fmt=fmt,
-            owner_token=owner_token,
-            reviewer_token=reviewer_token,
-            expected_check={"refs_equal": {"refs/heads/main": oid_3}},
-        )
-        shutil.rmtree(d3_state, ignore_errors=True)
-        shutil.rmtree(area / f"d3_verify_{attempt}", ignore_errors=True)
-        if not v3["ok"]:
-            d3_caught = True
-            d3_detail = str(v3.get("reason", "failed"))
-            break
-    logger.log(
-        step="before_iq68j_torn_checkpoint",
+    # 3. Defect iq68j: honest trace-governed mid-checkpoint torn DB cut using
+    #    `strace -P authority.fsqlite -e inject=fsync,fdatasync:signal=KILL:when=1`.
+    #    Both pre-fix and repaired binaries go through the exact same steps: WAL is
+    #    dropped ONLY if the trace proves the binary did NOT sync the WAL before the
+    #    first DB checkpoint write (so repaired binaries report caught=False!).
+    d3_res = run_mid_checkpoint_torn_db_cut(
+        op_name="before_iq68j_torn_checkpoint",
+        cut_label=f"before_sha={before_sha}",
+        fg_bin=before_fg,
+        git_bin=git_bin,
         fmt=fmt,
-        inp=f"before_sha={before_sha} torn DB pages={len(changed_pages)} without synced WAL",
-        expected="defect_detected",
-        actual=f"caught={d3_caught} detail={d3_detail[:200]}",
-        exit_code=0 if d3_caught else 1,
-        elapsed_ms=0,
+        area=area / "d3_real_cut",
+        seed_storage=storage,
+        src=src,
+        base_oid=oid_2,
+        home=home,
+        owner_token=owner_token,
+        reviewer_token=reviewer_token,
+        seed=seed + 303,
+        use_seccomp=use_seccomp,
+        disk_budget=budget,
+        logger=logger,
+        num_pushes=4,
+        num_states=4,
+        expect_failure=True,
     )
+    d3_caught = bool(d3_res["passed"])
 
     return {
         "before_sha": before_sha,
@@ -2978,6 +3316,8 @@ def run_before_fg_control(
         "caught_9kt0k": d1["passed"],
         "caught_owayu": d2_caught,
         "caught_iq68j": d3_caught,
+        "iq68j_log_synced_before_first_db_write": d3_res["log_synced_before_first_db_write"],
+        "iq68j_changed_db_pages": d3_res["changed_db_pages"],
         "all_three_caught": bool(d1["passed"] and d2_caught and d3_caught),
     }
 
