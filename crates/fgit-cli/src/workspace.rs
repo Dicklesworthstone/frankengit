@@ -2,9 +2,11 @@
 
 mod invocation;
 
+use fgit_cli::job_time::JobTime;
 use fgit_node::{
     NodeConfig, OneNode, SharedHostBenchmarkReport, SharedHostBenchmarkRequest, WorkspaceBatchJob,
-    WorkspaceHostTelemetry, WorkspaceInputSharing, WorkspaceSymlinkInputs, WorkspaceToolResult,
+    WorkspaceHostTelemetry, WorkspaceInputSharing, WorkspaceSymlinkInputs, WorkspaceToolFailure,
+    WorkspaceToolResult,
 };
 use fgit_runner::sparse_workspace::{PhysicalHostFootprint, SharedInputCacheStats};
 use fgit_schema::json::{self, Value as JsonValue};
@@ -20,9 +22,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-const USAGE: &str = "usage: fg workspace run <storage-root> <tenant-id> <repository-id> <ref> <private-parent> <workspace-id-hex> <new-bundle-name> --trusted-local --read <top-level-path> [--read ...] [--write <exact-output-path> ...] [--shared-inputs copy|prefer-reflink|require-reflink|reflink-or-hardlink|require-hardlink] [--symlink-inputs refuse|selected-file-link-copies-v1] --author 'Name <email>' --timestamp <unix-seconds> --message <text> [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] -- /absolute/tool [args...]\nSelected-file link copies are private ordinary files projected from already-selected regular inputs. Both the link and its target remain read-only; exported Git symlinks retain their original text and identity. No host symlink is created or followed. This opt-in profile applies only to workspace run.";
-const BATCH_USAGE: &str = "usage: fg workspace run-batch <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] [--shared-inputs copy|prefer-reflink|require-reflink|reflink-or-hardlink|require-hardlink] [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] --spec <batch-spec-json>";
-const BENCH_USAGE: &str = "usage: fg workspace bench-shared <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] --write <changed-path> --workspaces <1..2000> [--baseline-copy-workspaces <1..64>] [--shared-inputs reflink-or-hardlink|require-hardlink|prefer-reflink|require-reflink] [--timeout-secs <1..3600>]";
+const USAGE: &str = "usage: fg workspace run <storage-root> <tenant-id> <repository-id> <ref> <private-parent> <workspace-id-hex> <new-bundle-name> --trusted-local --read <top-level-path> [--read ...] [--write <exact-output-path> ...] [--shared-inputs copy|prefer-reflink|require-reflink|reflink-or-hardlink|require-hardlink] [--symlink-inputs refuse|selected-file-link-copies-v1] --author 'Name <email>' --timestamp <unix-seconds> --message <text> [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] -- /absolute/tool [args...]\nSelected-file link copies are private ordinary files projected from already-selected regular inputs. Both the link and its target remain read-only; exported Git symlinks retain their original text and identity. No host symlink is created or followed. This opt-in profile applies only to workspace run.\nThe --timeout-secs of this command (60 by default) covers reading the source, the tool and its candidate. The whole command may take that plus 300 seconds. fg --timeout-secs <seconds> workspace run ... replaces the sum and always wins, also when it is shorter. An error names the limit that ended a tool.";
+const BATCH_USAGE: &str = "usage: fg workspace run-batch <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] [--shared-inputs copy|prefer-reflink|require-reflink|reflink-or-hardlink|require-hardlink] [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] --spec <batch-spec-json>\nAll jobs share this --timeout-secs (60 by default). The whole command may take that plus 300 seconds, unless fg --timeout-secs <seconds> workspace run-batch ... sets another limit.";
+const BENCH_USAGE: &str = "usage: fg workspace bench-shared <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] --write <changed-path> --workspaces <1..2000> [--baseline-copy-workspaces <1..64>] [--shared-inputs reflink-or-hardlink|require-hardlink|prefer-reflink|require-reflink] [--timeout-secs <1..3600>]\nThe benchmark may take this --timeout-secs (600 by default), the whole command that plus 300 seconds, unless fg --timeout-secs <seconds> workspace bench-shared ... sets another limit.";
 const MAX_SPEC_BYTES: usize = json::MAX_INPUT;
 const MAX_BATCH_JOBS: usize = 64;
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -84,13 +86,19 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         node.bring_into_service(head.receipt().generation())
             .map_err(|error| error.to_string())?;
-        let request = fgit_cli::command_request_context(&node);
+        let (mut time, request) = JobTime::start(
+            &node,
+            "workspace command",
+            "--timeout-secs after `workspace run`",
+            options.timeout,
+        );
         let mut command = Command::new(&options.program);
         command.args(&options.arguments);
         let (result, cleanup) = signals
             .run_request(node.runtime(), &request, |request| {
                 let (claimed, head, commit) = invocation::reserve(&node, request, &options)?;
                 invocation = Some(claimed);
+                time.job_starts();
                 node.runtime()
                     .block_on(node.run_trusted_workspace_tool_profiled_at_in(
                         request,
@@ -110,7 +118,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
                             options.message.as_bytes(),
                         ),
                     ))
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| failure_text(&error, &time))
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
@@ -161,7 +169,12 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         node.bring_into_service(head.receipt().generation())
             .map_err(|error| error.to_string())?;
-        let request = fgit_cli::command_request_context(&node);
+        let (mut time, request) = JobTime::start(
+            &node,
+            "workspace batch",
+            "--timeout-secs after `workspace run-batch`",
+            first.timeout,
+        );
         let mut jobs = batch
             .iter()
             .map(|opt| {
@@ -181,6 +194,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
             .run_request(node.runtime(), &request, |request| {
                 let (claimed, head, commit) = invocation::reserve_batch(&node, request, &batch)?;
                 invocations = Some(claimed);
+                time.job_starts();
                 node.runtime()
                     .block_on(node.run_trusted_workspace_batch_at_in(
                         request,
@@ -192,7 +206,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
                         first.timeout,
                         &mut jobs,
                     ))
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| failure_text(&error, &time))
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
@@ -420,9 +434,15 @@ fn bench_shared(arguments: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         node.bring_into_service(head.receipt().generation())
             .map_err(|error| error.to_string())?;
-        let request = fgit_cli::command_request_context(&node);
+        let (mut time, request) = JobTime::start(
+            &node,
+            "workspace benchmark",
+            "--timeout-secs after `workspace bench-shared`",
+            options.request.timeout,
+        );
         let (result, cleanup) = signals
             .run_request(node.runtime(), &request, |request| {
+                time.job_starts();
                 node.runtime()
                     .block_on(node.benchmark_shared_host_materialization_in(
                         request,
@@ -430,7 +450,7 @@ fn bench_shared(arguments: &[String]) -> Result<(), String> {
                         &options.parent,
                         &options.request,
                     ))
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| failure_text(&error, &time))
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
@@ -613,6 +633,15 @@ fn bench_report_json(report: &SharedHostBenchmarkReport) -> String {
 
 /// Completion must not conceal observer or node cleanup, nor erase the original
 /// operation refusal. No bundle is written until all three owners have settled.
+/// The text of a failed job, with the time limit that ended it. A tool that
+/// ended by itself was not stopped by a limit.
+fn failure_text(error: &WorkspaceToolFailure, time: &JobTime) -> String {
+    match error {
+        WorkspaceToolFailure::ToolExited { .. } => error.to_string(),
+        _ => time.explain(error.to_string()),
+    }
+}
+
 fn settled_result<T>(
     operation: Result<T, String>,
     monitor: Option<String>,

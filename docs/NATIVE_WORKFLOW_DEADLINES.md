@@ -54,7 +54,7 @@ native profile.
 For example, allow a five-minute command within a fifteen-minute workflow:
 
 ```sh
-frankengit --timeout-secs 1200 workflow run NODE TENANT REPOSITORY refs/heads/main \
+frankengit workflow run NODE TENANT REPOSITORY refs/heads/main \
   --trusted-local --workflow ci/build.yml --input ci --input src \
   --run-parent /private/workflow-runs \
   --run-id 00112233445566778899aabbccddeeff00 \
@@ -64,10 +64,10 @@ frankengit --timeout-secs 1200 workflow run NODE TENANT REPOSITORY refs/heads/ma
 
 The run parent must satisfy the existing private-directory requirements, and
 the example run ID must be replaced with an unused ID for a new execution.
-The explicit global command deadline in this example covers source selection,
-execution, and the rest of the command. The selected workflow profile allows
-five minutes per step, fifteen minutes for the workflow, 1 MiB per captured
-stream, and 8 MiB of cumulative retained output.
+The selected workflow profile allows five minutes per step, fifteen minutes for
+the workflow, 1 MiB per captured stream, and 8 MiB of cumulative retained output.
+The whole command may then take twenty minutes: the fifteen of the workflow, and
+five for opening the repository, saving the result and closing.
 
 Values are canonical positive decimal integers: leading zeros, signs,
 whitespace, fractions, unit suffixes, overflow, duplicates, and missing values
@@ -82,8 +82,12 @@ An execution limit and an outer request deadline are separate ceilings. Raising
 a workflow cap cannot extend an already shorter command request, caller
 cancellation, or a watch/service attempt:
 
-- A leading `fg --timeout-secs N` governs the whole foreground command or
-  explicitly bounded service lifetime.
+- A foreground command (`workflow run`, `run-candidate`, `run-merge-candidate`,
+  `run-rebase-candidate`, `dispatch`, `dispatch-merge-candidate`) may take its
+  selected run limit plus 300 seconds. A leading `fg --timeout-secs N` replaces
+  that sum. It always wins, also when it is shorter than the run limit.
+- A leading `fg --timeout-secs N` also governs an explicitly bounded service
+  lifetime.
 - Continuous `workflow watch` uses `--attempt-timeout-secs N` for each owned
   poll, execution, and publication attempt; its default is 300 seconds.
 - `serve-http` uses `--workflow-attempt-timeout-secs N` for the corresponding
@@ -94,6 +98,25 @@ For a continuous watcher to use a nine-hundred-second workflow profile, select
 an attempt timeout large enough for that execution and its other owned work.
 When an outer request has less time remaining, its deadline still wins. A
 running attempt never receives a renewed budget between stages.
+
+### Which limit ended a workflow
+
+When a time limit ends a foreground workflow, the command prints one JSON line
+on stderr. The result on stdout and exit code `1` stay as they are:
+
+```json
+{"type":"workflow_time_limit","schema_version":1,"limit":"run","limit_seconds":"900","message":"the workflow run reached its time limit of 900 s: choose a longer one with --workflow-run-timeout-secs (at most 3600)"}
+```
+
+`limit` is `step`, `run` or `command`. For `step`, `limit_seconds` is the
+operator's limit of a step; a smaller `timeout-minutes` in the workflow file may
+have ended it earlier. An ordinary failure and a stop by a signal print no such
+line. When the command ends without a result, its error text names the limit.
+
+`fg workspace run`, `run-batch` and `bench-shared` follow the same rule with
+the `--timeout-secs` after their name: the whole command may take that limit plus
+300 seconds, a leading `fg --timeout-secs N` replaces the sum, and the error text
+names the limit that ended the tool.
 
 ### Output accounting and saved profiles
 

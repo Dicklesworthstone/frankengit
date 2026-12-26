@@ -39,7 +39,8 @@ At most 64 explicit values and 64 KiB total; saved plans retain them (not secret
 
 At most 32 definitions, 1 MiB workflow text, 128 selected jobs and 512 selected
 steps. Workflows share the selected run and captured-output budgets, defaulting
-to 600 seconds and 16 MiB. Request deadlines can only shorten execution.
+to 600 seconds and 16 MiB. The whole command may take the run timeout plus 300 seconds;
+fg --timeout-secs <seconds> workflow dispatch ... replaces that sum and always wins.
 Selected artifact files and --artifact-logs share one cumulative byte allowance
 across every child: 16 MiB per payload and 64 MiB total by default. Log-only capture
 requires --artifact-root but no file selector; bounded raw stdout/stderr from each
@@ -161,6 +162,7 @@ fn execute(options: Options, event: &str, dispatch_inputs: &DispatchInputs) -> R
     )
     .map_err(|e| e.to_string())?;
     let mut monitor_cleanup = None;
+    let mut time_limit = None;
     let operation = (|| {
         if options
             .incarnation
@@ -174,23 +176,31 @@ fn execute(options: Options, event: &str, dispatch_inputs: &DispatchInputs) -> R
             .map_err(|e| e.to_string())?;
         node.bring_into_service(head.receipt().generation())
             .map_err(|e| e.to_string())?;
-        let (result, cleanup) = super::with_signal_request(&node, signals, |request| {
-            node.runtime()
-                .block_on(node.dispatch_trusted_workflows_with_inputs_in(
-                    request,
-                    &options.reference,
-                    &options.workflow,
-                    event,
-                    options.run_id,
-                    &options.parent,
-                    &options.inputs,
-                    expected,
-                    options.limits,
-                    artifact_config.as_ref(),
-                    dispatch_inputs,
-                ))
-                .map_err(|e| e.to_string())
-        })?;
+        let limits = options.limits;
+        let (result, cleanup) =
+            super::with_job_request(&node, signals, &limits, |request, time| {
+                node.runtime()
+                    .block_on(node.dispatch_trusted_workflows_with_inputs_in(
+                        request,
+                        &options.reference,
+                        &options.workflow,
+                        event,
+                        options.run_id,
+                        &options.parent,
+                        &options.inputs,
+                        expected,
+                        options.limits,
+                        artifact_config.as_ref(),
+                        dispatch_inputs,
+                    ))
+                    .inspect(|report| {
+                        if !report.succeeded() {
+                            let runs = report.runs().iter().map(|run| &run.execution);
+                            time_limit = super::time_limit_event(&limits, time.reached(), runs);
+                        }
+                    })
+                    .map_err(|e| time.explain(e.to_string()))
+            })?;
         monitor_cleanup = cleanup;
         result
     })();
@@ -200,6 +210,7 @@ fn execute(options: Options, event: &str, dispatch_inputs: &DispatchInputs) -> R
     );
     match operation {
         Ok(report) => {
+            super::report_time_limit(time_limit.as_deref());
             let json = if cleanup.is_none() {
                 report
                     .retain_finalized_reply()

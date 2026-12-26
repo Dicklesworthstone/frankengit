@@ -189,7 +189,14 @@ the bundle exists rather than suggesting that rerunning can overwrite it.
 
 The command admits at most 1,024 input prefixes, 10,000 output paths, 128 argv
 elements of at most 16 KiB each, and a positive wall budget no larger than one
-hour (60 seconds by default). Sparse materialization is limited to 10,000
+hour (60 seconds by default). That budget is the `--timeout-secs` after
+`workspace run`. It covers reading the source, the tool and its candidate. The
+whole command may take that time plus 300 seconds for opening, saving and
+closing. A leading `frankengit --timeout-secs N` replaces that sum and always
+wins, also when it is shorter. When a limit ends the tool, the error names the
+limit, its value and the option that raises it.
+
+Sparse materialization is limited to 10,000
 entries, 16 MiB per file, and 64 MiB retained payload. Source reads share a
 256 MiB / 100,000-object fetch allowance; candidate construction and pack
 emission have independent bounded envelopes. These are implemented ceilings,

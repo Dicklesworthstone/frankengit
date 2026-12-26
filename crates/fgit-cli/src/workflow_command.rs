@@ -16,6 +16,8 @@ mod recovery;
 mod watch;
 use super::publication_support::quote;
 #[cfg(target_os = "linux")]
+use fgit_cli::job_time::{JobTime, LimitKind, ReachedLimit};
+#[cfg(target_os = "linux")]
 use fgit_runner::workflow::WorkflowLimits;
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, RefName,
@@ -81,6 +83,9 @@ step, 600 seconds per run, 256 KiB per captured stream, 16 MiB total captured ou
 The four --workflow-* budget options select explicit native execution limits.
 The step timeout must fit the run timeout. Request/service deadlines and workflow
 timeout-minutes can only tighten these budgets; they never extend them.
+The whole command may take the selected run timeout plus 300 seconds for the work
+around it. fg --timeout-secs <seconds> workflow run ... replaces that sum and always
+wins, also when it is shorter. A limit that ends a workflow is named on stderr.
 
 Optional capture requires an existing nonsymlink 0700 artifact root and either
 --artifact-logs or 1..64 exact workflow/job/file selections, or both. Matrix jobs
@@ -580,6 +585,7 @@ fn execute_selected(
     )
     .map_err(|e| e.to_string())?;
     let mut monitor_cleanup = None;
+    let mut time_limit = None;
     let operation = (|| -> Result<_, String> {
         if options
             .incarnation
@@ -593,7 +599,8 @@ fn execute_selected(
             .map_err(|e| e.to_string())?;
         node.bring_into_service(head.receipt().generation())
             .map_err(|e| e.to_string())?;
-        let (result, cleanup) = with_signal_request(&node, signals, |request| {
+        let limits = options.limits;
+        let (result, cleanup) = with_job_request(&node, signals, &limits, |request, time| {
             if let Some(event) = dispatch_event {
                 let (merge, style) = merge.as_ref().ok_or("merge dispatch coordinates missing")?;
                 let bytes = bundle.as_deref().ok_or("merge dispatch bundle missing")?;
@@ -613,9 +620,22 @@ fn execute_selected(
                         options.limits,
                         artifact_config.as_ref(),
                     ))
-                    .map(|report| (report.to_json(), report.succeeded(), report.run_directory))
-                    .map_err(|e| e.to_string());
+                    .map(|report| {
+                        if !report.succeeded() {
+                            let runs = report.runs().iter().map(|run| &run.execution);
+                            time_limit = time_limit_event(&limits, time.reached(), runs);
+                        }
+                        (report.to_json(), report.succeeded(), report.run_directory)
+                    })
+                    .map_err(|e| time.explain(e.to_string()));
             }
+            let mut settle = |report: fgit_node::TrustedWorkflowRun| {
+                if !report.succeeded() {
+                    let reached = time.reached().filter(|_| report.request_interrupted);
+                    time_limit = time_limit_event(&limits, reached, [&report.execution]);
+                }
+                (report.to_json(), report.succeeded(), report.run_directory)
+            };
             if let Some(rebase) = &rebase {
                 let bytes = bundle.as_deref().ok_or("rebase candidate bundle missing")?;
                 return node
@@ -632,8 +652,8 @@ fn execute_selected(
                         options.limits,
                         artifact_config.as_ref(),
                     ))
-                    .map(|report| (report.to_json(), report.succeeded(), report.run_directory))
-                    .map_err(|e| e.to_string());
+                    .map(&mut settle)
+                    .map_err(|e| time.explain(e.to_string()));
             }
             match (merge.as_ref(), &options.candidate, bundle.as_deref()) {
                 (Some((merge, style)), Some(_), Some(bytes)) => {
@@ -684,8 +704,8 @@ fn execute_selected(
                 }
                 _ => return Err("candidate input was not loaded; no workflow started".into()),
             }
-            .map(|report| (report.to_json(), report.succeeded(), report.run_directory))
-            .map_err(|e| e.to_string())
+            .map(&mut settle)
+            .map_err(|e| time.explain(e.to_string()))
         })?;
         monitor_cleanup = cleanup;
         result
@@ -696,6 +716,7 @@ fn execute_selected(
     );
     match operation {
         Ok((report, succeeded, directory)) => {
+            report_time_limit(time_limit.as_deref());
             let result = if dispatch_event.is_some() {
                 dispatch::finish(
                     &mut std::io::stdout().lock(),
@@ -737,6 +758,86 @@ fn with_signal_request<T>(
     Ok((result, cleanup.err().map(|e| e.to_string())))
 }
 
+/// Runs a job under a request that covers the selected run limit, unless the
+/// operator chose a limit for the whole command (frankengit-lv8ri).
+#[cfg(target_os = "linux")]
+fn with_job_request<T>(
+    node: &fgit_node::OneNode,
+    signals: fgit_node::TerminationSignals,
+    limits: &WorkflowLimits,
+    work: impl FnOnce(&fgit_node::NodeRequestContext, &JobTime) -> T,
+) -> Result<(T, Option<String>), String> {
+    let (time, parent) = JobTime::start(
+        node,
+        "workflow run",
+        "--workflow-run-timeout-secs",
+        limits.run_timeout,
+    );
+    let (result, cleanup) = signals
+        .run_request(node.runtime(), &parent, |request| work(request, &time))
+        .map_err(|e| e.to_string())?;
+    Ok((result, cleanup.err().map(|e| e.to_string())))
+}
+
+/// The time limit that kept a workflow from succeeding, as one JSON line for
+/// stderr. A stop by a signal and an ordinary failure name none.
+#[cfg(target_os = "linux")]
+fn time_limit_event<'a>(
+    limits: &WorkflowLimits,
+    reached: Option<ReachedLimit>,
+    executions: impl IntoIterator<Item = &'a fgit_runner::workflow::WorkflowReport>,
+) -> Option<String> {
+    let (kind, limit, message) = match reached {
+        Some(reached) => (
+            match reached.kind {
+                LimitKind::Command => "command",
+                LimitKind::Job => "run",
+            },
+            reached.limit,
+            reached.message,
+        ),
+        None => ("step", limits.step_timeout, step_limit(limits, executions)?),
+    };
+    Some(format!(
+        "{{\"type\":\"workflow_time_limit\",\"schema_version\":1,\"limit\":\"{kind}\",\"limit_seconds\":\"{}\",\"message\":{}}}",
+        fgit_cli::decimal_seconds(limit),
+        quote(&message),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn step_limit<'a>(
+    limits: &WorkflowLimits,
+    executions: impl IntoIterator<Item = &'a fgit_runner::workflow::WorkflowReport>,
+) -> Option<String> {
+    use fgit_runner::workflow::StepOutcome;
+    executions.into_iter().find_map(|execution| {
+        execution.jobs.iter().find_map(|job| {
+            let step = job
+                .steps
+                .iter()
+                .find(|step| step.observation.outcome == StepOutcome::TimedOut)?;
+            Some(format!(
+                "step {} of job {} reached its time limit. A step may take {} s: choose a longer \
+                 limit with --workflow-step-timeout-secs (at most 3600, and no more than the run \
+                 limit). A smaller timeout-minutes in the workflow file comes first",
+                step.index + 1,
+                job.id,
+                limits.step_timeout.as_secs(),
+            ))
+        })
+    })
+}
+
+/// The result is on stdout already or follows there, so a closed stderr must
+/// not turn it into a failure.
+#[cfg(target_os = "linux")]
+fn report_time_limit(event: Option<&str>) {
+    if let Some(event) = event {
+        let _ = writeln!(std::io::stderr().lock(), "{event}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn workflow_cleanup(monitor: Option<String>, node: Option<String>) -> Option<String> {
     match (monitor, node) {
@@ -768,6 +869,86 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_time_limit_is_reported_with_its_value_and_its_option() {
+        use fgit_runner::Commitment;
+        use fgit_runner::workflow::{
+            JobOutcome, JobReport, StepObservation, StepOutcome, StepReport, WorkflowReport,
+        };
+        let execution = |outcome| WorkflowReport {
+            source: Commitment::of_bytes(b"source"),
+            graph: Commitment::of_bytes(b"graph"),
+            limits: WorkflowLimits::default(),
+            jobs: vec![JobReport {
+                id: "build".into(),
+                outcome: JobOutcome::Failed,
+                steps: vec![StepReport {
+                    index: 1,
+                    id: None,
+                    outputs: None,
+                    name: None,
+                    script: Commitment::of_bytes(b"script"),
+                    shell: None,
+                    continue_on_error: false,
+                    outcome_tolerated: false,
+                    observation: StepObservation {
+                        outcome,
+                        exit_code: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        elapsed_millis: 1,
+                        output_complete: true,
+                        retain_workspace: false,
+                    },
+                }],
+                failure: None,
+                output_values: None,
+            }],
+        };
+        let fields = |event: &str| {
+            let parsed = fgit_schema::json::parse(event.as_bytes()).unwrap();
+            let object = parsed.object().unwrap();
+            ["type", "limit", "limit_seconds", "message"].map(|name| {
+                object
+                    .get(name)
+                    .and_then(fgit_schema::json::Value::text)
+                    .unwrap()
+                    .to_owned()
+            })
+        };
+        let limits = WorkflowLimits::default();
+        // Neither an ordinary failure nor a stop by a signal names a limit.
+        for outcome in [StepOutcome::Failed, StepOutcome::Cancelled] {
+            assert_eq!(time_limit_event(&limits, None, [&execution(outcome)]), None);
+        }
+        let quiet = execution(StepOutcome::Succeeded);
+        let timed_out = execution(StepOutcome::TimedOut);
+        let event = time_limit_event(&limits, None, [&quiet, &timed_out]).unwrap();
+        let [kind, limit, seconds, message] = fields(&event);
+        assert_eq!(
+            [&*kind, &*limit, &*seconds],
+            ["workflow_time_limit", "step", "60"]
+        );
+        assert!(message.contains("step 2 of job build reached its time limit"));
+        assert!(message.contains("--workflow-step-timeout-secs"));
+
+        // A limit of the whole run or command comes before that of a step.
+        for (kind, name) in [(LimitKind::Job, "run"), (LimitKind::Command, "command")] {
+            let reached = ReachedLimit {
+                kind,
+                limit: std::time::Duration::from_millis(2500),
+                message: "why \"it\" ended".into(),
+            };
+            let event = time_limit_event(&limits, Some(reached), [&timed_out]).unwrap();
+            assert_eq!(
+                fields(&event),
+                ["workflow_time_limit", name, "2.5", "why \"it\" ended"]
+            );
+        }
+    }
+
     fn args() -> Vec<String> {
         vec![
             "run".into(),

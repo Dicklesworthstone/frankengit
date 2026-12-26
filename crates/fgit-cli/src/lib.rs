@@ -19,6 +19,7 @@ pub mod doctor_projections;
 pub mod entitlement;
 pub mod http_catalog;
 pub mod installation_doctor;
+pub mod job_time;
 pub mod lrc_por_cli;
 pub mod mcp;
 pub mod pinned_toolchain;
@@ -197,7 +198,8 @@ pub fn command_timeout_duration() -> Duration {
 
 /// Exact decimal seconds in the grammar `--timeout-secs` accepts (`300`,
 /// `0.5`, `0.001`), so a refusal never reports `--timeout-secs 0.5` as `0 s`.
-fn decimal_seconds(duration: Duration) -> String {
+#[must_use]
+pub fn decimal_seconds(duration: Duration) -> String {
     let (seconds, nanos) = (duration.as_secs(), duration.subsec_nanos());
     if nanos == 0 {
         return seconds.to_string();
