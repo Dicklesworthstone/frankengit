@@ -21,6 +21,8 @@ pub(super) enum WorkflowInputs<A: GitHashAlgorithm> {
         manifest: Arc<SparseCandidateManifest<A>>,
         bundle_sha256: [u8; 32],
         merge: Option<(NativeMerge, MergeCommitStyle)>,
+        /// The branch to create, for a candidate that does not update one.
+        destination: Option<RefName>,
     },
     Rebase {
         manifest: Arc<SparseCandidateManifest<A>>,
@@ -38,10 +40,12 @@ impl<A: GitHashAlgorithm> WorkflowInputs<A> {
                 manifest,
                 bundle_sha256,
                 merge,
+                destination,
             } => Self::Candidate {
                 manifest: Arc::clone(manifest),
                 bundle_sha256: *bundle_sha256,
                 merge: merge.clone(),
+                destination: destination.clone(),
             },
             Self::Rebase {
                 manifest,
@@ -137,6 +141,7 @@ impl<A: GitHashAlgorithm> WorkflowInputs<A> {
                 manifest: m,
                 bundle_sha256,
                 merge,
+                destination,
             } => {
                 let base = native(m.base_commit_oid().digest_bytes())?;
                 let commit = native(m.candidate_commit_oid().digest_bytes())?;
@@ -170,6 +175,7 @@ impl<A: GitHashAlgorithm> WorkflowInputs<A> {
                         commit,
                         tree: native(m.candidate_tree_oid().digest_bytes())?,
                         bundle_sha256: *bundle_sha256,
+                        destination: destination.clone(),
                     }),
                 ))
             }
@@ -201,6 +207,7 @@ impl<A: GitHashAlgorithm> WorkflowInputs<A> {
                         commit,
                         tree: native(manifest.candidate_tree_oid().digest_bytes())?,
                         bundle_sha256: *bundle_sha256,
+                        destination: None,
                     }),
                 ))
             }
@@ -299,6 +306,74 @@ impl OneNode {
         limits: WorkflowLimits,
         artifacts: Option<&TrustedWorkflowArtifactConfig>,
     ) -> Result<TrustedWorkflowRun, TrustedWorkflowFailure> {
+        self.run_candidate_in(
+            request,
+            (reference, None),
+            coordinates,
+            bundle,
+            workflow_path,
+            run_id,
+            parent,
+            read_prefixes,
+            expected_head,
+            limits,
+            artifacts,
+        )
+        .await
+    }
+
+    /// Execute a trusted single-parent candidate for a branch that does not
+    /// exist yet.
+    ///
+    /// `source` holds the exact base and stays as it is. The bundle must name
+    /// `destination`, which must be absent and visible at the same authenticated
+    /// head. The report names both branches. Otherwise this is
+    /// [`Self::run_trusted_candidate_workflow_in`]; it creates no branch.
+    pub async fn run_trusted_new_branch_candidate_workflow_in(
+        &self,
+        request: &NodeRequestContext,
+        source: &RefName,
+        destination: &RefName,
+        coordinates: (GitOid, GitOid),
+        bundle: &[u8],
+        workflow_path: &[u8],
+        run_id: [u8; 16],
+        parent: &Path,
+        read_prefixes: &[Vec<u8>],
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        limits: WorkflowLimits,
+    ) -> Result<TrustedWorkflowRun, TrustedWorkflowFailure> {
+        self.run_candidate_in(
+            request,
+            (source, Some(destination)),
+            coordinates,
+            bundle,
+            workflow_path,
+            run_id,
+            parent,
+            read_prefixes,
+            expected_head,
+            limits,
+            None,
+        )
+        .await
+    }
+
+    /// `branches` is (branch that holds the base, branch to create if any).
+    async fn run_candidate_in(
+        &self,
+        request: &NodeRequestContext,
+        branches: (&RefName, Option<&RefName>),
+        coordinates: (GitOid, GitOid),
+        bundle: &[u8],
+        workflow_path: &[u8],
+        run_id: [u8; 16],
+        parent: &Path,
+        read_prefixes: &[Vec<u8>],
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        limits: WorkflowLimits,
+        artifacts: Option<&TrustedWorkflowArtifactConfig>,
+    ) -> Result<TrustedWorkflowRun, TrustedWorkflowFailure> {
         if artifacts.is_some_and(|config| {
             config
                 .selected_workflows()
@@ -317,7 +392,7 @@ impl OneNode {
             Format::Sha1 => {
                 self.run_candidate_format::<Sha1>(
                     request,
-                    reference,
+                    branches,
                     coordinates,
                     bundle,
                     workflow_path,
@@ -334,7 +409,7 @@ impl OneNode {
             Format::Sha256 => {
                 self.run_candidate_format::<Sha256>(
                     request,
-                    reference,
+                    branches,
                     coordinates,
                     bundle,
                     workflow_path,
@@ -353,7 +428,7 @@ impl OneNode {
     async fn run_candidate_format<A: GitHashAlgorithm>(
         &self,
         request: &NodeRequestContext,
-        reference: &RefName,
+        (reference, destination): (&RefName, Option<&RefName>),
         coordinates: (GitOid, GitOid),
         bundle: &[u8],
         workflow_path: &[u8],
@@ -379,21 +454,42 @@ impl OneNode {
         )
         .with_fetch_budget(bytes)
         .with_file_budget(FETCH_OBJECTS);
-        let (head, manifest, bundle_sha256) = self
-            .sparse_candidate_manifest_in::<A>(
-                request,
-                reference,
-                coordinates.0,
-                coordinates.1,
-                bundle,
-                &Default::default(),
-                expected_head,
-                &mut capability,
-                0,
-                SOURCE_LIMITS,
-            )
-            .await
-            .map_err(|error| TrustedWorkflowFailure::Candidate(Box::new(error)))?;
+        let visibility = Default::default();
+        let inputs = match destination {
+            None => {
+                self.sparse_candidate_manifest_in::<A>(
+                    request,
+                    reference,
+                    coordinates.0,
+                    coordinates.1,
+                    bundle,
+                    &visibility,
+                    expected_head,
+                    &mut capability,
+                    0,
+                    SOURCE_LIMITS,
+                )
+                .await
+            }
+            Some(destination) => {
+                self.sparse_new_branch_candidate_manifest_in::<A>(
+                    request,
+                    reference,
+                    destination,
+                    coordinates.0,
+                    coordinates.1,
+                    bundle,
+                    &visibility,
+                    expected_head,
+                    &mut capability,
+                    0,
+                    SOURCE_LIMITS,
+                )
+                .await
+            }
+        };
+        let (head, manifest, bundle_sha256) =
+            inputs.map_err(|error| TrustedWorkflowFailure::Candidate(Box::new(error)))?;
         if !workspace_request_live(request) || started.elapsed() >= limits.run_timeout {
             return Err(TrustedWorkflowFailure::InvalidInput(
                 "request stopped before artifact capture setup",
@@ -409,6 +505,7 @@ impl OneNode {
                 manifest: Arc::new(manifest),
                 bundle_sha256,
                 merge: None,
+                destination: destination.cloned(),
             },
             &capability,
             head,

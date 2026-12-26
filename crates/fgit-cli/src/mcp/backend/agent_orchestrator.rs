@@ -50,7 +50,11 @@ use fgit_node::agent_situation::{
     AgentSituationCollectionRequest, AgentSituationDisclosurePolicy, ComponentDisclosureLevel,
 };
 #[cfg(target_os = "linux")]
-use fgit_node::{NodeCapabilityAdmissionExpectation, OneNode};
+use fgit_node::{
+    AgentWorkspacePatchRefusal, NodeCapabilityAdmissionExpectation, NodeWorkspaceRefusal, OneNode,
+};
+#[cfg(target_os = "linux")]
+use fgit_node::{BundleInspectionRefusal, TrustedWorkflowFailure};
 use fgit_resource::{Grade, ResourceVector};
 use fgit_schema::json::number;
 #[cfg(target_os = "linux")]
@@ -1126,7 +1130,128 @@ fn map_exec_refusal(err: AgentExecutionRefusal) -> ToolError {
             _ => ToolError::failed("verifier_attestation_required"),
         },
         AgentExecutionRefusal::InvalidInput(_) => ToolError::invalid("invalid_argument"),
+        AgentExecutionRefusal::Workspace(error) => match *error {
+            AgentWorkspacePatchRefusal::Workspace(error) => match *error {
+                NodeWorkspaceRefusal::BranchOperation(reason) => {
+                    ToolError::failed_with_detail("branch_unavailable", reason)
+                }
+                error => super::candidate::preparation_error(error),
+            },
+            AgentWorkspacePatchRefusal::RunExpired => ToolError::failed("lease_expired"),
+            _ => ToolError::failed("execution_refused"),
+        },
+        #[cfg(target_os = "linux")]
+        AgentExecutionRefusal::WorkflowCheck(error) => check_error(*error),
+        AgentExecutionRefusal::CheckFailed { exit_code } => ToolError::failed_with_detail(
+            "candidate_check_failed",
+            format!("the check of the candidate ended with exit code {exit_code}"),
+        ),
         _ => ToolError::failed("execution_refused"),
+    }
+}
+
+/// Why the node could not run its own check of a candidate. The names are those
+/// of the preparation of a change wherever the reason is the same.
+#[cfg(target_os = "linux")]
+fn check_error(error: TrustedWorkflowFailure) -> ToolError {
+    let candidate = match error {
+        TrustedWorkflowFailure::Candidate(error) => *error,
+        TrustedWorkflowFailure::InvalidInput(reason) => {
+            return ToolError::failed_with_detail("candidate_check_not_run", reason);
+        }
+        TrustedWorkflowFailure::Workflow(_) => return ToolError::failed("invalid_workflow"),
+        _ => return ToolError::failed("candidate_check_not_run"),
+    };
+    match candidate {
+        BundleInspectionRefusal::RefUnavailable => ToolError::failed("reference_unavailable"),
+        BundleInspectionRefusal::ParentMoved => ToolError::failed("source_commit_moved"),
+        BundleInspectionRefusal::SnapshotMoved => ToolError::failed("source_snapshot_moved"),
+        BundleInspectionRefusal::DestinationExists => ToolError::failed_with_detail(
+            "branch_unavailable",
+            "new branch destination already exists",
+        ),
+        BundleInspectionRefusal::InvalidCandidate(reason) => {
+            ToolError::failed_with_detail("invalid_candidate", reason)
+        }
+        BundleInspectionRefusal::BudgetExceeded => ToolError::failed("resource_limit"),
+        _ => ToolError::failed("candidate_check_not_run"),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod refusal_tests {
+    use super::*;
+
+    /// A caller can tell what to change without reading the server's log.
+    #[test]
+    fn a_refused_check_names_its_reason() {
+        use BundleInspectionRefusal as Candidate;
+        use NodeWorkspaceRefusal as Workspace;
+        let check = |error| {
+            AgentExecutionRefusal::WorkflowCheck(Box::new(TrustedWorkflowFailure::Candidate(
+                Box::new(error),
+            )))
+        };
+        let workspace = |error| {
+            AgentExecutionRefusal::Workspace(Box::new(AgentWorkspacePatchRefusal::Workspace(
+                Box::new(error),
+            )))
+        };
+        let exists = "new branch destination already exists";
+        let ended = "the check of the candidate ended with exit code 7";
+        for (refusal, code, detail) in [
+            (
+                check(Candidate::RefUnavailable),
+                "reference_unavailable",
+                None,
+            ),
+            (check(Candidate::ParentMoved), "source_commit_moved", None),
+            (
+                check(Candidate::SnapshotMoved),
+                "source_snapshot_moved",
+                None,
+            ),
+            (
+                check(Candidate::DestinationExists),
+                "branch_unavailable",
+                Some(exists),
+            ),
+            (
+                check(Candidate::InvalidCandidate("why")),
+                "invalid_candidate",
+                Some("why"),
+            ),
+            (check(Candidate::BudgetExceeded), "resource_limit", None),
+            (
+                workspace(Workspace::RefUnavailable),
+                "reference_unavailable",
+                None,
+            ),
+            (
+                workspace(Workspace::StaleWorkspaceBase),
+                "source_commit_moved",
+                None,
+            ),
+            (
+                workspace(Workspace::BranchOperation(exists)),
+                "branch_unavailable",
+                Some(exists),
+            ),
+            (
+                AgentExecutionRefusal::CheckFailed { exit_code: 7 },
+                "candidate_check_failed",
+                Some(ended),
+            ),
+        ] {
+            let error = map_exec_refusal(refusal);
+            assert_eq!((error.code, error.detail.as_deref()), (code, detail));
+            assert!(!error.invalid, "{code}");
+            let tool = fgit_schema::mcp::find_tool("frankengit_agent_execute_ecc").unwrap();
+            assert!(
+                tool.refusal_codes.contains(&code),
+                "{code} is not registered"
+            );
+        }
     }
 }
 

@@ -100,7 +100,7 @@ fn complete_rebase_executes_final_tree_and_retains_actual_parent_artifacts_and_j
         assert_eq!(run.source_commit, case.f.target);
         assert_eq!(run.executed_commit(), case.binding.commit);
         assert_eq!(
-            run.candidate.unwrap().bundle_sha256,
+            run.candidate.as_ref().unwrap().bundle_sha256,
             sha256_digest(&case.bundle)
         );
         assert_eq!(run.execution.jobs[0].steps[0].observation.stdout, b"merged");

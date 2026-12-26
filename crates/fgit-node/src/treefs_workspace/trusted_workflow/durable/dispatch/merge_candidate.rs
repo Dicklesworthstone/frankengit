@@ -141,6 +141,7 @@ impl OneNode {
             manifest: Arc::new(manifest),
             bundle_sha256,
             merge: Some((merge.clone(), style)),
+            destination: None,
         };
         let observed = Mutex::new(None);
         // Retain the verified canonical object owner for optional changed-path

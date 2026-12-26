@@ -45,7 +45,8 @@ mod linux_crash_stages {
     use fgit_forge::preparation::MergeMetadata;
     use fgit_node::agent_execution::{
         AgentCheckStrategy, AgentExecutionRefusal, AgentExecutionRequest, AgentTargetBranch,
-        EXECUTION_ENVELOPE_FILENAME, ModelHarnessProvenance, encode_execution_envelope,
+        EXECUTION_ENVELOPE_FILENAME, ExecutedCheckEvidence, ModelHarnessProvenance,
+        encode_execution_envelope,
     };
     use fgit_node::{
         GitDaemonSessionTimeout, LoopbackReceiveSession, NodeConfig, NodeRequestContext, OneNode,
@@ -345,6 +346,22 @@ mod linux_crash_stages {
             .bring_into_service(head.receipt().generation())
             .expect("bring fresh node into service");
         fresh
+    }
+
+    fn tip(node: &OneNode, reference: &RefName) -> Option<GitOid> {
+        let state = node
+            .runtime()
+            .block_on(node.materialize_admission())
+            .expect("materialize admission");
+        state.snapshot().refs.get(reference).copied()
+    }
+
+    fn changed_part<T>(result: Result<T, AgentExecutionRefusal>) -> &'static str {
+        match result {
+            Err(AgentExecutionRefusal::StagedCandidateChanged { changed }) => changed,
+            Err(other) => panic!("expected StagedCandidateChanged, got {other:?}"),
+            Ok(_) => panic!("expected StagedCandidateChanged, got a publication"),
+        }
     }
 
     fn current_main_tip(node: &OneNode) -> GitOid {
@@ -1183,6 +1200,116 @@ mod linux_crash_stages {
         assert_eq!(changed(&request), "the branch it is based on has moved");
         assert_eq!(current_main_tip(&node), first.candidate_commit);
         node.shutdown().expect("shutdown");
+    }
+
+    /// A checked change may go onto a branch that it creates itself, whether the
+    /// check runs in the same call or was staged for a verifier before
+    /// (`frankengit-xec9j`).
+    fn run_candidate_for_a_new_branch<A: GitHashAlgorithm>() {
+        let scratch = TempDir::new(&format!("new-branch-{}", A::OBJECT_FORMAT.as_str()));
+        let marker = scratch.path().join("exec.log");
+        let (node, seed) = seed_repo_with_workflow(&scratch, A::OBJECT_FORMAT, &marker);
+        let req = cmd_req(&node);
+        let chain = single_chain(1_008, 10_000);
+        let branch = |name: &str| {
+            RefName::try_new(format!("refs/heads/{name}").as_bytes()).expect("branch name")
+        };
+        let onto = |name: &str| AgentTargetBranch::CreateNewBranch {
+            source_reference: main_ref(),
+            source_commit: seed.commit,
+            destination_reference: branch(name),
+        };
+        let checked = || AgentCheckStrategy::TrustedCandidateWorkflow {
+            workflow_path: b"workflow.yml".to_vec(),
+            read_prefixes: vec![b"src".to_vec(), b"workflow.yml".to_vec()],
+            limits: workflow_limits(),
+        };
+        // `number` keeps the runs, their keys and their folders apart.
+        let request = |number: u128, step: &str, target, strategy| {
+            let mut request = default_request(
+                20_000 + number,
+                format!("xec9j-{number}").as_bytes(),
+                seed.commit,
+                scratch.path().join(format!("{step}-{number}")),
+                &chain,
+                strategy,
+            );
+            request.target = target;
+            request
+        };
+        let run = |request: &AgentExecutionRequest<'_>| {
+            node.runtime()
+                .block_on(node.execute_agent_run_trusted_local_in::<A>(&req, request))
+        };
+        let stage = |number: u128, name: &str| {
+            let request = request(number, "stage", onto(name), checked());
+            node.runtime()
+                .block_on(node.stage_agent_candidate_for_verification_in::<A>(&req, &request))
+        };
+        let publish = |number: u128, step: &str, name: &str, evidence: &ExecutedCheckEvidence| {
+            let strategy = AgentCheckStrategy::VerifiedExternalReceipt {
+                expected_report_sha256: evidence.report_sha256,
+                receipt: evidence.clone(),
+                requested_workflow_path: None,
+            };
+            run(&request(number, step, onto(name), strategy))
+        };
+
+        let staged = stage(1, "agent/one").expect("stage for a new branch");
+        assert_eq!(tip(&node, &branch("agent/one")), None);
+        let first = publish(1, "publish", "agent/one", &staged.check_evidence).expect("publish");
+        assert!(matches!(
+            first.terminal_outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(first.subject_id, staged.ecc_id);
+        assert_eq!(
+            tip(&node, &branch("agent/one")),
+            Some(first.candidate_commit)
+        );
+        assert_eq!(current_main_tip(&node), seed.commit, "the source stays");
+        assert_eq!(marker_count(&marker), 1, "the check ran once, at staging");
+        let again = publish(1, "again", "agent/one", &staged.check_evidence).expect("retry");
+        assert_eq!(again.terminal_outcome, first.terminal_outcome);
+        assert!(again.log.recovered_without_reexecution);
+
+        // The branch exists: nothing is checked, let alone published.
+        let error = stage(2, "agent/one").expect_err("the branch exists");
+        assert!(
+            format!("{error:?}").contains("new branch destination already exists"),
+            "{error:?}"
+        );
+        assert_eq!(marker_count(&marker), 1);
+
+        // Somebody else creates it while the verifier is at work. That other run
+        // checks and publishes in one call.
+        let staged = stage(3, "agent/two").expect("stage");
+        let other = run(&request(4, "publish", onto("agent/two"), checked())).expect("one call");
+        let late = publish(3, "publish", "agent/two", &staged.check_evidence);
+        assert_eq!(changed_part(late), "the branch it was to create exists now");
+        assert_eq!(
+            tip(&node, &branch("agent/two")),
+            Some(other.candidate_commit)
+        );
+
+        // The branch that it starts from moves on meanwhile.
+        let staged = stage(5, "agent/three").expect("stage");
+        let update = AgentTargetBranch::UpdateExisting {
+            reference: main_ref(),
+            expected_commit: seed.commit,
+        };
+        let moved = run(&request(6, "publish", update, checked())).expect("update of main");
+        assert_eq!(current_main_tip(&node), moved.candidate_commit);
+        let late = publish(5, "publish", "agent/three", &staged.check_evidence);
+        assert_eq!(changed_part(late), "the branch it is based on has moved");
+        assert_eq!(tip(&node, &branch("agent/three")), None);
+        node.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn candidate_for_a_new_branch_sha1_and_sha256() {
+        run_candidate_for_a_new_branch::<Sha1>();
+        run_candidate_for_a_new_branch::<Sha256>();
     }
 
     #[test]

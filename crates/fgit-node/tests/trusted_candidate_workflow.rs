@@ -5,7 +5,7 @@
 pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_runner::workflow::{JobOutcome, WorkflowLimits};
-use fgit_types::{DecisionOutcome, GitHashAlgorithm};
+use fgit_types::{DecisionOutcome, GitHashAlgorithm, RefName};
 use std::fs;
 use std::time::Duration;
 use support::*;
@@ -75,7 +75,7 @@ fn unpublished_input_runs_in_fresh_jobs_and_cannot_publish_or_replay_after_resta
         assert_eq!(run.executed_commit(), candidate.candidate_commit);
         assert_eq!(run.executed_tree(), candidate.root_tree);
         assert_eq!(run.workflow_blob, f.workflow);
-        let binding = run.candidate.unwrap();
+        let binding = run.candidate.as_ref().unwrap();
         assert_eq!(
             binding.bundle_sha256,
             sha256_digest(candidate.bundle_bytes())
@@ -315,6 +315,67 @@ fn actual_bundle_coordinates_scope_and_current_snapshot_precede_any_execution() 
                 .is_err()
         );
         assert_eq!(fs::read_dir(f.parent()).unwrap().count(), 0);
+    }
+}
+
+/// The same check for a candidate that is to create its branch: the report names
+/// both branches, and a bundle for another branch starts nothing.
+#[test]
+fn a_candidate_for_a_new_branch_runs_and_its_report_names_both_branches() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let f = Fixture::new(format, SIMPLE);
+        let candidate = f.replace_file("input.txt", "original\n", "candidate\n");
+        let destination = RefName::try_new(b"refs/heads/agent/new").unwrap();
+        // The same pack, asking for the new branch instead of its base branch.
+        let bytes = candidate.bundle_bytes();
+        let (old, new) = (b" refs/heads/main\n".as_slice(), b" refs/heads/agent/new\n");
+        let at = bytes.windows(old.len()).position(|w| w == old).unwrap();
+        let renamed = [&bytes[..at], new, &bytes[at + old.len()..]].concat();
+        let run = |destination: &RefName, bundle: &[u8], id: u8| {
+            f.node()
+                .runtime()
+                .block_on(f.node().run_trusted_new_branch_candidate_workflow_in(
+                    &f.node().request_context(),
+                    &reference(),
+                    destination,
+                    (f.tip, candidate.candidate_commit),
+                    bundle,
+                    b"workflow.yml",
+                    [id; 16],
+                    &f.parent(),
+                    &inputs(),
+                    None,
+                    Default::default(),
+                ))
+        };
+        let error = run(&destination, bytes, 6).unwrap_err();
+        assert!(format!("{error:?}").contains("Envelope"), "{error:?}");
+        let error = run(&reference(), bytes, 6).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("DestinationExists"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read_dir(f.parent()).unwrap().count(), 0);
+
+        let before = generation(f.node());
+        let done = run(&destination, &renamed, 7).unwrap();
+        assert!(done.succeeded());
+        let report = done.to_json();
+        let hex = |name: &RefName| {
+            name.as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert!(
+            report.contains(&format!(
+                "\"destination_ref_hex\":\"{}\"",
+                hex(&destination)
+            )),
+            "{report}"
+        );
+        assert!(report.contains(&hex(&reference())), "{report}");
+        assert_eq!(generation(f.node()), before, "a check publishes nothing");
     }
 }
 

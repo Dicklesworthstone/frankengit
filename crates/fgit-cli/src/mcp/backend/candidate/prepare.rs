@@ -378,7 +378,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     Ok(Value::Object(result))
 }
 
-pub(super) fn preparation_error(error: NodeWorkspaceRefusal) -> ToolError {
+pub(in super::super) fn preparation_error(error: NodeWorkspaceRefusal) -> ToolError {
     if let Some(error) = preparation_work_refusal(&error, "preparation_cancelled") {
         return error;
     }

@@ -210,6 +210,7 @@ impl OneNode {
                 manifest: Arc::new(manifest),
                 bundle_sha256,
                 merge: Some((merge.clone(), style)),
+                destination: None,
             },
             &capability,
             head,

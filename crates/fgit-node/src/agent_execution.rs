@@ -2394,22 +2394,49 @@ impl OneNode {
                 if wf_run_id == [0_u8; 16] {
                     wf_run_id[0] = 1;
                 }
-                let wf_run = Box::pin(self.run_trusted_candidate_workflow_in(
-                    request,
-                    input.target.publication_reference(),
-                    (
-                        candidate.candidate().source_commit,
-                        candidate.candidate().candidate_commit,
-                    ),
-                    candidate.candidate().bundle_bytes(),
-                    workflow_path,
-                    wf_run_id,
-                    &check_dir,
-                    read_prefixes,
-                    Some(authority_receipt.authority_head_id()),
-                    *limits,
-                ))
-                .await
+                let coordinates = (
+                    candidate.candidate().source_commit,
+                    candidate.candidate().candidate_commit,
+                );
+                let bundle = candidate.candidate().bundle_bytes();
+                let head = Some(authority_receipt.authority_head_id());
+                let wf_run = match &input.target {
+                    AgentTargetBranch::UpdateExisting { reference, .. } => {
+                        Box::pin(self.run_trusted_candidate_workflow_in(
+                            request,
+                            reference,
+                            coordinates,
+                            bundle,
+                            workflow_path,
+                            wf_run_id,
+                            &check_dir,
+                            read_prefixes,
+                            head,
+                            *limits,
+                        ))
+                        .await
+                    }
+                    AgentTargetBranch::CreateNewBranch {
+                        source_reference,
+                        destination_reference,
+                        ..
+                    } => {
+                        Box::pin(self.run_trusted_new_branch_candidate_workflow_in(
+                            request,
+                            source_reference,
+                            destination_reference,
+                            coordinates,
+                            bundle,
+                            workflow_path,
+                            wf_run_id,
+                            &check_dir,
+                            read_prefixes,
+                            head,
+                            *limits,
+                        ))
+                        .await
+                    }
+                }
                 .map_err(|err| AgentExecutionRefusal::WorkflowCheck(Box::new(err)))?;
                 let evidence = ExecutedCheckEvidence::from_trusted_workflow_run(
                     *subject.subject_id(),
@@ -3780,6 +3807,19 @@ impl OneNode {
                     != Some(&input.target.source_commit()) =>
             {
                 "the branch it is based on has moved"
+            }
+            Ok(current)
+                if matches!(
+                    &input.target,
+                    AgentTargetBranch::CreateNewBranch { destination_reference, .. }
+                        if current.snapshot().refs.contains_key(destination_reference)
+                            && !current
+                                .snapshot()
+                                .hidden_refs
+                                .hides(destination_reference.as_bytes())
+                ) =>
+            {
+                "the branch it was to create exists now"
             }
             Ok(_) => "the repository has a newer state",
             Err(err) => return AgentExecutionRefusal::Authority(err.to_string()),

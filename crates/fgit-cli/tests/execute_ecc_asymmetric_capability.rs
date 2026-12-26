@@ -524,7 +524,7 @@ mod linux_asymmetric_execute_ecc {
         write_spec(
             &spec_path,
             &base_commit,
-            "refs/heads/agent/task-1",
+            "refs/heads/agent/task-1/cli",
             &format!("asym-cli-{}", format.as_str()),
             7001,
             &producer_pubkey_hex,
@@ -741,7 +741,7 @@ mod linux_asymmetric_execute_ecc {
         write_spec(
             &downgrade_spec,
             &base_commit,
-            "refs/heads/agent/task-1",
+            "refs/heads/agent/task-1/cli",
             &format!("asym-downgrade-{}", format.as_str()),
             7002,
             &producer_pubkey_hex,
@@ -884,6 +884,12 @@ mod linux_asymmetric_execute_ecc {
             .and_then(Value::text)
             .expect("mcp staged_manifest_json")
             .to_owned();
+        let mcp_staged_commit = mcp_stage_content
+            .get("candidate_commit")
+            .and_then(Value::text)
+            .expect("mcp candidate_commit")
+            .to_owned();
+        assert_ne!(mcp_staged_commit, staged_commit);
         let mcp_staged_ecc_id = mcp_stage_content
             .get("ecc_id")
             .and_then(Value::text)
@@ -1043,12 +1049,18 @@ mod linux_asymmetric_execute_ecc {
                 ),
             ]),
         );
-        let mcp_down_res = mcp_downgrade_resp
-            .object()
-            .and_then(|o| o.get("result"))
+        // Arguments that contradict each other make an invalid call: it is answered
+        // with a JSON-RPC error whose message is the refusal code, not with a result.
+        let mcp_downgrade = mcp_downgrade_resp.object().expect("mcp downgrade answer");
+        assert!(!mcp_downgrade.contains_key("result"));
+        let mcp_downgrade_error = mcp_downgrade
+            .get("error")
             .and_then(Value::object)
-            .expect("mcp downgrade result");
-        assert_eq!(mcp_down_res.get("isError"), Some(&Value::Bool(true)));
+            .expect("mcp downgrade error");
+        assert_eq!(
+            mcp_downgrade_error.get("message").and_then(Value::text),
+            Some("asymmetric_capability_downgrade_refused")
+        );
 
         let mcp_j_ok = scratch.path().join("j-mcp-ok");
         make_private_dir(&mcp_j_ok);
@@ -1173,18 +1185,18 @@ mod linux_asymmetric_execute_ecc {
             .block_on(reopened.materialize_admission_in(&req))
             .expect("materialize admission");
         let refs = &materialized.snapshot().refs;
-        let cli_ref = RefName::try_new(b"refs/heads/agent/task-1").unwrap();
+        let cli_ref = RefName::try_new(b"refs/heads/agent/task-1/cli").unwrap();
         let mcp_ref = RefName::try_new(b"refs/heads/agent/task-1/mcp").unwrap();
         let denied_prefix_ref = RefName::try_new(b"refs/heads/agent/task-10").unwrap();
         let denied_revoked_ref = RefName::try_new(b"refs/heads/agent/task-1/after-revoke").unwrap();
         assert_eq!(
             refs.get(&cli_ref).map(ToString::to_string).as_deref(),
             Some(staged_commit.as_str()),
-            "CLI asymmetric execute-ecc must publish refs/heads/agent/task-1"
+            "CLI asymmetric execute-ecc must publish refs/heads/agent/task-1/cli"
         );
         assert_eq!(
             refs.get(&mcp_ref).map(ToString::to_string).as_deref(),
-            Some(staged_commit.as_str()),
+            Some(mcp_staged_commit.as_str()),
             "MCP asymmetric execute-ecc must publish refs/heads/agent/task-1/mcp"
         );
         assert!(

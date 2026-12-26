@@ -61,7 +61,10 @@ fn both_parent_checks_fail_but_actual_merge_passes_without_publishing_in_both_fo
         assert_eq!(run.source_commit, f.target);
         assert_eq!(run.workflow_blob, f.workflow);
         assert_eq!(run.merge.as_ref(), Some(&merge));
-        assert_eq!(run.candidate.unwrap().bundle_sha256, sha256_digest(&bundle));
+        assert_eq!(
+            run.candidate.as_ref().unwrap().bundle_sha256,
+            sha256_digest(&bundle)
+        );
         assert_eq!(run.execution.jobs[0].steps[0].observation.stdout, b"merged");
         assert_eq!(run.execution.jobs[1].steps[0].observation.stdout, b"fresh");
         let saved = run.to_json();

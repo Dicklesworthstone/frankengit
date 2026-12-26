@@ -24,13 +24,16 @@ use fgit_treefs::{
 #[derive(Clone, Copy)]
 enum CandidateProfile<'a> {
     Single,
+    /// One parent as well, but for a branch that must not exist yet. The bundle
+    /// names this branch, and another branch holds the base.
+    NewBranch(&'a RefName),
     Merge(&'a NativeMerge, MergeCommitStyle),
     Rebase(&'a NativeMerge),
 }
 impl<'a> CandidateProfile<'a> {
     const fn merge(self) -> Option<&'a NativeMerge> {
         match self {
-            Self::Single => None,
+            Self::Single | Self::NewBranch(_) => None,
             Self::Merge(merge, _) | Self::Rebase(merge) => Some(merge),
         }
     }
@@ -66,6 +69,50 @@ impl OneNode {
             expected_base,
             candidate,
             CandidateProfile::Single,
+            input,
+            visibility,
+            expected_head,
+            capability,
+            now,
+            sparse,
+        )
+        .await
+    }
+
+    /// Build the inputs of a candidate for a branch that does not exist yet.
+    ///
+    /// `source` is the visible branch whose tip is exactly `expected_base`; it is
+    /// not changed. The bundle must name `destination`, never `source`. In the
+    /// same authenticated snapshot `destination` must be absent and not hidden.
+    /// A hidden destination is refused like an unavailable branch, whether it
+    /// exists or not. Everything else is as for an update.
+    pub async fn sparse_new_branch_candidate_manifest_in<A: Hash>(
+        &self,
+        request: &NodeRequestContext,
+        source: &RefName,
+        destination: &RefName,
+        expected_base: GitOid,
+        candidate: GitOid,
+        input: &[u8],
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        capability: &mut TreeCapability,
+        now: u64,
+        sparse: SparseLimits,
+    ) -> Result<
+        (
+            RepositoryAuthorityHeadId,
+            SparseCandidateManifest<A>,
+            [u8; 32],
+        ),
+        BundleInspectionRefusal,
+    > {
+        self.sparse_bound_candidate_in(
+            request,
+            source,
+            expected_base,
+            candidate,
+            CandidateProfile::NewBranch(destination),
             input,
             visibility,
             expected_head,
@@ -225,6 +272,8 @@ impl OneNode {
         .await
     }
 
+    /// `reference` is the branch whose tip is `expected_base`. The bundle names
+    /// the same branch, except for a new one.
     async fn sparse_bound_candidate_in<A: Hash>(
         &self,
         request: &NodeRequestContext,
@@ -270,8 +319,17 @@ impl OneNode {
             },
         )
         .map_err(|e| BundleInspectionRefusal::Envelope(Box::new(e)))?;
+        let destination = match profile {
+            CandidateProfile::NewBranch(destination) => Some(destination),
+            _ => None,
+        };
         envelope
-            .bind(self.object_format, reference, expected_base, candidate)
+            .bind(
+                self.object_format,
+                destination.unwrap_or(reference),
+                expected_base,
+                candidate,
+            )
             .map_err(|e| BundleInspectionRefusal::Envelope(Box::new(e)))?;
         if matches!(profile, CandidateProfile::Merge(m, _) if
             envelope.prerequisites.len() != 2 || !envelope.prerequisites.contains(&m.source_tip)
@@ -285,10 +343,8 @@ impl OneNode {
         if let Some(m) = profile.merge() {
             selections.push((&m.source_ref, m.source_tip));
         }
-        if selections
-            .iter()
-            .any(|(name, _)| visibility.hides(name.as_bytes()))
-        {
+        let mut named = selections.iter().map(|(name, _)| *name).chain(destination);
+        if named.any(|name| visibility.hides(name.as_bytes())) {
             return Err(BundleInspectionRefusal::RefUnavailable);
         }
         let selected = self
@@ -299,10 +355,8 @@ impl OneNode {
             return Err(BundleInspectionRefusal::SnapshotMoved);
         }
         // Check all disclosure rules before distinguishing either stale tip.
-        if selections
-            .iter()
-            .any(|(name, _)| selected.snapshot().hidden_refs.hides(name.as_bytes()))
-        {
+        let mut named = selections.iter().map(|(name, _)| *name).chain(destination);
+        if named.any(|name| selected.snapshot().hidden_refs.hides(name.as_bytes())) {
             return Err(BundleInspectionRefusal::RefUnavailable);
         }
         for (name, expected) in &selections {
@@ -314,6 +368,9 @@ impl OneNode {
             if actual != expected {
                 return Err(BundleInspectionRefusal::ParentMoved);
             }
+        }
+        if destination.is_some_and(|name| selected.snapshot().refs.contains_key(name)) {
+            return Err(BundleInspectionRefusal::DestinationExists);
         }
         let rcr = match selected.selected_closure().source() {
             ClosureSelectionSource::RepositoryCommit(rcr)
@@ -417,17 +474,19 @@ impl OneNode {
                 limits,
                 &mut || original.live().is_ok(),
             ),
-            CandidateProfile::Single => validate_workspace_objects_above(
-                &source,
-                candidate,
-                expected_base,
-                ObjectFrontier::with_headers(
-                    selected.selected_closure().closure().objects(),
+            CandidateProfile::Single | CandidateProfile::NewBranch(_) => {
+                validate_workspace_objects_above(
                     &source,
-                ),
-                limits,
-                &mut || original.live().is_ok(),
-            ),
+                    candidate,
+                    expected_base,
+                    ObjectFrontier::with_headers(
+                        selected.selected_closure().closure().objects(),
+                        &source,
+                    ),
+                    limits,
+                    &mut || original.live().is_ok(),
+                )
+            }
             CandidateProfile::Rebase(_) => validate_commit_closure_above(
                 &source,
                 candidate,
@@ -503,7 +562,9 @@ impl OneNode {
                     sparse,
                 )
             }
-            CandidateProfile::Single | CandidateProfile::Merge(_, MergeCommitStyle::Squash) => {
+            CandidateProfile::Single
+            | CandidateProfile::NewBranch(_)
+            | CandidateProfile::Merge(_, MergeCommitStyle::Squash) => {
                 SparseCandidateManifest::build(
                     &base_view,
                     &tree_source,

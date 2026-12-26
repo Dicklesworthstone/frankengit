@@ -706,6 +706,16 @@ Publication therefore creates the new branch while preserving the source.
 Preparation grants no ref authority, and neither stale authority nor a newly
 occupied destination can silently turn creation into an update or a replan.
 
+The node's own check of such a candidate reads the base from the source branch
+and requires the destination to be absent, see
+[`TRUSTED_CANDIDATE_WORKFLOW.md`](TRUSTED_CANDIDATE_WORKFLOW.md). Over MCP a
+refused preparation or check names its reason: `branch_unavailable` (the new
+branch exists or cannot be created), `reference_unavailable` (missing or hidden),
+`source_commit_moved`, `source_snapshot_moved`, `patch_context_mismatch`,
+`invalid_workflow`, `resource_limit`, `candidate_check_failed` (the check ran and
+failed; the text has the exit code) and `candidate_check_not_run`.
+`execution_refused` remains for reasons without a name of their own.
+
 `AgentWorkspacePatchInput` takes an authenticated Intent Run, original branch
 and commit, explicit disclosure and TreeFS capabilities, patch, deterministic
 commit metadata and limits. Preparation requires the run's read, TreeFS,

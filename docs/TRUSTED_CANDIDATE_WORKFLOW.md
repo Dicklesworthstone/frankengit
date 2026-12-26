@@ -42,6 +42,24 @@ are input-only: edit import refuses, rather than generating an edit log against
 an unpublished tree presented as a canonical base. Canonical host-plan bytes
 remain unchanged.
 
+### A candidate that creates its branch
+
+`OneNode::run_trusted_new_branch_candidate_workflow_in` checks a candidate for a
+branch that does not exist yet. The caller names two branches: the source branch,
+whose current tip is the base, and the destination, which the bundle must
+advertise. Everything else is as above. The run refuses before it copies a file
+
+- with `DestinationExists` if the destination is present, also when it already
+  points to the base or to the candidate;
+- with `RefUnavailable` if either of the two branches is hidden, or if the source
+  branch does not exist. A hidden name and a missing one get the same answer;
+- with `ParentMoved` if the source branch is no longer at the base.
+
+The check reserves nothing. Whether the destination is still free is decided
+again when the candidate is published, by its expected absence.
+`fg agent task native execute-ecc` and the MCP tool `frankengit_agent_execute_ecc`
+use this check when their request has a `destination_reference`.
+
 ## Execution and failure
 
 Both published-source and candidate-source workflows use the same compiler,
@@ -66,7 +84,9 @@ The report's `source_head`, `source_rcr`, `source_commit`, `source_tree` and
 - `input_kind`: `canonical` or `unpublished_candidate`;
 - `executed_commit` / `executed_tree`: actual immutable workflow inputs;
 - `candidate`: null for canonical runs; otherwise exact commit, tree,
-  `bundle_sha256` of the input transport, and `admitted: false`.
+  `bundle_sha256` of the input transport, and `admitted: false`. A candidate
+  that is to create its branch also has `destination_ref_hex`; `source_ref_hex`
+  then names the branch that holds its base.
 
 `workflow_blob` identifies the actual workflow file. These bindings appear in
 both the pre-execution marker and final report. `authoritative_check: false`,

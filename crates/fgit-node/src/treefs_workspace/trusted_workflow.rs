@@ -216,11 +216,28 @@ impl OneNode {
 }
 
 /// Exact unpublished inputs, not an RCR admitting their native identities.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedWorkflowCandidate {
     pub commit: GitOid,
     pub tree: GitOid,
     pub bundle_sha256: [u8; 32],
+    /// The branch that this candidate is to create. The run's source reference
+    /// then names the branch that holds the base. `None` for an update.
+    pub destination: Option<RefName>,
+}
+impl TrustedWorkflowCandidate {
+    /// The bytes for an update are the historical ones.
+    fn to_json(&self) -> String {
+        let destination = self.destination.as_ref().map_or_else(String::new, |name| {
+            format!(",\"destination_ref_hex\":\"{}\"", hex(name.as_bytes()))
+        });
+        format!(
+            "{{\"commit\":\"{}\",\"tree\":\"{}\",\"bundle_sha256\":\"{}\",\"admitted\":false{destination}}}",
+            self.commit,
+            self.tree,
+            hex(&self.bundle_sha256),
+        )
+    }
 }
 
 /// Verified original branch coordinates and the final rewritten parent. This
@@ -337,11 +354,13 @@ impl TrustedWorkflowRun {
     }
     #[must_use]
     pub fn executed_commit(&self) -> GitOid {
-        self.candidate.map_or(self.source_commit, |c| c.commit)
+        self.candidate
+            .as_ref()
+            .map_or(self.source_commit, |c| c.commit)
     }
     #[must_use]
     pub fn executed_tree(&self) -> GitOid {
-        self.candidate.map_or(self.source_tree, |c| c.tree)
+        self.candidate.as_ref().map_or(self.source_tree, |c| c.tree)
     }
     fn identity_json(&self) -> String {
         let prefixes = self
@@ -350,8 +369,10 @@ impl TrustedWorkflowRun {
             .map(|p| format!("\"{}\"", hex(p)))
             .collect::<Vec<_>>()
             .join(",");
-        let candidate = self.candidate.map_or_else(|| "null".to_owned(), |c|
-            format!("{{\"commit\":\"{}\",\"tree\":\"{}\",\"bundle_sha256\":\"{}\",\"admitted\":false}}", c.commit, c.tree, hex(&c.bundle_sha256)));
+        let candidate = self
+            .candidate
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), TrustedWorkflowCandidate::to_json);
         let mut identity = format!(
             concat!(
                 "\"schema_version\":1,\"tenant_id\":\"{}\",\"repository_id\":\"{}\",",

@@ -95,6 +95,8 @@ pub enum BundleInspectionRefusal {
     /// Hidden and absent refs intentionally have the same outcome.
     RefUnavailable,
     ParentMoved,
+    /// The branch that the candidate is to create exists already.
+    DestinationExists,
     InvalidCandidate(&'static str),
     BudgetExceeded,
 }

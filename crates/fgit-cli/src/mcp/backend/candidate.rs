@@ -14,6 +14,8 @@ use super::pull_writes::{branch, oid};
 use super::{NodeTools, hex, require_fields, string, unhex};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName};
 
+pub(super) use prepare::preparation_error;
+
 pub(super) const NAME: &str = "frankengit_source_candidate";
 // Match the existing source publisher's closed transport envelope. Tests send
 // these exact chunks through that publisher; there is no implicit upload store.

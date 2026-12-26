@@ -171,7 +171,10 @@ fn every_workflow_reads_the_same_actual_merge_and_filters_use_canonical_incoming
                 assert_eq!(run.source_commit, f.target);
                 assert_eq!(run.merge.as_ref(), Some(&merge));
                 assert_eq!(run.merge_style, style);
-                assert_eq!(run.candidate.unwrap().bundle_sha256, sha256_digest(&bundle));
+                assert_eq!(
+                    run.candidate.as_ref().unwrap().bundle_sha256,
+                    sha256_digest(&bundle)
+                );
                 assert_eq!(
                     run.execution.jobs[0].steps[0].observation.stdout,
                     b"checked"

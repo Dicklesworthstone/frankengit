@@ -471,6 +471,7 @@ fn validate_run(
         || run.executed_tree() != candidate.tree
         || run
             .candidate
+            .as_ref()
             .is_none_or(|value| value.bundle_sha256 != sha256_digest(candidate.bundle))
         || run.workflow_path != spec.workflow
         || run.read_prefixes != spec.prefixes
