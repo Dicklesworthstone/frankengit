@@ -365,6 +365,28 @@ valid placement"* — true of the bytes.
 > enforcement gap noted above. The original 2026-08-21 amendment text is
 > retained intact for audit traceability.
 
+> **Provenance update (`2026-12-26`, `frankengit-trafs`):** first-party code
+> uses `ed25519-dalek` 3.0.0 with `curve25519-dalek` 5.1.0 instead of 2.2.0 and
+> 4.1.3. The scheme, its code point, the key derivation and the feature closure
+> (`default-features = false`, no additional features) are unchanged, and so are
+> the signature bytes: the RFC 8032 vectors in `fgit-crypto` pass without a
+> change.
+>
+> The reason is RUSTSEC-2026-0620. The AVX-512 code of `curve25519-dalek` 4.1.3
+> can return a wrong point for valid input. A nightly compiler always builds
+> that code in, and the processor decides at run time whether it is used, so two
+> nodes could have judged the same signature differently. According to the
+> advisory the known effect is a valid signature that is refused, not a forged
+> one that is accepted.
+>
+> Two statements above are therefore out of date. The reuse no longer costs
+> "zero new crates": `curve25519-dalek`, `ed25519`, `ed25519-dalek`,
+> `fiat-crypto` and `signature` are each linked in two versions. The older one
+> of each is below `asupersync` 0.5.0 -> `nkeys` 0.4.5, which no first-party code
+> calls, and it goes away when `nkeys` moves on. The measured audit surface of
+> 5.1.0 is of the same kind as that of 4.1.3: `unsafe` in the SIMD backends, a
+> build script and a proc macro, none of it audited by this project.
+
 ## Non-claims
 
 This ADR does not claim that reuse makes the reused crates correct, that

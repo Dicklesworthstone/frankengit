@@ -36,8 +36,11 @@ blake3 = { version = "1.8.7", features = ["pure"] }
 # ed25519-dalek, `getrandom` via aead for chacha20poly1305) and would move
 # Cargo.lock for every agent sharing this checkout. Signing keys are derived
 # through HKDF in fgit-crypto, so in-crate key generation is not needed.
+# ed25519-dalek must stay at 3.0.0 or later: 2.2.0 uses curve25519-dalek 4.1.3,
+# whose AVX-512 code can give wrong results (RUSTSEC-2026-0620). That version is
+# still linked through asupersync -> nkeys, but no first-party code calls it.
 chacha20poly1305 = { version = "0.11.0", default-features = false }
-ed25519-dalek = { version = "2.2.0", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
 # Descriptor-relative Linux filesystem operations; DEP-118. The version and
 # enabled APIs are already in the admitted Asupersync closure.
 rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs"] }
