@@ -23,9 +23,10 @@ use fgit_node::outcome_checkpoint::{
 use fgit_node::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, NodeConfig, OneNode,
     RepositoryResolutionInput, SshServerLimits, SshServerReceipt, UnownedRepositoryAuthorizer,
+    UnownedRepositoryRefusal,
 };
 use fgit_ssh::{SigningKey, SshCommandAuthorizer, StaticDeployKeyAuthorizer};
-use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
+use fgit_types::{GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 
 #[path = "ssh_server/identity.rs"]
 mod identity;
@@ -56,10 +57,11 @@ The complete file is reloaded at each command; see docs/SSH_REF_WRITE_SCOPES.md.
 
 Ownership authority posture (`frankengit-hzfk`): deploy-key serving enforces the
 owning account's ReadOnly/Closing/Deleted lifecycle. Pass --identity-storage-root,
---identity-tenant and --identity-repository when ownership lives in a separate
-identity authority; omit them only when the served repository itself stores its
-canonical ownership record, or pass --unowned-repositories to explicitly assert
-the served repositories are standalone and unowned.
+--identity-tenant and --identity-repository to name the authority that records
+the ownership. When the served repository itself records its owner, name its own
+storage root and IDs. Pass --unowned-repositories instead to explicitly assert
+that the served repositories are standalone and unowned. One of the two is
+always required; a repository that has an owner is not served as unowned.
 
 For multiple repositories on one listener, use:
   fg serve-ssh <listen-address> --repositories-file <absolute-private-file> --host-key-file <path>
@@ -75,7 +77,10 @@ enum SshAuthorizerConfig {
 }
 
 impl SshAuthorizerConfig {
-    fn bind(self, node: &OneNode) -> Result<Arc<dyn SshCommandAuthorizer>, fgit_ssh::AuthRefusal> {
+    fn bind(
+        self,
+        node: &OneNode,
+    ) -> Result<Arc<dyn SshCommandAuthorizer>, UnownedRepositoryRefusal> {
         let (authorizer, require_unowned): (Arc<dyn SshCommandAuthorizer>, bool) = match self {
             Self::Static(auth) => (auth, true),
             Self::Guarded(auth) => (
@@ -135,51 +140,23 @@ struct Prepared {
     auto_checkpoint: AutoOutcomeCheckpointConfig,
 }
 
-/// Fail-closed startup guard for SSH deploy-key serving (`frankengit-hzfk`).
-///
-/// Returns `Ok(has_local_owner)` when startup is permitted:
-/// - External `--identity-*` authority configured: permitted (lifecycle is
-///   enforced against that authority).
-/// - `--unowned-repositories` asserted: permitted only when the repository's
-///   own authority contains NO canonical ownership record; refused fail-closed
-///   otherwise so local ownership cannot be bypassed.
-/// - Neither configured: permitted only in the single-node layout where this
-///   repository itself stores its canonical ownership record; refused
-///   fail-closed otherwise so an owned repository whose ownership lives in a
-///   separate identity authority cannot be served as standalone.
-fn validate_ssh_ownership_posture(
-    node: &OneNode,
-    repository_id: RepositoryId,
-    has_identity_authority: bool,
-    unowned_repositories: bool,
-) -> Result<bool, String> {
-    if has_identity_authority && unowned_repositories {
-        return Err("--unowned-repositories cannot be combined with --identity-*".into());
-    }
-    let req_cx = fgit_cli::command_request_context(node);
-    let local_owner = node
-        .runtime()
-        .block_on(node.read_repository_ownership_in(&req_cx, repository_id))
-        .map_err(|error| format!("cannot verify repository ownership posture: {error}"))?;
-    drop(req_cx);
-    let has_local_owner = local_owner.is_some();
-    if has_identity_authority {
-        return Ok(has_local_owner);
-    }
-    if unowned_repositories {
-        if has_local_owner {
-            return Err(format!(
-                "refusing --unowned-repositories: repository {repository_id} already has a canonical owner in its own authority; omit --unowned-repositories or pass --identity-storage-root/--identity-tenant/--identity-repository"
-            ));
-        }
-        return Ok(false);
-    }
-    if has_local_owner {
-        return Ok(true);
-    }
-    Err(format!(
-        "refusing to serve SSH deploy keys for repository {repository_id} without identity authority configuration: pass --identity-storage-root/--identity-tenant/--identity-repository, store canonical ownership on this node, or pass --unowned-repositories to explicitly assert all served repositories are unowned"
-    ))
+/// The startup text for a repository that cannot be served as unowned
+/// (`frankengit-y8fck`). An owner in the repository's own authority is served
+/// by naming that repository as its own identity source.
+fn unowned_refusal_text(refusal: &UnownedRepositoryRefusal, node: &OneNode) -> String {
+    let advice = match refusal {
+        UnownedRepositoryRefusal::Owned { repository_id, .. } => format!(
+            "; to serve it, replace --unowned-repositories with --identity-storage-root {} --identity-tenant {} --identity-repository {repository_id}{}",
+            node.storage_root().display(),
+            node.tenant_id(),
+            match node.object_format() {
+                GitHashAlgorithm::Sha1 => "",
+                GitHashAlgorithm::Sha256 => " --identity-object-format sha256",
+            },
+        ),
+        UnownedRepositoryRefusal::Unreadable { .. } => String::new(),
+    };
+    format!("SSH ownership assertion refused: {refusal}{advice}")
 }
 
 fn integer(value: &str, flag: &str, zero: bool) -> Result<u64, String> {
@@ -584,7 +561,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         let authorizer = prepared
             .authorizer
             .bind(&node)
-            .map_err(|error| format!("SSH ownership assertion refused: {error}"))?;
+            .map_err(|refusal| unowned_refusal_text(&refusal, &node))?;
         if stop.is_some() && prepared.auto_checkpoint.enabled {
             auto_checkpoint_worker = Some(
                 AutoOutcomeCheckpointService::start(&node, prepared.auto_checkpoint).map_err(
@@ -1460,19 +1437,23 @@ mod tests {
             standalone_err.contains("SSH ownership configuration is required"),
             "unexpected: {standalone_err}"
         );
-        assert!(
-            !validate_ssh_ownership_posture(&standalone_node, standalone_repo, false, true)
-                .unwrap()
-        );
+        let unowned_source = || SshAuthorizerConfig::Canonical {
+            fallback: None,
+            require_unowned: true,
+        };
+        assert!(unowned_source().bind(&standalone_node).is_ok());
 
-        // 3. Single-node locally owned repo WITHOUT --identity-* is permitted (returns has_local_owner=true),
-        //    and passing --unowned-repositories against it REFUSES fail-closed!
-        assert!(validate_ssh_ownership_posture(&local_node, local_repo, false, false).unwrap());
-        let contradict_err =
-            validate_ssh_ownership_posture(&local_node, local_repo, false, true).unwrap_err();
-        assert!(
-            contradict_err.contains("already has a canonical owner"),
-            "unexpected: {contradict_err}"
+        // 3. A repository that records its own owner is refused with
+        //    --unowned-repositories. The text names the owner and the options.
+        let Err(owned) = unowned_source().bind(&local_node) else {
+            panic!("an owned repository was served as unowned");
+        };
+        assert_eq!(
+            unowned_refusal_text(&owned, &local_node),
+            format!(
+                "SSH ownership assertion refused: repository {local_repo} already has a canonical owner in its own authority, account 1; to serve it, replace --unowned-repositories with --identity-storage-root {} --identity-tenant {tenant} --identity-repository {local_repo}",
+                local_node.storage_root().display(),
+            ),
         );
 
         // 4. Owned repo WITH --identity-* passes startup AND enforces ReadOnly owner lifecycle
@@ -1484,7 +1465,6 @@ mod tests {
         )
         .unwrap();
         owned_with_id.bring_into_service_at_current_head().unwrap();
-        assert!(!validate_ssh_ownership_posture(&owned_with_id, owned_repo, true, false).unwrap());
         let static_auth: Arc<dyn SshCommandAuthorizer> =
             Arc::new(StaticDeployKeyAuthorizer::new(vec![
                 DeployKeyBinding::register(

@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use super::*;
+use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyScope};
 use fgit_ssh::{SigningKey, SshCommandAuthorizer, SshGitService};
 use fgit_types::{CellState, GitHashAlgorithm, PrincipalId};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -825,6 +826,40 @@ fn lfs_startup_refusal_closes_the_open_node_and_private_custody_allows_reopen() 
     );
 }
 
+fn register_deploy_key(node: &OneNode, principal: PrincipalId, public_key: [u8; 32]) {
+    use fgit_forge::ExpectedVersion;
+    use fgit_forge::aggregate::DeployKeyNumber;
+    use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_READ, DeployKeyAction, DeployKeyCommand};
+
+    let request = fgit_cli::command_request_context(node);
+    let (_, terminal) = node
+        .runtime()
+        .block_on(node.admit_deploy_key_durable_in(
+            &request,
+            &fgit_node::LoopbackReceiveSession::authenticated(
+                principal,
+                fgit_authority::IdempotencyKey::new(b"route-registered-key".to_vec()).unwrap(),
+            ),
+            &DeployKeyCommand {
+                number: DeployKeyNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: DeployKeyAction::Create {
+                    principal,
+                    public_key,
+                    scope_bits: DEPLOY_KEY_SCOPE_READ,
+                    ref_scope_spec: String::new(),
+                    label: "registered".to_owned(),
+                },
+            },
+            fgit_admission::AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        terminal.outcome,
+        fgit_types::DecisionOutcome::Committed { .. }
+    ));
+}
+
 #[test]
 fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     use fgit_admission::AdmissionLimits;
@@ -868,15 +903,15 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     let refused = open_route_with_identity(&record, cfg.clone(), true, false, None, false)
         .expect_err("route without identity authority or --unowned-repositories must refuse");
     assert!(
-        refused.contains("refusing to serve SSH deploy keys"),
+        refused.contains("SSH ownership configuration is required"),
         "unexpected: {refused}"
     );
     let (node_unowned, _) = open_route_with_identity(&record, cfg.clone(), true, false, None, true)
         .expect("explicit --unowned-repositories permitted twin");
     node_unowned.shutdown().unwrap();
 
-    // 3. Single-node locally owned route succeeds WITHOUT --identity-* and WITHOUT --unowned-repositories,
-    //    and REFUSES if --unowned-repositories is passed against it!
+    // 3. A route that records its own owner is served with itself as the
+    //    identity source, and refused with --unowned-repositories or neither.
     let admin = PrincipalId::from_bytes([0xaa; 16]);
     let alice = PrincipalId::from_bytes([0xbb; 16]);
     let op_session = |key: &str| {
@@ -918,14 +953,63 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     drop(req);
     seed_node.shutdown().unwrap();
 
-    let (node_local, _) = open_route_with_identity(&record, cfg.clone(), true, false, None, false)
-        .expect("locally owned route permitted without external identity flags");
+    let own = IdentityAuthorityConfig::new(
+        record.root.clone(),
+        record.tenant,
+        record.repository,
+        GitHashAlgorithm::Sha1,
+    );
+    let (node_local, _) =
+        open_route_with_identity(&record, cfg.clone(), true, false, Some(&own), false)
+            .expect("a locally owned route names itself as its identity source");
+    let listed = SigningKey::from_bytes(&[0x61; 32])
+        .verifying_key()
+        .to_bytes();
+    let registered = SigningKey::from_bytes(&[0x62; 32])
+        .verifying_key()
+        .to_bytes();
+    register_deploy_key(&node_local, alice, registered);
+    for canonical in [false, true] {
+        let file: Arc<dyn SshCommandAuthorizer> =
+            Arc::new(fgit_ssh::StaticDeployKeyAuthorizer::new(vec![
+                DeployKeyBinding::register(
+                    record.repository,
+                    alice,
+                    fgit_crypto::VerifyingKey::from_bytes(listed),
+                    &[DeployKeyScope::Read],
+                )
+                .unwrap(),
+            ]));
+        let source =
+            route_authorizer(&node_local, &record.route, Some(file), canonical, true).unwrap();
+        let read = |key: &[u8; 32]| {
+            source
+                .authorize_command(key, record.repository, SshGitService::UploadPack)
+                .is_ok()
+        };
+        assert!(read(&listed));
+        assert_eq!(
+            read(&registered),
+            canonical,
+            "a registered key that the file does not list needs --canonical-deploy-keys"
+        );
+    }
     node_local.shutdown().unwrap();
+    let neither = open_route_with_identity(&record, cfg.clone(), true, false, None, false)
+        .expect_err("a local owner is not chosen silently");
+    assert_eq!(neither, super::super::identity::REQUIRED);
     let contradict = open_route_with_identity(&record, cfg, true, false, None, true)
         .expect_err("--unowned-repositories must refuse on locally owned route");
-    assert!(
-        contradict.contains("SSH ownership assertion refused"),
-        "unexpected: {contradict}"
+    assert_eq!(
+        contradict,
+        format!(
+            "route {}: SSH ownership assertion refused: repository {} already has a canonical owner in its own authority, account 1; to serve it, replace --unowned-repositories with --identity-storage-root {} --identity-tenant {} --identity-repository {}",
+            record.route,
+            record.repository,
+            record.root.display(),
+            record.tenant,
+            record.repository,
+        ),
     );
     drop(scratch);
 }

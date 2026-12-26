@@ -397,8 +397,8 @@ async function main() {
     }
   );
 
-  // 3. Single-node locally owned repo: starts WITHOUT --identity-* and enforces ReadOnly,
-  //    AND refuses --unowned-repositories!
+  // 3. Single-node locally owned repo: starts with itself as identity source and enforces
+  //    ReadOnly, AND refuses --unowned-repositories!
   runFg([
     "account", "create", localRoot, TENANT, LOCAL_REPO,
     "--trusted-local", "--principal", ADMIN,
@@ -435,8 +435,45 @@ async function main() {
     { allowFail: true }
   );
   assert.notEqual(refLocalUnowned.status, 0);
-  assert.ok(refLocalUnowned.stderr.includes("SSH ownership assertion refused"), refLocalUnowned.stderr);
+  for (const words of [
+    "SSH ownership assertion refused",
+    `repository ${LOCAL_REPO} already has a canonical owner in its own authority, account 1;`,
+    `--identity-storage-root ${localRoot} --identity-tenant ${TENANT} --identity-repository ${LOCAL_REPO}`,
+  ]) {
+    assert.ok(refLocalUnowned.stderr.includes(words), `${words}: ${refLocalUnowned.stderr}`);
+  }
   results.local_owned_refuses_unowned_flag = true;
+
+  // A route of a catalog follows the same rule, and names itself. Its key file
+  // stays the only source without --canonical-deploy-keys: the key that is only
+  // registered in the repository gets no access.
+  const localInc = runFg(["doctor", localRoot, TENANT, LOCAL_REPO]).stdout.match(/repository_incarnation=([0-9a-f]{32})/)[1];
+  const localKeysFile = path.join(WORK, "local-deploy-keys.txt");
+  fs.writeFileSync(localKeysFile, `${filePubHex} ${ALICE} read\n`, { mode: 0o600 });
+  const localTable = path.join(WORK, "local-repos.txt");
+  fs.writeFileSync(
+    localTable,
+    `frankengit-ssh-repositories-v1\nacme/local.git ${localRoot} ${TENANT} ${LOCAL_REPO} ${localInc} ${localKeysFile} read-write -\n`,
+    { mode: 0o600 }
+  );
+  const catalog = ["serve-ssh", "127.0.0.1:0", "--repositories-file", localTable, "--host-key-file", hostKey];
+  const refRoute = runFg([...catalog, "--unowned-repositories"], { allowFail: true });
+  assert.notEqual(refRoute.status, 0);
+  for (const words of ["route acme/local.git: ", "already has a canonical owner", "--identity-storage-root"]) {
+    assert.ok(refRoute.stderr.includes(words), `${words}: ${refRoute.stderr}`);
+  }
+  const own = ["--identity-storage-root", localRoot, "--identity-tenant", TENANT, "--identity-repository", LOCAL_REPO];
+  const reads = {};
+  for (const [label, extra] of [["file_only", []], ["with_canonical", ["--canonical-deploy-keys"]]]) {
+    const stopRoute = path.join(WORK, `route-${label}.stop`);
+    await withSshServer([...catalog, ...own, ...extra, "--continuous", "--stop-file", stopRoute], stopRoute, async (port) => {
+      const url = `ssh://git@127.0.0.1:${port}/acme/local.git`;
+      reads[label] = [fileKey, localKey].map((key) => runCmd("git", ["ls-remote", url], { env: sshEnvFor(key), allowFail: true }).status === 0);
+    });
+  }
+  console.log(JSON.stringify({ route_reads_listed_and_registered_key: reads }));
+  assert.deepEqual(reads, { file_only: [true, false], with_canonical: [true, true] });
+  results.local_owned_route_keeps_its_key_file = true;
 
   const stopLocal = path.join(WORK, "local.stop");
   await withSshServer(
@@ -547,10 +584,12 @@ fge_assert_eq HZFK-E2E-008 True "$(field owned_file_only_with_identity_enforces_
 fge_assert_eq HZFK-E2E-009 True "$(field local_owned_refuses_unowned_flag)" \
   'single-node locally owned repo refuses contradictory --unowned-repositories flag'
 fge_assert_eq HZFK-E2E-010 True "$(field local_owned_works_and_enforces_ro)" \
-  'single-node locally owned repo starts without --identity-* and enforces owner ReadOnly lifecycle'
+  'single-node locally owned repo starts with itself as identity source and enforces owner ReadOnly lifecycle'
 fge_assert_eq HZFK-E2E-011 True "$(field standalone_without_flag_refused)" \
   'standalone unowned repo refuses startup without explicit --unowned-repositories'
 fge_assert_eq HZFK-E2E-012 True "$(field standalone_unowned_permitted_twin_ok)" \
   'standalone unowned repo with --unowned-repositories serves stock git clone and push cleanly'
+fge_assert_eq HZFK-E2E-013 True "$(field local_owned_route_keeps_its_key_file)" \
+  'a route of a locally owned repo names its owner, and serves only the keys of its file unless --canonical-deploy-keys is given'
 
 fge_phase teardown

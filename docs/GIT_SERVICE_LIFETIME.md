@@ -27,9 +27,13 @@ records before listening and before every authorized Git command. A local owner
 record or an unreadable ownership source refuses access for inline, file-backed
 and canonical credentials. Assigning a local owner therefore invalidates the
 running unowned profile for subsequent commands; configure the identity authority
-before continuing service. File ref-write ceilings remain intact. This local
-check cannot discover ownership recorded only in another authority, so the
-operator's assertion about external ownership remains necessary.
+before continuing service. A startup refusal names the owner's account and the
+identity options that serve the repository, or says that the ownership could not
+be read. While the server runs, that reason goes to its standard error; the SSH
+client only learns that the authorization source is unavailable. File ref-write
+ceilings remain intact. This local check cannot discover ownership recorded only
+in another authority, so the operator's assertion about external ownership
+remains necessary.
 
 With an identity authority configured, every selected credential source passes
 live owner-lifecycle checks: read-only or closing owners cannot receive pushes,
@@ -37,8 +41,9 @@ and deleted owners cannot serve reads. An unavailable identity authority refuses
 authorization; it never selects the standalone profile.
 
 Without `--canonical-deploy-keys`, a supplied file or inline key remains the
-only credential source. Canonical key registrations cannot admit an unlisted
-key, change its principal, or widen its service scopes or ref-write ceiling.
+only credential source, for a single repository and for every route of a table.
+Canonical key registrations cannot admit an unlisted key, change its principal,
+or widen its service scopes or ref-write ceiling.
 With `--canonical-deploy-keys`, the canonical account/deploy-key chain runs
 first and the supplied file or inline source is its explicit fallback. A removed
 account key or revoked canonical deploy key never falls through to that fallback.

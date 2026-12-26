@@ -4,15 +4,82 @@
 //! authority. Ownership in a separate authority still requires the operator to
 //! configure that authority; a local absence never proves an external absence.
 
+use std::fmt;
 use std::sync::Arc;
 
+use fgit_forge::AccountNumber;
+use fgit_forge::event::repository_ownership::RepositoryOwnershipSnapshot;
 use fgit_identity::deploy_key::DeployKeyRefusal;
 use fgit_ssh::command::SshGitCommand;
 use fgit_ssh::{AuthRefusal, SshCommandAuthorizer, SshCommandGrant, SshGitService};
 use fgit_types::{PrincipalId, RepositoryId};
 
-use crate::OneNode;
 use crate::node_lanes::NodeLanes;
+use crate::{NodeReceiveTransportRefusal, OneNode};
+
+/// Why a repository cannot be served as unowned.
+///
+/// This is for the operator. An SSH client gets the general
+/// [`AuthRefusal::AuthorizationSourceUnavailable`] for both, so that it learns
+/// nothing about the owner or the state of the authority.
+#[derive(Debug)]
+pub enum UnownedRepositoryRefusal {
+    /// The repository's own authority records an owner.
+    Owned {
+        /// The repository that was to be served.
+        repository_id: RepositoryId,
+        /// The account that owns it.
+        owner_account: AccountNumber,
+    },
+    /// The ownership records could not be read, so nothing is known.
+    Unreadable {
+        /// The repository that was to be served.
+        repository_id: RepositoryId,
+        /// Why the read failed.
+        source: Box<NodeReceiveTransportRefusal>,
+    },
+}
+
+impl fmt::Display for UnownedRepositoryRefusal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owned {
+                repository_id,
+                owner_account,
+            } => write!(
+                out,
+                "repository {repository_id} already has a canonical owner in its own authority, account {}",
+                owner_account.get(),
+            ),
+            Self::Unreadable {
+                repository_id,
+                source,
+            } => write!(
+                out,
+                "cannot read who owns repository {repository_id}: {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UnownedRepositoryRefusal {}
+
+fn unowned(
+    repository_id: RepositoryId,
+    ownership: Result<Option<RepositoryOwnershipSnapshot>, NodeReceiveTransportRefusal>,
+) -> Result<(), UnownedRepositoryRefusal> {
+    match ownership {
+        Ok(None) => Ok(()),
+        Ok(Some(owner)) => Err(UnownedRepositoryRefusal::Owned {
+            repository_id,
+            owner_account: owner.owner_account,
+        }),
+        Err(source) => Err(UnownedRepositoryRefusal::Unreadable {
+            repository_id,
+            source: Box::new(source),
+        }),
+    }
+}
 
 /// Preserves an explicit key source while requiring authenticated local owner
 /// absence at startup and for every subsequent SSH Git command.
@@ -35,7 +102,7 @@ impl UnownedRepositoryAuthorizer {
     pub fn try_for_node(
         node: &OneNode,
         authorizer: Arc<dyn SshCommandAuthorizer>,
-    ) -> Result<Self, AuthRefusal> {
+    ) -> Result<Self, UnownedRepositoryRefusal> {
         Self::require_unowned(node)?;
         let configuration = node
             .service_config
@@ -53,16 +120,13 @@ impl UnownedRepositoryAuthorizer {
         })
     }
 
-    fn require_unowned(node: &OneNode) -> Result<(), AuthRefusal> {
+    fn require_unowned(node: &OneNode) -> Result<(), UnownedRepositoryRefusal> {
         let request = node.request_context();
         let ownership = node
             .runtime()
             .block_on(node.read_repository_ownership_in(&request, node.repository_id()));
         drop(request);
-        match ownership {
-            Ok(None) => Ok(()),
-            Ok(Some(_)) | Err(_) => Err(AuthRefusal::AuthorizationSourceUnavailable),
-        }
+        unowned(node.repository_id(), ownership)
     }
 
     fn check_current_ownership(&self) -> Result<(), AuthRefusal> {
@@ -78,7 +142,11 @@ impl UnownedRepositoryAuthorizer {
             eprintln!("SSH unowned ownership guard cleanup failed: {error}");
             return Err(AuthRefusal::AuthorizationSourceUnavailable);
         }
-        outcome
+        outcome.map_err(|refusal| {
+            // The key is already accepted here, so a stranger cannot fill the log.
+            eprintln!("SSH command refused: {refusal}");
+            AuthRefusal::AuthorizationSourceUnavailable
+        })
     }
 }
 
@@ -134,5 +202,52 @@ impl Drop for UnownedRepositoryAuthorizer {
         if let Err(error) = self.lanes.close() {
             eprintln!("SSH unowned ownership guard could not close pooled nodes: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgit_forge::AggregateVersion;
+
+    const REPOSITORY: RepositoryId = RepositoryId::from_bytes([0x22; 16]);
+    const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([0x33; 16]);
+
+    #[test]
+    fn an_owner_and_a_failed_read_are_told_apart() {
+        assert!(unowned(REPOSITORY, Ok(None)).is_ok());
+
+        let account = AccountNumber::try_new(7).unwrap();
+        let owned = unowned(
+            REPOSITORY,
+            Ok(Some(RepositoryOwnershipSnapshot {
+                repository_id: REPOSITORY,
+                version: AggregateVersion::FIRST,
+                owner_account: account,
+                owner_principal: PRINCIPAL,
+                route: "/owner/repository.git".to_owned(),
+                assigned_by: PRINCIPAL,
+            })),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(owned, UnownedRepositoryRefusal::Owned { repository_id, owner_account }
+                if repository_id == REPOSITORY && owner_account == account)
+        );
+        assert_eq!(
+            owned.to_string(),
+            format!(
+                "repository {REPOSITORY} already has a canonical owner in its own authority, account 7"
+            ),
+        );
+
+        let cause = NodeReceiveTransportRefusal::Unauthenticated;
+        let expected = format!("cannot read who owns repository {REPOSITORY}: {cause}");
+        let unreadable = unowned(REPOSITORY, Err(cause)).unwrap_err();
+        assert!(matches!(
+            unreadable,
+            UnownedRepositoryRefusal::Unreadable { .. }
+        ));
+        assert_eq!(unreadable.to_string(), expected);
     }
 }

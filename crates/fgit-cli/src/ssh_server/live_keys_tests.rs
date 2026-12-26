@@ -674,11 +674,11 @@ fn assign_local_owner(node: &OneNode) {
 fn unowned_profile_rechecks_local_ownership_without_widening_keys_or_ref_scopes() {
     use fgit_admission::AdmissionLimits;
     use fgit_authority::IdempotencyKey;
-    use fgit_forge::aggregate::{DeployKeyNumber, ExpectedVersion};
+    use fgit_forge::aggregate::{AccountNumber, DeployKeyNumber, ExpectedVersion};
     use fgit_forge::event::deploy_key::{
         DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE, DeployKeyAction, DeployKeyCommand,
     };
-    use fgit_node::{IdentityAuthorityConfig, LoopbackReceiveSession};
+    use fgit_node::{IdentityAuthorityConfig, LoopbackReceiveSession, UnownedRepositoryRefusal};
     use fgit_types::{DecisionOutcome, GitHashAlgorithm};
 
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -794,7 +794,8 @@ fn unowned_profile_rechecks_local_ownership_without_widening_keys_or_ref_scopes(
         for arguments in &sources {
             assert!(matches!(
                 parse(arguments).unwrap().authorizer.bind(&node),
-                Err(AuthRefusal::AuthorizationSourceUnavailable),
+                Err(UnownedRepositoryRefusal::Owned { repository_id, owner_account })
+                    if repository_id == REPOSITORY && owner_account == AccountNumber::FIRST,
             ));
         }
         drop(services);

@@ -43,7 +43,7 @@ mod work_control;
 pub use canonical_deploy_keys::CanonicalDeployKeyAuthorizer;
 pub use deploy_keys::{FileDeployKeyAuthorizer, FileDeployKeyRefusal};
 pub use routing::{MAX_SSH_REPOSITORY_ROUTES, SshRepositoryRoute};
-pub use unowned::UnownedRepositoryAuthorizer;
+pub use unowned::{UnownedRepositoryAuthorizer, UnownedRepositoryRefusal};
 
 use lifetime::{Acceptance, Completion, Pending, reap};
 

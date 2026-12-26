@@ -599,6 +599,33 @@ fn validate_catalog_key_sources(
     Ok(())
 }
 
+/// Selects the credential source of one route, by the rule of a single server.
+///
+/// A key file stays the only source unless `--canonical-deploy-keys` is given,
+/// also when the repository records its own owner: a key registered there but
+/// missing in the file gets no access.
+fn route_authorizer(
+    node: &OneNode,
+    route: &str,
+    file: Option<Arc<dyn fgit_ssh::SshCommandAuthorizer>>,
+    canonical_deploy_keys: bool,
+    has_identity: bool,
+) -> Result<Arc<dyn fgit_ssh::SshCommandAuthorizer>, String> {
+    match file {
+        file if canonical_deploy_keys => {
+            Ok(Arc::new(CanonicalDeployKeyAuthorizer::for_node(node, file)))
+        }
+        None if has_identity => Ok(Arc::new(CanonicalDeployKeyAuthorizer::for_node(node, None))),
+        Some(file) if has_identity => Ok(Arc::new(
+            CanonicalDeployKeyAuthorizer::for_explicit_source(node, file),
+        )),
+        Some(file) => Ok(file),
+        None => Err(format!(
+            "route {route} omits deploy-keys file ('-') without canonical authorization"
+        )),
+    }
+}
+
 fn open_route_with_identity(
     record: &Record,
     config: NodeConfig,
@@ -614,6 +641,10 @@ fn open_route_with_identity(
         ));
     }
     let effective_identity = record.identity.as_ref().or(identity);
+    // `run` refuses this before it opens anything; no route may skip the choice.
+    if effective_identity.is_none() && !unowned_repositories {
+        return Err(super::identity::REQUIRED.into());
+    }
     if let Some(id_cfg) = effective_identity
         && id_cfg.tenant_id != record.tenant
     {
@@ -659,41 +690,24 @@ fn open_route_with_identity(
             .generation();
         node.bring_into_service(generation)
             .map_err(|error| error.to_string())?;
-        let has_local_owner = if unowned_repositories {
-            false
-        } else {
-            super::validate_ssh_ownership_posture(
-                &node,
-                record.repository,
-                effective_identity.is_some(),
-                false,
-            )?
-        };
-        let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = if canonical_deploy_keys
-            || (effective_identity.is_some() && file_authorizer.is_none())
-            || has_local_owner
-        {
-            Arc::new(CanonicalDeployKeyAuthorizer::for_node(
-                &node,
-                file_authorizer,
-            ))
-        } else if effective_identity.is_some() {
-            Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
-                &node,
-                file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?,
-            ))
-        } else if let Some(file_auth) = file_authorizer {
-            file_auth
-        } else {
-            return Err(format!(
-                "route {} omits deploy-keys file ('-') without canonical authorization",
-                record.route
-            ));
-        };
+        let authorizer = route_authorizer(
+            &node,
+            &record.route,
+            file_authorizer,
+            canonical_deploy_keys,
+            effective_identity.is_some(),
+        )?;
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = if unowned_repositories {
             Arc::new(
-                UnownedRepositoryAuthorizer::try_for_node(&node, authorizer)
-                    .map_err(|error| format!("SSH ownership assertion refused: {error}"))?,
+                UnownedRepositoryAuthorizer::try_for_node(&node, authorizer).map_err(
+                    |refusal| {
+                        format!(
+                            "route {}: {}",
+                            record.route,
+                            super::unowned_refusal_text(&refusal, &node)
+                        )
+                    },
+                )?,
             )
         } else {
             authorizer

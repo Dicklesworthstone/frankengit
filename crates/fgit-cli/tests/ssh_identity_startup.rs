@@ -182,6 +182,25 @@ fn fg_refuses_a_locally_owned_unowned_assertion_before_single_or_routed_listenin
             let error = fs::read_to_string(&stderr).unwrap();
             assert!(!status.success(), "{error}");
             assert!(error.contains("SSH ownership assertion refused"), "{error}");
+            for named in [
+                format!("repository {REPOSITORY} already has a canonical owner"),
+                "account 1;".to_owned(),
+                format!("--identity-storage-root {}", root.display()),
+                format!("--identity-tenant {TENANT}"),
+                format!("--identity-repository {REPOSITORY}"),
+            ] {
+                assert!(error.contains(&named), "{named}: {error}");
+            }
+            assert_eq!(
+                error.contains("--identity-object-format sha256"),
+                format == GitHashAlgorithm::Sha256,
+                "{error}"
+            );
+            assert_eq!(
+                error.contains("route owner/repository.git: "),
+                routed,
+                "{error}"
+            );
             assert!(
                 !fs::read_to_string(&stdout)
                     .unwrap()
