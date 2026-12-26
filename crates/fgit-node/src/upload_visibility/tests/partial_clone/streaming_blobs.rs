@@ -408,6 +408,7 @@ fn file_stream_rechecks_the_outer_session_between_body_chunks() {
         stream,
         ceiling: None,
         credited: false,
+        handed_over: None,
     };
     assert_eq!(reader.read(&mut chunk).unwrap(), chunk.len());
     live.set(false);

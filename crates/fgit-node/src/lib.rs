@@ -5284,6 +5284,7 @@ impl VerifiedFabricPackSource<'_> {
                 stream,
                 ceiling,
                 credited: false,
+                handed_over: None,
             },
         )))
     }
@@ -5455,15 +5456,24 @@ impl CanonicalObjectSource for VerifiedFabricPackSource<'_> {
 /// Tentative bytes go only into the pack's private scratch custody. Database
 /// time is credited once, after the fabric verifies exact EOF; unverified
 /// chunks cannot mint work allowance. Every read retains both budget probes.
+///
+/// Between two reads the pack writer compresses what it got. That is not a
+/// database read, so the Database clock does not count it. Otherwise one blob
+/// that takes longer than the class limit to compress could never be served.
 struct VerifiedFabricBlobReader<'s, 'a> {
     source: &'s VerifiedFabricPackSource<'a>,
     stream: LocalBlobStream,
     ceiling: Option<&'s FabricReadCeiling<'s>>,
     credited: bool,
+    /// When the last read handed over bytes.
+    handed_over: Option<Instant>,
 }
 
 impl CanonicalBlobReader for VerifiedFabricBlobReader<'_, '_> {
     fn read(&mut self, output: &mut [u8]) -> Result<usize, PackWriteError> {
+        if let (Some(ceiling), Some(since)) = (self.ceiling, self.handed_over.take()) {
+            ceiling.note_encoding(self.source.database_context, since.elapsed());
+        }
         loop {
             self.source.session_checkpoint()?;
             if let Some(ceiling) = self.ceiling {
@@ -5499,7 +5509,10 @@ impl CanonicalBlobReader for VerifiedFabricBlobReader<'_, '_> {
                         self.source.maximum_object_bytes,
                     ));
                 }
-                Ok(count) => return Ok(count),
+                Ok(count) => {
+                    self.handed_over = Some(Instant::now());
+                    return Ok(count);
+                }
             }
         }
     }
@@ -5522,6 +5535,8 @@ impl CanonicalBlobReader for VerifiedFabricBlobReader<'_, '_> {
 ///   (about 1 s per MiB by default, up to its hard cap);
 /// - a completed disclosure header earns a fixed quantum under that same cap,
 ///   regardless of the unread blob's length (frankengit-xz5l);
+/// - the time in which the pack writer compresses a streamed blob, between two
+///   of its reads, does not count, under that same cap;
 /// - a read that delivers nothing earns nothing;
 /// - the poll and cost quotas carry over unchanged;
 /// - the outer session deadline still bounds everything.
@@ -5532,9 +5547,10 @@ struct FabricReadCeiling<'n> {
     base: Instant,
     /// The deadline the Database context is currently armed with.
     armed: Cell<Instant>,
-    /// Non-network callers own their own counter. Upload phases use the one
-    /// counter on the original session so a phase boundary cannot reset its cap.
+    /// Non-network callers own their own counters. Upload phases use the ones
+    /// on the original session so a phase boundary cannot reset their cap.
     bytes: Cell<u64>,
+    encoding: Cell<Duration>,
     session: Option<&'n GitDaemonSessionDeadline>,
     visibility: upload_visibility::VisibilityReadCounts,
 }
@@ -5558,6 +5574,7 @@ impl<'n> FabricReadCeiling<'n> {
             base,
             armed: Cell::new(base),
             bytes: Cell::new(0),
+            encoding: Cell::new(Duration::ZERO),
             session: None,
             visibility: upload_visibility::VisibilityReadCounts::default(),
         })
@@ -5611,6 +5628,24 @@ impl<'n> FabricReadCeiling<'n> {
         }
     }
 
+    /// Gives back the time in which the pack writer worked on bytes that it had
+    /// already read. A deadline that has passed stays passed.
+    fn note_encoding(&self, context: &FsqliteCx, took: Duration) {
+        if self.live_budget(context).is_none() {
+            return;
+        }
+        if let Some(session) = self.session {
+            let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            let _ = session.shared.encoding_nanos.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |total| Some(total.saturating_add(nanos)),
+            );
+        } else {
+            self.encoding.set(self.encoding.get().saturating_add(took));
+        }
+    }
+
     /// Re-arms `context` when completed reads have earned a later deadline
     /// than the one it holds, before anything checkpoints the expiring one.
     ///
@@ -5619,7 +5654,10 @@ impl<'n> FabricReadCeiling<'n> {
     /// is never revived, and a deadline already in the past is never granted.
     fn rearm(&self, context: &FsqliteCx) {
         let extension = self.session.map_or_else(
-            || self.scaling.extension(self.bytes.get()),
+            || {
+                self.scaling
+                    .extension_with(self.bytes.get(), self.encoding.get())
+            },
             GitDaemonSessionDeadline::fabric_extension,
         );
         let Some(mut earned) = self.base.checked_add(extension) else {
@@ -7288,6 +7326,14 @@ impl GitDaemonSessionWorkScaling {
         let capped = capped.min(u128::from(u64::MAX));
         Duration::from_nanos(capped as u64)
     }
+
+    /// [`Self::extension`] together with time that is given back, under the
+    /// one hard ceiling. A flat envelope gives nothing back.
+    fn extension_with(self, admitted_bytes: u64, given_back: Duration) -> Duration {
+        self.extension(admitted_bytes)
+            .saturating_add(given_back)
+            .min(self.max_extension)
+    }
 }
 
 /// Why a git-daemon session work-scaling profile is not admissible.
@@ -7487,6 +7533,8 @@ struct GitDaemonSessionDeadlineShared {
     selected_upload_bytes: AtomicU64,
     /// Canonical payload bytes actually verified by this upload, across all read phases.
     verified_fabric_bytes: AtomicU64,
+    /// Time in which the pack writer compressed streamed blobs between their reads.
+    encoding_nanos: AtomicU64,
     /// Largest count of distinct typed blob headers read in one graph walk.
     /// Never accumulate a retry or delta-to-full fallback twice.
     disclosure_headers: AtomicU64,
@@ -7508,6 +7556,7 @@ impl GitDaemonSessionDeadline {
                 admitted_bytes: AtomicU64::new(0),
                 selected_upload_bytes: AtomicU64::new(0),
                 verified_fabric_bytes: AtomicU64::new(0),
+                encoding_nanos: AtomicU64::new(0),
                 disclosure_headers: AtomicU64::new(0),
                 terminal_response: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
@@ -7520,8 +7569,11 @@ impl GitDaemonSessionDeadline {
     fn fabric_extension(&self) -> Duration {
         let bytes = self.shared.verified_fabric_bytes.load(Ordering::Relaxed);
         let headers = self.shared.disclosure_headers.load(Ordering::Relaxed);
-        self.scaling
-            .extension(bytes.saturating_add(headers.saturating_mul(1024)))
+        let encoding = self.shared.encoding_nanos.load(Ordering::Relaxed);
+        self.scaling.extension_with(
+            bytes.saturating_add(headers.saturating_mul(1024)),
+            Duration::from_nanos(encoding),
+        )
     }
 
     /// A flat deadline that ends at `until`: the remaining allowance of

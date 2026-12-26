@@ -1,6 +1,7 @@
 //! Verified fabric work preserves both clocks and every remaining non-time limit.
 use super::*;
-use crate::{FabricReadCeiling, VerifiedFabricPackSource};
+use crate::{FabricReadCeiling, VerifiedFabricBlobReader, VerifiedFabricPackSource};
+use fgit_pack::CanonicalBlobReader;
 
 fn wall_time(node: &OneNode, context: &FsqliteCx) -> Duration {
     context
@@ -350,4 +351,152 @@ fn fabric_credit_cannot_revive_a_cancelled_or_exhausted_native_context() {
     );
     assert!(request.authority().is_cancel_requested());
     node.shutdown().unwrap();
+}
+
+/// What happens to a blob of three pieces when the pack writer needs a second for each of them and
+/// the Database class allows two seconds.
+struct Slow {
+    format: GitHashAlgorithm,
+    session: GitDaemonSessionDeadline,
+    /// Time that passes before the first read.
+    idle: Duration,
+    /// A caller without a session has counters of its own.
+    network: bool,
+}
+
+/// The bytes that arrived, the exhausted dimension, and whether the reader gave up.
+fn read_slowly(case: Slow) -> (usize, Option<Exhaustion>, bool) {
+    let scratch = ScratchDirectory::new();
+    let policy = BudgetPolicy::finite_defaults()
+        .with_class_limits(
+            BudgetClass::Database,
+            ClassLimits::finite(Duration::from_secs(2), 1_000_000, 50_000_000),
+        )
+        .unwrap();
+    let (node, _) = OneNode::init(
+        test_config(scratch.path().to_path_buf())
+            .with_object_format(case.format)
+            .with_runtime_budgets(policy),
+    )
+    .unwrap();
+    let id = put_object(&node, ObjectType::Blob, vec![b'b'; 40_000]);
+    let mut session = case.session;
+    session.started = Instant::now();
+    let request = node.upload_request_context(&session);
+    let ceiling = if case.network {
+        FabricReadCeiling::for_upload(&node, request.authority(), &session)
+    } else {
+        FabricReadCeiling::new(&node, request.authority(), session.scaling)
+    }
+    .unwrap();
+    let exhaustion = Cell::new(None);
+    let live = || !session.expired();
+    let source = VerifiedFabricPackSource {
+        fabric: &node.fabric,
+        object_format: case.format,
+        maximum_object_bytes: 40_000,
+        database_context: request.authority(),
+        database_exhaustion: &exhaustion,
+        session_is_live: Some(&live),
+    };
+    let mut reader = VerifiedFabricBlobReader {
+        source: &source,
+        stream: node.fabric.open_blob_stream_bounded(id, u64::MAX).unwrap(),
+        ceiling: Some(&ceiling),
+        credited: false,
+        handed_over: None,
+    };
+    std::thread::sleep(case.idle);
+    let mut piece = [0; 16_384];
+    let mut arrived = 0;
+    let stopped = loop {
+        match reader.read(&mut piece) {
+            Ok(0) => break false,
+            Ok(count) => arrived += count,
+            Err(_) => break true,
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    if !stopped && case.network {
+        assert!(session.shared.encoding_nanos.load(Ordering::Relaxed) >= 3_000_000_000);
+        // A later phase of the same upload keeps the time that was given back.
+        let resumed = node.upload_request_context(&session);
+        assert!(!wall_time(&node, resumed.authority()).is_zero());
+    }
+    node.shutdown().unwrap();
+    (arrived, exhaustion.get(), stopped)
+}
+
+#[test]
+fn compressing_a_streamed_blob_is_not_database_time() {
+    let session = |seconds, scaling| {
+        GitDaemonSessionDeadline::new(
+            GitDaemonSessionTimeout::try_new(Duration::from_secs(seconds)).unwrap(),
+            scaling,
+        )
+    };
+    let usual = GitDaemonSessionWorkScaling::DEFAULT;
+    let short_cap =
+        GitDaemonSessionWorkScaling::try_new(Duration::from_nanos(1), Duration::from_millis(500))
+            .unwrap();
+    let case = |format, session, idle, network| Slow {
+        format,
+        session,
+        idle: Duration::from_millis(idle),
+        network,
+    };
+    let (sha1, sha256) = (GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256);
+    let deadline = Some(Exhaustion::Deadline);
+    let cases = [
+        // Three seconds of compression do not use up the two seconds for reads.
+        (case(sha1, session(60, usual), 0, true), (None, false)),
+        (case(sha256, session(60, usual), 0, true), (None, false)),
+        (case(sha1, session(60, usual), 0, false), (None, false)),
+        // Time in which nothing was read or compressed still counts.
+        (
+            case(sha1, session(60, usual), 2_100, true),
+            (deadline, true),
+        ),
+        // The hard ceiling holds, and a flat envelope gives nothing back.
+        (
+            case(sha1, session(60, short_cap), 0, true),
+            (deadline, true),
+        ),
+        (
+            case(
+                sha1,
+                session(60, GitDaemonSessionWorkScaling::FLAT),
+                0,
+                true,
+            ),
+            (deadline, true),
+        ),
+        (
+            case(
+                sha1,
+                session(60, GitDaemonSessionWorkScaling::FLAT),
+                0,
+                false,
+            ),
+            (deadline, true),
+        ),
+        // The session itself is over after two seconds.
+        (case(sha1, session(2, usual), 0, true), (None, true)),
+    ];
+    std::thread::scope(|scope| {
+        let running: Vec<_> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(number, (case, expected))| {
+                (number, expected, scope.spawn(move || read_slowly(case)))
+            })
+            .collect();
+        for (number, (exhausted, stops), thread) in running {
+            let (arrived, found, stopped) = thread.join().expect("the case ran");
+            assert_eq!((found, stopped), (exhausted, stops), "case {number}");
+            // A stop may come as late as the last read, the one that confirms
+            // the end, so it says nothing about the bytes before it.
+            assert!(stops || arrived == 40_000, "case {number}: {arrived} bytes");
+        }
+    });
 }
