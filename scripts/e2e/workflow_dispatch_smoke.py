@@ -323,15 +323,15 @@ def run_format(binary, algorithm):
                     require(b"dispatch aggregate job or step limit exceeded" in refused.stderr, "wrong aggregate refusal")
             require(not log.exists(), f"{mode} ran a command")
             require(document(invoke(binary, listing)) == pin, f"{mode} changed repository authority")
-    # A direct shell that terminates by signal is reaped, but the existing
-    # trusted runner cannot prove descendant containment. Later workflows must
-    # not start, and the original child workspace/evidence stays retained.
+    # A shell that dies from a signal did not end by itself. The runner saw its
+    # whole process group end, so the job is a recorded failure. Later workflows
+    # must not start, and the original child workspace/evidence stays retained.
     with tempfile.TemporaryDirectory(prefix="fg-dispatch-containment-") as tmp:
         _, runs, log, f, listing, pin, args = prepare(binary, Path(tmp).resolve(), algorithm, "containment")
         value = document(invoke(binary, args, 1))
         require(value["node_closed"] is True, "containment report lost explicit node close")
         report = value["dispatch"]
-        require(report["succeeded"] is False and report["stop_reason"] == "containment_unproved"
+        require(report["succeeded"] is False and report["stop_reason"] == "workflow_containment_failure"
                 and report["matched_count"] == 2 and report["executed_count"] == 1, "containment loss did not stop the batch")
         require(report["runs"][0]["workspaces_closed"] is False and log.read_bytes() == b"a", "later work ran after containment loss")
         batch = runs / f"dispatch-{BATCH}"

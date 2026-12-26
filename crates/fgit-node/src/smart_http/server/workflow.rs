@@ -5,32 +5,23 @@ use super::RepositoryHttpServices;
 use std::io;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use super::{Controllers, NodeSmartHttpRefusal, io_error, lifetime::Acceptance};
 use crate::index_maintenance::{MaintenanceConfig, MaintenanceGroup};
 use crate::workflow_watch::{
-    WorkflowWatchConfig, WorkflowWatchControl, WorkflowWatchError, WorkflowWatchReceipt,
-    run_service_with_ready,
+    WorkflowServiceStatus, WorkflowWatchConfig, WorkflowWatchControl, WorkflowWatchError,
+    WorkflowWatchReceipt, supervise_service,
 };
 use crate::{GitDaemonServerLimits, GitDaemonServerReceipt, OneNode};
 
 pub(super) struct Worker {
     control: WorkflowWatchControl,
-    finished: Arc<AtomicBool>,
+    status: WorkflowServiceStatus,
     join: Option<Box<dyn FnOnce()>>,
     launch: Option<SyncSender<()>>,
     outcome: Receiver<Result<WorkflowWatchReceipt, WorkflowWatchError>>,
-}
-
-struct Completion(Arc<AtomicBool>);
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
 }
 
 impl Worker {
@@ -50,16 +41,15 @@ impl Worker {
         let control = WorkflowWatchControl::default();
         let child_control = control.clone();
         let gate_control = control.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let completion = Completion(Arc::clone(&finished));
+        let status = WorkflowServiceStatus::default();
+        let child_status = status.clone();
         let (ready_sender, ready) = mpsc::sync_channel(1);
         let (launch, launched) = mpsc::sync_channel(1);
         let (outcome_sender, outcome) = mpsc::sync_channel(1);
         let task = node
             .runtime()
             .submit_blocking(move || {
-                let _completion = completion;
-                let result = run_service_with_ready(node_config, config, child_control, || {
+                let ready = || {
                     ready_sender.send(()).map_err(|_| {
                         io::Error::other("HTTP workflow owner left before readiness")
                     })?;
@@ -70,7 +60,9 @@ impl Worker {
                             "HTTP workflow startup owner left before readiness",
                         )),
                     }
-                });
+                };
+                let result =
+                    supervise_service(node_config, config, child_control, child_status, ready);
                 let _ = outcome_sender.send(result);
             })
             .map_err(|error| {
@@ -81,7 +73,7 @@ impl Worker {
             })?;
         let worker = Self {
             control,
-            finished,
+            status,
             join: Some(Box::new(move || {
                 task.wait();
             })),
@@ -128,8 +120,8 @@ impl Worker {
         }
     }
 
-    pub(super) fn finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+    pub(super) fn status(&self) -> WorkflowServiceStatus {
+        self.status.clone()
     }
     pub(super) fn request_stop(&mut self) {
         self.control.request_stop();
@@ -216,8 +208,11 @@ impl OneNode {
     /// HTTP write grants are not hostile-code isolation or execution credentials.
     /// No execution route is installed. All endpoint grants stay independent.
     ///
-    /// Readiness follows both optional controllers. A controller failure stops
-    /// acceptance; every accepted request and both controllers drain before return.
+    /// Readiness follows both optional controllers. After it no controller
+    /// failure ends acceptance: a controller in trouble, for instance with an
+    /// event of unknown result, is started again until it works, and metrics
+    /// report it meanwhile. Every accepted request and both controllers drain
+    /// before return.
     pub fn serve_repository_http_with_workflow_service_bounded(
         &self,
         listener: &TcpListener,
@@ -245,8 +240,9 @@ impl OneNode {
 
     /// Serve a bounded HTTP lifetime with one workflow controller and an
     /// optional group of independently checkpointed source-index profiles.
-    /// Every controller acquires custody before readiness; no work starts
-    /// until the readiness callback succeeds, and every sibling drains.
+    /// Every controller acquires custody before readiness, unless something
+    /// that can pass prevents it. No work starts until the readiness callback
+    /// succeeds, and every sibling drains.
     pub fn serve_repository_http_with_workflow_and_index_services_bounded(
         &self,
         listener: &TcpListener,

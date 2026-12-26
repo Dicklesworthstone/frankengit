@@ -53,7 +53,10 @@ function oid(value, format) {
   return raw;
 }
 const head = value => { if (typeof value !== 'string' || !/^alg:2:[0-9a-f]{64}$/.test(value)) fail('Unsupported native snapshot token.'); return value; };
-const SETTLED_STOPS = ['request_stopped', 'output_budget_exhausted', 'workflow_refused', 'workflow_timed_out', 'workflow_output_limit'];
+const SETTLED_STOPS = ['request_stopped', 'output_budget_exhausted', 'workflow_refused', 'workflow_timed_out', 'workflow_output_limit',
+  'workflow_containment_failure'];
+// The native runner saw every process of such a step end, and keeps its folder.
+const FORCED_ENDS = ['cancelled', 'timed_out', 'output_limit', 'containment_failure'];
 const CONFIG = ['schema', 'fg', 'storage_root', 'tenant_id', 'repository_id', 'repository_incarnation',
   'object_format', 'ref_hex', 'workflow_directory_hex', 'input_prefixes_hex', 'event', 'state_directory', 'run_parent', 'max_runs', 'trust'];
 export function configuration(value) {
@@ -241,7 +244,10 @@ function shellSelection(value) {
   return value.shell === '/bin/bash' && flags.length === bashFlags.length &&
     bashFlags.every((flag, index) => flags[index] === flag) ? 'explicit' : null;
 }
-function executionReport(run, plan, totals, graph) {
+// Returns whether the last job was ended by force. Its folder is then retained,
+// never used again, and the dispatch names a stop. A job whose end was not seen
+// says so in its failure, which no stop reason can settle.
+function executionReport(run, plan, totals, graph, mayBeForced) {
   const report = object(run.execution);
   const stepFailurePolicy = report.schema_version === 3;
   const perStepShells = report.schema_version === 2 || stepFailurePolicy;
@@ -254,7 +260,7 @@ function executionReport(run, plan, totals, graph) {
   if (report.workflow_graph !== `alg:2:${graph}`) fail('Native execution changed the selected workflow graph.');
   number(report.run_timeout_millis, 1, plan.run_timeout_ms); number(report.step_timeout_millis, 1, report.run_timeout_millis);
   number(report.stream_bytes, 1, 2 * 1024 * 1024); number(report.total_output_bytes, 2, plan.total_output_bytes);
-  const ids = new Set(); let output = 0, explicitShell = false, continueOnError = false;
+  const ids = new Set(); let output = 0, explicitShell = false, continueOnError = false, forced = false;
   for (const job of report.jobs) {
     object(job); bounded(job.id, 1024, 'workflow job');
     if (ids.has(job.id) || !['succeeded', 'failed', 'skipped', 'cancelled', 'timed_out', 'output_limit', 'refused'].includes(job.outcome) ||
@@ -285,7 +291,10 @@ function executionReport(run, plan, totals, graph) {
         fail('Step failure policy requires native report schema three.');
       }
       if (++totals.steps > 512 || !['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit', 'containment_failure'].includes(step.outcome) ||
-          step.workspace_retained !== false || step.outcome === 'containment_failure') fail('Native step containment remains unproved.');
+          typeof step.workspace_retained !== 'boolean' || forced ||
+          (step.workspace_retained ? !mayBeForced || job.outcome === 'succeeded' || !FORCED_ENDS.includes(step.outcome)
+            : step.outcome === 'containment_failure')) fail('Native step containment remains unproved.');
+      forced ||= step.workspace_retained;
       if (step.name !== null && (typeof step.name !== 'string' || Buffer.byteLength(step.name) > 4096)) fail('Invalid native step name.');
       bounded(step.script, 256, 'script commitment'); number(step.elapsed_millis, 0, Number.MAX_SAFE_INTEGER);
       if (step.exit_code !== null) number(step.exit_code, -2147483648, 2147483647);
@@ -318,6 +327,7 @@ function executionReport(run, plan, totals, graph) {
   if (report.succeeded !== succeeded || (run.succeeded !== legacy && run.succeeded !== completed)) {
     fail('Native execution success disagrees with completed jobs.');
   }
+  return forced;
 }
 // Validate exact native scope and completion, not scripts, signatures or CI authority.
 export function dispatchReport(config, intent, report) {
@@ -348,8 +358,9 @@ export function dispatchReport(config, intent, report) {
   verifyArtifactWorkflows(config.artifacts, plan.workflows);
   if (report.matched_count !== selected.length || report.executed_count !== report.runs.length || report.runs.length > selected.length) fail('Native dispatch counts disagree.');
   // Native stopped reports distinguish intentionally unstarted children from
-  // ambiguous execution. Only known stop reasons plus closed workspaces settle
-  // this batch. Containment-unproved or missing reports still block all work.
+  // ambiguous execution. Only known stop reasons settle this batch, together
+  // with workspaces that are closed or were kept after a forced end that was
+  // seen to finish. Containment-unproved or missing reports still block all work.
   if (report.stop_reason === 'containment_unproved') {
     const error = new Error('Native dispatch containment is unresolved; inspect original child journals.');
     error.code = report.stop_reason;
@@ -357,7 +368,7 @@ export function dispatchReport(config, intent, report) {
   }
   const stopped = SETTLED_STOPS.includes(report.stop_reason);
   if ((report.stop_reason !== null && !stopped) || (!stopped && report.runs.length !== selected.length)) fail('Native dispatch stopped or is incomplete; inspect original child journals, do not replay.');
-  const totals = { jobs: 0, steps: 0, output: 0 };
+  const totals = { jobs: 0, steps: 0, output: 0 }; let forced = false;
   for (let i = 0; i < report.runs.length; i++) {
     const run = object(report.runs[i]), definition = selected[i];
     if (run.type !== 'trusted_workflow_run' || run.schema_version !== 1 ||
@@ -366,12 +377,14 @@ export function dispatchReport(config, intent, report) {
         run.executed_tree !== plan.source_tree || run.workflow_blob !== definition.blob || run.workflow_path_hex !== definition.path_hex ||
         run.run_id !== definition.run_id || run.run_directory_hex !== hex(join(locations.batch, `workflow-${definition.run_id}`)) ||
         JSON.stringify(run.read_prefixes_hex) !== JSON.stringify(plan.read_prefixes_hex) || run.candidate !== null || run.merge !== null ||
-        run.input_kind !== 'canonical' || run.workspaces_closed !== true || typeof run.request_interrupted !== 'boolean' || (!stopped && run.request_interrupted) ||
+        run.input_kind !== 'canonical' || typeof run.workspaces_closed !== 'boolean' || typeof run.request_interrupted !== 'boolean' || (!stopped && run.request_interrupted) ||
         ['authoritative_check', 'hostile_code_isolated', 'published'].some(key => run[key] !== false) || typeof run.succeeded !== 'boolean') fail('Native child report changed identity or did not finish cleanup.');
     verifyArtifactContract(config.artifacts, run);
-    executionReport(run, plan, totals, definition.graph_sha256);
+    forced = executionReport(run, plan, totals, definition.graph_sha256, stopped && i === report.runs.length - 1);
+    if (run.workspaces_closed === forced) fail('Native workspace closure disagrees with its step containment.');
     verifyArtifactReceipts(config.artifacts, run, totals);
   }
+  if (report.stop_reason === 'workflow_containment_failure' && !forced) fail('Native dispatch names a containment stop without a retained step.');
   if (report.succeeded !== (!stopped && report.runs.every(run => run.succeeded))) fail('Native aggregate success disagrees with child observations.');
   return { schema: 'frankengit-workflow-watch-result-v1', intent_sha256: digest(encode(intent)),
     report_sha256: digest(encode(report)), outcome: stopped ? 'observed_stopped' : !selected.length ? 'no_matching_workflows' : report.succeeded ? 'observed_succeeded' : 'observed_failed',

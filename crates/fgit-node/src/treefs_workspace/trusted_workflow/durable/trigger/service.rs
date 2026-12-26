@@ -3,6 +3,10 @@
 //! the existing native watcher. No remote request can configure this service.
 
 use super::super::super::validate_inputs;
+pub use super::events::{
+    WorkflowWatchEvent, WorkflowWatchEventState, WorkflowWatchEvents, WorkflowWatchSettlement,
+    WorkflowWatchSettlementResult,
+};
 pub use super::pull_request_merge::{
     PullRequestMergeWatchConfig, PullRequestRebaseWatchPreparation,
 };
@@ -13,7 +17,7 @@ use super::{
     queue_refresh, reporting,
 };
 use crate::treefs_workspace::TrustedWorkflowArtifactConfig;
-use crate::{GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode};
+use crate::{GitDaemonSessionTimeout, NodeConfig, NodeRefusal, NodeRequestContext, OneNode};
 use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_runner::workflow::WorkflowLimits;
 use fgit_types::{GitHashAlgorithm, PrincipalId, RefName};
@@ -29,6 +33,8 @@ use std::time::{Duration, Instant};
 
 const STOP_POLL: Duration = Duration::from_millis(10);
 mod pull_requests;
+mod supervision;
+pub use supervision::{WorkflowServiceState, WorkflowServiceStatus, supervise_service};
 
 /// Immutable operator selection for one trusted branch, tag or same-repository PR.
 ///
@@ -639,6 +645,42 @@ impl WorkflowWatchReceipt {
         self.flags.set(WorkflowWatchFlags::SERVICE_FAILED, value);
     }
 
+    /// Add what another run of the same service observed. Counts and finished
+    /// results add up. Open responsibility is taken from that run only if it
+    /// completed a pass; a run that saw less cannot clear it.
+    const fn follow(&mut self, run: &Self, complete: bool) {
+        self.polls = self.polls.saturating_add(run.polls);
+        self.dispatched = self.dispatched.saturating_add(run.dispatched);
+        self.checks_committed = self.checks_committed.saturating_add(run.checks_committed);
+        self.checks_refused = self.checks_refused.saturating_add(run.checks_refused);
+        self.refreshes_committed = self
+            .refreshes_committed
+            .saturating_add(run.refreshes_committed);
+        self.refreshes_refused = self.refreshes_refused.saturating_add(run.refreshes_refused);
+        self.refreshes_previously_decided = self
+            .refreshes_previously_decided
+            .saturating_add(run.refreshes_previously_decided);
+        self.refreshes_waiting = self.refreshes_waiting.saturating_add(run.refreshes_waiting);
+        self.landings_committed = self
+            .landings_committed
+            .saturating_add(run.landings_committed);
+        self.landings_refused = self.landings_refused.saturating_add(run.landings_refused);
+        self.landings_previously_decided = self
+            .landings_previously_decided
+            .saturating_add(run.landings_previously_decided);
+        self.landings_waiting = self.landings_waiting.saturating_add(run.landings_waiting);
+        self.landings_stale = self.landings_stale.saturating_add(run.landings_stale);
+        let kept = if complete {
+            WorkflowWatchFlags::NON_GREEN | WorkflowWatchFlags::INTERRUPTED
+        } else {
+            !(WorkflowWatchFlags::NODE_CLOSED | WorkflowWatchFlags::SERVICE_FAILED)
+        };
+        if complete || run.pending_execution > self.pending_execution {
+            self.pending_execution = run.pending_execution;
+        }
+        self.flags.0 = self.flags.0 & kept | run.flags.0;
+    }
+
     const fn merge_member_flags(&mut self, member: &Self) {
         self.flags.0 |= member.flags.0 & WorkflowWatchFlags::MEMBER_AGGREGATE_MASK;
     }
@@ -693,6 +735,9 @@ pub enum WorkflowWatchError {
     Open(String),
     Authority(String),
     Custody(String),
+    /// A stored event has no result. The options and the folders are right.
+    /// An operator can settle the event, and until then no later one starts.
+    Unresolved(String),
     StoppedBeforeReadiness,
     /// Internal bounded discovery/metadata checkpoint, before new execution.
     CollectionSelectionStopped,
@@ -731,6 +776,29 @@ impl WorkflowWatchError {
             _ => false,
         }
     }
+
+    fn cause(&self) -> &Self {
+        match self {
+            Self::WithReceipt { error, .. } => error.cause(),
+            error => error,
+        }
+    }
+
+    /// Whether the same configuration can work later. An event can be settled,
+    /// a lock released and a full disk emptied while the service waits. Wrong
+    /// options, foreign or damaged folders and a second service stay as they are.
+    fn may_pass(&self) -> bool {
+        match self.cause() {
+            Self::Open(_) | Self::Authority(_) | Self::Unresolved(_) | Self::Attempt(_) => true,
+            Self::Configuration(_)
+            | Self::Custody(_)
+            | Self::StoppedBeforeReadiness
+            | Self::CollectionSelectionStopped
+            | Self::Ready(_)
+            | Self::Shutdown { .. }
+            | Self::WithReceipt { .. } => false,
+        }
+    }
 }
 
 impl std::fmt::Display for WorkflowWatchError {
@@ -739,7 +807,9 @@ impl std::fmt::Display for WorkflowWatchError {
             Self::Configuration(error) => write!(f, "configure workflow service: {error}"),
             Self::Open(error) => write!(f, "open workflow service: {error}"),
             Self::Authority(error) => write!(f, "authenticate workflow service: {error}"),
-            Self::Custody(error) => write!(f, "workflow service custody: {error}"),
+            Self::Custody(error) | Self::Unresolved(error) => {
+                write!(f, "workflow service custody: {error}")
+            }
             Self::StoppedBeforeReadiness => write!(f, "workflow service stopped before readiness"),
             Self::CollectionSelectionStopped => write!(
                 f,
@@ -787,11 +857,22 @@ pub fn run_service_with_ready(
     control: WorkflowWatchControl,
     on_ready: impl FnOnce() -> io::Result<()>,
 ) -> Result<WorkflowWatchReceipt, WorkflowWatchError> {
+    run_once(node_config, config, control, on_ready, || {})
+}
+
+/// `on_pass` is called after every complete poll.
+fn run_once(
+    node_config: NodeConfig,
+    config: WorkflowWatchConfig,
+    control: WorkflowWatchControl,
+    on_ready: impl FnOnce() -> io::Result<()>,
+    mut on_pass: impl FnMut(),
+) -> Result<WorkflowWatchReceipt, WorkflowWatchError> {
     config
         .validate()
         .map_err(|error| WorkflowWatchError::Configuration(error.to_string()))?;
-    let mut node = OneNode::open_existing(node_config.with_object_format(config.format))
-        .map_err(|error| WorkflowWatchError::Open(error.to_string()))?;
+    let mut node =
+        OneNode::open_existing(node_config.with_object_format(config.format)).map_err(node_open)?;
     node.workflow_control = control.clone();
     let mut custody = None;
     let mut receipt = WorkflowWatchReceipt {
@@ -833,6 +914,7 @@ pub fn run_service_with_ready(
             if control.is_stopped() {
                 break;
             }
+            on_pass();
             let waiting = Instant::now();
             while !control.is_stopped() && waiting.elapsed() < config.interval {
                 node.runtime()
@@ -1315,6 +1397,56 @@ fn add(value: &mut u64, amount: usize) -> Result<(), WorkflowWatchError> {
     Ok(())
 }
 
+/// A repository that is another one than the options describe stays that way.
+fn node_open(error: NodeRefusal) -> WorkflowWatchError {
+    match error {
+        NodeRefusal::EmptyStorageRoot
+        | NodeRefusal::InvalidWorkerCount
+        | NodeRefusal::StoragePathEncoding
+        | NodeRefusal::AuthorityHeadAbsent
+        | NodeRefusal::RepositoryMismatch
+        | NodeRefusal::ObjectFormatMismatch { .. }
+        | NodeRefusal::RepositoryIncarnationMismatch { .. } => {
+            WorkflowWatchError::Configuration(error.to_string())
+        }
+        error => WorkflowWatchError::Open(error.to_string()),
+    }
+}
+
+/// A second service on this scope stays, so it is refused like a wrong option.
+fn service_lock(error: super::TrustedWorkflowFailure) -> WorkflowWatchError {
+    match &error {
+        super::TrustedWorkflowFailure::Io { source, .. } if storage_trouble(source) => {
+            WorkflowWatchError::Open(error.to_string())
+        }
+        _ => WorkflowWatchError::Custody(error.to_string()),
+    }
+}
+
+/// A one-shot poll, a publication or an operator's settlement holds this lock
+/// for its own duration only.
+fn event_lock(error: super::TrustedWorkflowFailure) -> WorkflowWatchError {
+    match error {
+        super::TrustedWorkflowFailure::InvalidInput(super::SCOPE_IN_USE) => {
+            WorkflowWatchError::Open(error.to_string())
+        }
+        error => service_lock(error),
+    }
+}
+
+/// A full, failing or read-only disk can recover without another option.
+fn storage_trouble(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::Unsupported
+    )
+}
+
 /// The service lock is separate from the existing event lock, which every
 /// native poll/publication continues to acquire. Its inode is never replaced.
 /// This excludes competing service owners while retaining old CLI custody.
@@ -1421,11 +1553,15 @@ impl Custody {
             (None, None, _) => reporting::scope(node, &config.reference, &config.directory),
         };
         let root = config.run_parent.join(format!("service-{}", hex(&scope)));
-        let owner = Owner::open(&root).map_err(custody)?;
+        let owner = Owner::open(&root).map_err(service_lock)?;
         let events = config.run_parent.join(format!("watch-{}", hex(&scope)));
-        let event_owner = Owner::open(&events).map_err(custody)?;
+        let event_owner = Owner::open(&events).map_err(event_lock)?;
         reporting::check_branch_order(&events, &scope, config.ordered_branch_updates)
             .map_err(custody)?;
+        if let Some(publisher) = config.publisher {
+            reporting::check_publisher(&events, &scope, publisher, config.check_source_policy())
+                .map_err(custody)?;
+        }
         if let Some(merge) = &config.merge_candidate {
             merge.bind(&events).map_err(custody)?;
         }
@@ -1492,7 +1628,7 @@ impl Custody {
         let custody =
             |error: super::TrustedWorkflowFailure| WorkflowWatchError::Custody(error.to_string());
         let events = &self.watch_root;
-        let _event_owner = Owner::open(events).map_err(custody)?;
+        let _event_owner = Owner::open(events).map_err(event_lock)?;
         let scope = match (
             config.pull_request,
             config.merge_queue,
@@ -1515,7 +1651,7 @@ impl Custody {
             super::TrustedWorkflowFailure::WatchRecoveryStopped if control.is_stopped() => {
                 WorkflowWatchError::StoppedBeforeReadiness
             }
-            error => custody(error),
+            error => WorkflowWatchError::Unresolved(error.to_string()),
         };
         for entry in reporting::event_entries(events).map_err(custody)? {
             if control.is_stopped() {
@@ -1564,9 +1700,9 @@ impl Custody {
                         })?;
                     continue;
                 }
-                return Err(WorkflowWatchError::Custody(
-                    "unresolved event blocks startup; preserve original execution custody".into(),
-                ));
+                return Err(WorkflowWatchError::Unresolved(format!(
+                    "unresolved event {key} blocks startup; preserve original execution custody"
+                )));
             }
         }
         self.check()

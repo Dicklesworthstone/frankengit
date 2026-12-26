@@ -216,14 +216,18 @@ impl WorkflowPlan {
     /// after a failure, but never share a mutable working copy. Every started
     /// job is closed before its dependent can become eligible. No retry is
     /// implicit, especially after cancellation or uncertain containment.
+    ///
+    /// `live` is the caller's stop signal only. The run limit is charged here,
+    /// from [`WorkflowExecutor::run_time_spent`] on, so that a run that used up
+    /// its time is reported as timed out and not as cancelled.
     pub fn execute<E: WorkflowExecutor>(
         &self,
         limits: WorkflowLimits,
         executor: &mut E,
         live: &dyn Fn() -> bool,
     ) -> Result<WorkflowReport, WorkflowError> {
-        let started = Instant::now();
-        self.execute_with_elapsed(limits, executor, live, &|| started.elapsed())
+        let (started, spent) = (Instant::now(), executor.run_time_spent());
+        self.execute_with_elapsed(limits, executor, live, &|| spent + started.elapsed())
     }
 
     // One production-owned monotonic clock covers all jobs. The private seam
@@ -418,7 +422,7 @@ impl WorkflowPlan {
                             let deadline_observed = Cell::new(false);
                             let step_live = || {
                                 let allowed = job_live() && (!capped || !step_expired());
-                                if !allowed && capped && !caller_cancelled.get() && step_expired() {
+                                if !allowed && step_expired() && caller_live() {
                                     deadline_observed.set(true);
                                 }
                                 allowed
@@ -512,11 +516,13 @@ impl WorkflowPlan {
                                     }
                                     if explicit_failure || invalid_success {
                                         observed.outcome = StepOutcome::ContainmentFailure;
-                                    } else if capped
-                                        && step_expired()
+                                    } else if step_expired()
                                         && caller_live()
-                                        && (observed.outcome != StepOutcome::Cancelled
-                                            || deadline_observed.get())
+                                        && if observed.outcome == StepOutcome::Cancelled {
+                                            deadline_observed.get()
+                                        } else {
+                                            capped
+                                        }
                                     {
                                         // Executors see one liveness predicate. A
                                         // deadline is not caller cancellation, and
@@ -689,8 +695,11 @@ impl WorkflowPlan {
                             });
                             if let Err(failure) = captured {
                                 containment_lost |= failure.retain_workspace;
+                                // The steps keep their own retention evidence. This
+                                // failure must not claim that a job whose processes
+                                // were all seen to end is unresolved.
                                 let retain =
-                                    failure.retain_workspace || result.requires_containment();
+                                    failure.retain_workspace || result.containment_unresolved();
                                 if result.outcome == JobOutcome::Succeeded {
                                     result.outcome = JobOutcome::Refused;
                                 }
@@ -752,7 +761,18 @@ pub struct StepLimits {
 
 /// A started job's working copy must be closed or explicitly retained. A
 /// failed begin owns its own cleanup. Finish must not consult cancellation.
+///
+/// A returned step observation states that every process of the step's group was
+/// seen to end, whatever its outcome is and whether or not its workspace is
+/// kept. An executor that could not see the end returns a [`WorkerFailure`]
+/// with `retain_workspace` instead. Only that error leaves the job unresolved
+/// ([`JobReport::containment_unresolved`]).
 pub trait WorkflowExecutor {
+    /// Time that counts towards the run limit but passed before the first job,
+    /// such as reading the source. It is asked for once, at the start.
+    fn run_time_spent(&self) -> Duration {
+        Duration::ZERO
+    }
     fn begin_job(
         &mut self,
         index: usize,
@@ -1018,13 +1038,22 @@ pub struct JobReport {
     pub output_values: Option<OutputValues>,
 }
 impl JobReport {
-    /// Whether the owning executor reported unresolved containment. An absent
-    /// retention flag cannot override an explicit containment-failure outcome.
+    /// Whether the executor could not show that the job came to an end: a
+    /// process of its group may still run, or its close failed. Such a job must
+    /// not be settled without an operator.
     #[must_use]
-    pub fn requires_containment(&self) -> bool {
+    pub fn containment_unresolved(&self) -> bool {
         self.failure
             .as_ref()
             .is_some_and(|failure| failure.retain_workspace)
+    }
+    /// Whether the job's workspace is kept instead of being closed. That holds
+    /// for every unresolved job, and also for one that was ended by force or
+    /// left processes behind, although all of them were seen to end. An absent
+    /// retention flag cannot override an explicit containment-failure outcome.
+    #[must_use]
+    pub fn requires_containment(&self) -> bool {
+        self.containment_unresolved()
             || self.steps.iter().any(|step| {
                 step.observation.retain_workspace
                     || step.observation.outcome == StepOutcome::ContainmentFailure

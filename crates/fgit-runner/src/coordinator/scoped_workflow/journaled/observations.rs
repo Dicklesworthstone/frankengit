@@ -111,6 +111,15 @@ impl VerifiedLocalObservation {
             .iter()
             .any(|job| job.requires_containment())
     }
+    /// Whether some job was not shown to have ended. A forced end that was seen
+    /// to finish requires containment, but is not unresolved.
+    #[must_use]
+    pub fn containment_unresolved(&self) -> bool {
+        self.report()
+            .jobs
+            .iter()
+            .any(|job| job.containment_unresolved())
+    }
     /// Existing deterministic report JSON, including authoritative_check=false
     /// and byte-preserving hexadecimal stdout/stderr. No terminal control bytes
     /// from logs are interpreted by this rendering.

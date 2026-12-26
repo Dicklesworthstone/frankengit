@@ -202,8 +202,8 @@ impl Controller {
                 return Err(WorkflowWatchError::CollectionSelectionStopped);
             }
             if member.receipt.requires_reconciliation() {
-                return Err(custody(
-                    "a retained PR requires reconciliation; no later member admitted",
+                return Err(WorkflowWatchError::Unresolved(
+                    "a retained PR requires reconciliation; no later member admitted".into(),
                 ));
             }
             entry.initialized = true;

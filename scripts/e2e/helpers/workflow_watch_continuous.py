@@ -443,12 +443,15 @@ def interrupted_execution(campaign, fmt, *, operator_stop, escalate=False):
             assert all(not live(pid) for pid in pids), "native service returned before process drain"
             summary = observed[-1]
             assert summary["operator_stopped"] == operator_stop
-            assert summary["request_stopped"] and summary["requires_reconciliation"]
+            assert summary["request_stopped"] and not summary["requires_reconciliation"]
             assert summary["dispatched"] == 1 and summary["non_green"]
             assert summary["committed_check_decisions"] == 0
             poll = next(row["poll"] for row in observed if row.get("type") == "workflow_watch_poll")
+            assert poll["execution_settled"] and poll["dispatch"]["stop_reason"] == "request_stopped"
             run = poll["dispatch"]["runs"][0]
-            assert run["request_interrupted"] and not run["succeeded"]
+            assert run["request_interrupted"] and not run["succeeded"] and not run["workspaces_closed"]
+            step, = run["execution"]["jobs"][0]["steps"]
+            assert step["outcome"] == "cancelled" and step["workspace_retained"]
             assert [job["id"] for job in run["execution"]["jobs"]] == ["a", "b", "z"]
             assert all(job["outcome"] == "cancelled" and job["steps"] == []
                        for job in run["execution"]["jobs"][1:])
@@ -456,20 +459,28 @@ def interrupted_execution(campaign, fmt, *, operator_stop, escalate=False):
         assert fixture.authority() == before
         campaign.record(fmt, label + "-drains-before-return-and-suppresses-later-work",
                         drained_processes=2, canonical_authority_unchanged=True)
-        fixture.advance()
-        after_update = fixture.authority()
-        # Restart has a new request budget but the ORIGINAL event's unresolved
-        # responsibility still blocks a new canonical source change.
-        with Watcher(fixture, "unresolved-restart", attempt=30) as watcher:
+        # The native service saw both processes end, so the event is settled as
+        # cancelled. A restart neither repeats it nor holds back a new source.
+        with Watcher(fixture, "settled-restart", attempt=30) as watcher:
             watcher.ready(attempt=30)
-            resumed = watcher.finish(1)
+            watcher.idle()
+            assert fixture.effects_count() == 1
+            fixture.pids.unlink()
+            fixture.advance()
+            after_update = fixture.authority()
+            watcher.wait(lambda _: fixture.pids.exists() and len(fixture.pids.read_text().splitlines()) == 2)
+            later = [int(value) for value in fixture.pids.read_text().splitlines()]
+            pids += later
+            assert all(live(pid) for pid in later) and fixture.effects_count() == 2
+            resumed = watcher.stop(1)
+            assert all(not live(pid) for pid in pids)
             polls = [row["poll"] for row in resumed if row.get("type") == "workflow_watch_poll"]
-            assert len(polls) == 1 and polls[0]["state"] == "blocked_unresolved"
-            assert resumed[-1]["requires_reconciliation"] and resumed[-1]["dispatched"] == 0
-            assert not resumed[-1]["operator_stopped"]
-        assert fixture.effects_count() == 1 and not fixture.late.exists()
+            assert polls[-1]["state"] == "dispatched" and polls[-1]["execution_settled"]
+            assert polls[-1]["dispatch"]["runs"][0]["run_directory_hex"] != run["run_directory_hex"]
+            assert resumed[-1]["dispatched"] == 1 and not resumed[-1]["requires_reconciliation"]
+        assert fixture.effects_count() == 2 and not fixture.late.exists()
         assert fixture.authority() == after_update
-        campaign.record(fmt, label + "-custody-blocks-new-source-after-restart", executions=1)
+        campaign.record(fmt, label + "-settles-once-and-a-later-source-runs-after-restart", executions=2)
     finally:
         # Cleanup follows assertions and cannot count as proof of native drain.
         for pid in pids:

@@ -21,7 +21,9 @@ use fgit_forge::review::{ComparisonMode, SourcePathChanges};
 // An admitted candidate executes its own tree while PR filters compare the
 // original incoming branch. The override is supplied only by native selection.
 type PathBasis = (Option<GitOid>, ComparisonMode, Option<GitOid>);
-use fgit_runner::workflow::{JobOutcome, MAX_JOBS, MAX_STEPS, WorkflowDefinition, WorkflowError};
+use fgit_runner::workflow::{
+    JobOutcome, MAX_JOBS, MAX_STEPS, StepOutcome, WorkflowDefinition, WorkflowError,
+};
 
 type DispatchInputs = BTreeMap<Vec<u8>, Vec<(String, String)>>;
 
@@ -1060,31 +1062,42 @@ fn dispatch_at<A: GitHashAlgorithm>(
     Ok(report)
 }
 
+/// A job was killed by a signal or left processes behind. All of them were seen
+/// to end, but the job did not end by itself, so no later workflow is started.
+pub(super) const WORKFLOW_CONTAINMENT_FAILURE: &str = "workflow_containment_failure";
+
 fn stop_after(run: &TrustedWorkflowRun) -> Option<&'static str> {
-    if !run.workspaces_closed
-        || run
-            .execution
-            .jobs
-            .iter()
-            .any(|job| job.requires_containment())
-    {
+    if !run.settles() {
         return Some("containment_unproved");
     }
     if run.request_interrupted {
         return Some("request_stopped");
     }
-    run.execution.jobs.iter().find_map(|job| match job.outcome {
-        JobOutcome::Refused => Some("workflow_refused"),
-        JobOutcome::Cancelled => Some("request_stopped"),
-        JobOutcome::TimedOut => Some("workflow_timed_out"),
-        JobOutcome::OutputLimit => Some("workflow_output_limit"),
-        JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Skipped => None,
-    })
+    let jobs = &run.execution.jobs;
+    // This precedes the outcomes: jobs that were not admitted afterwards are
+    // recorded as cancelled, and would otherwise name a stop nobody requested.
+    if jobs
+        .iter()
+        .flat_map(|job| &job.steps)
+        .any(|step| step.observation.outcome == StepOutcome::ContainmentFailure)
+    {
+        return Some(WORKFLOW_CONTAINMENT_FAILURE);
+    }
+    jobs.iter()
+        .find_map(|job| match job.outcome {
+            JobOutcome::Refused => Some("workflow_refused"),
+            JobOutcome::Cancelled => Some("request_stopped"),
+            JobOutcome::TimedOut => Some("workflow_timed_out"),
+            JobOutcome::OutputLimit => Some("workflow_output_limit"),
+            JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Skipped => None,
+        })
+        .or((!run.workspaces_closed).then_some(WORKFLOW_CONTAINMENT_FAILURE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fgit_runner::workflow::{JobReport, StepObservation, StepReport, WorkerFailure};
 
     #[test]
     fn discovery_is_direct_lossless_and_has_no_prefix_aliases() {
@@ -1101,6 +1114,109 @@ mod tests {
             b".github/workflows",
         ] {
             assert!(!workflow_child(name, b".github/workflows"));
+        }
+    }
+
+    /// Only a run whose end was seen is recorded for good. A folder kept on
+    /// purpose does not prevent that; an unseen end or an open folder that no
+    /// step explains does, whatever else the report says.
+    #[test]
+    fn a_run_settles_only_when_the_end_of_every_job_was_seen() {
+        let temp = super::super::tests::Temp::new();
+        let job = |outcome, failure, step: Option<StepOutcome>| JobReport {
+            id: "build".to_owned(),
+            outcome,
+            steps: step
+                .map(|outcome| StepReport {
+                    index: 0,
+                    id: None,
+                    outputs: None,
+                    name: None,
+                    script: super::super::tests::report(&temp).execution.source,
+                    shell: None,
+                    continue_on_error: false,
+                    outcome_tolerated: false,
+                    observation: StepObservation {
+                        outcome,
+                        exit_code: (outcome == StepOutcome::Succeeded).then_some(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        elapsed_millis: 1,
+                        output_complete: true,
+                        retain_workspace: outcome != StepOutcome::Succeeded,
+                    },
+                })
+                .into_iter()
+                .collect(),
+            failure,
+            output_values: None,
+        };
+        let unseen = || Some(WorkerFailure::new("process-group cleanup unresolved", true));
+        let good = || job(JobOutcome::Succeeded, None, Some(StepOutcome::Succeeded));
+        let ended = || job(JobOutcome::TimedOut, None, Some(StepOutcome::TimedOut));
+        let lost = || job(JobOutcome::Refused, unseen(), None);
+        for (name, closed, interrupted, jobs, settles, reason) in [
+            ("success", true, false, vec![good()], true, None),
+            (
+                "ended by force, folder kept",
+                false,
+                false,
+                vec![ended()],
+                true,
+                Some("workflow_timed_out"),
+            ),
+            (
+                "refused without a process",
+                true,
+                false,
+                vec![job(
+                    JobOutcome::Refused,
+                    Some(WorkerFailure::new("no such folder", false)),
+                    None,
+                )],
+                true,
+                Some("workflow_refused"),
+            ),
+            (
+                "end not seen",
+                false,
+                false,
+                vec![lost()],
+                false,
+                Some("containment_unproved"),
+            ),
+            (
+                "end not seen after a job that was ended by force",
+                false,
+                false,
+                vec![ended(), lost()],
+                false,
+                Some("containment_unproved"),
+            ),
+            (
+                "end not seen during a requested stop",
+                false,
+                true,
+                vec![good(), lost()],
+                false,
+                Some("containment_unproved"),
+            ),
+            (
+                "open folder that no step explains",
+                false,
+                false,
+                vec![good()],
+                false,
+                Some("containment_unproved"),
+            ),
+        ] {
+            let mut run = super::super::tests::report(&temp);
+            run.workspaces_closed = closed;
+            run.request_interrupted = interrupted;
+            run.execution.jobs = jobs;
+            assert_eq!(run.settles(), settles, "{name}");
+            assert_eq!(stop_after(&run), reason, "{name}");
+            assert_eq!(run.succeeded(), reason.is_none(), "{name}");
         }
     }
 

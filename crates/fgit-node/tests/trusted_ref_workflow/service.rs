@@ -306,32 +306,33 @@ fn service_outlives_an_attempt_budget_and_publishes_each_new_event_once() {
 }
 
 #[test]
-fn requested_stop_drains_an_active_process_and_retains_interrupted_event_custody() {
+fn requested_stop_ends_an_active_process_and_a_restart_reports_it_as_cancelled() {
     let f = Fixture::new(
         GitHashAlgorithm::Sha256,
         "push",
         "sleep 30; printf escaped >> ../after",
     );
-    let running = Running::start(
-        &f,
-        config(&f).with_publisher(PrincipalId::from_bytes([0xb3; 16])),
-    );
+    let watch = config(&f).with_publisher(PrincipalId::from_bytes([0xb3; 16]));
+    let running = Running::start(&f, watch.clone());
     wait_for(&f, || f.count() == "x");
     let receipt = running.stop();
     assert!(receipt.interrupted());
     assert!(receipt.non_green());
-    assert!(receipt.requires_reconciliation());
+    assert!(!receipt.requires_reconciliation(), "{receipt:?}");
     assert!(receipt.publication_pending());
-    let error = run_service_with_ready(
-        f.config.clone(),
-        config(&f),
-        WorkflowWatchControl::default(),
-        || panic!("unresolved execution must stop before readiness"),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("unresolved"));
+    assert_eq!(receipt.checks_committed, 0);
+    let control = WorkflowWatchControl::default();
+    let restarted = run_service_with_ready(f.config.clone(), watch, control.clone(), || {
+        assert_eq!(reported(&f), 1);
+        control.request_stop();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(restarted.checks_committed, 1);
+    assert!(!restarted.publication_pending());
+    assert!(!restarted.requires_reconciliation());
     assert_eq!(f.count(), "x");
-    assert_eq!(poll!(f).unwrap().state(), "blocked_unresolved");
+    assert_eq!(poll!(f).unwrap().state(), "previously_settled");
 }
 
 #[test]

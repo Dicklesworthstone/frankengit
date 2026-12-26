@@ -13,7 +13,9 @@ pub(super) use sources::Sources;
 pub(super) use sources::read_private;
 mod settlement;
 pub(super) use settlement::recover as recover_settlement;
-pub(super) use settlement::verify_complete;
+pub(super) use settlement::{
+    finish_by_operator, hash, recorded_by_operator, settle_by_operator, subject, verify_complete,
+};
 
 const ORDERED_BRANCH_BINDING: &str = "ordered-branch-updates";
 
@@ -428,6 +430,17 @@ fn reporter_identity(
         }
     };
     commitment(&[domain, scope, publisher.as_bytes()])
+}
+
+/// A scope keeps the publisher of its first report. Another one is refused
+/// before any event is looked at.
+pub(super) fn check_publisher(
+    root: &Path,
+    scope: &[u8; 32],
+    publisher: PrincipalId,
+    source_policy: WorkflowCheckSourcePolicy,
+) -> Result<(), TrustedWorkflowFailure> {
+    check_reporter(root, &reporter_identity(scope, publisher, source_policy))
 }
 
 fn check_reporter(root: &Path, expected: &[u8; 32]) -> Result<(), TrustedWorkflowFailure> {

@@ -235,8 +235,10 @@ Startup loads **all** retained members, including PRs now closed or hidden. It
 validates their original execution records and performs the existing bounded
 check-publication recovery before readiness. Current discovery cannot replace
 that inventory or erase an unresolved member. Readiness completes before any
-fresh script starts. Unknown execution in any member stops the entire workflow
-controller and drains the HTTP service.
+fresh script starts. Unknown execution in any member holds up the entire
+collection, but not the HTTP service: Git is still served, and the collection
+goes on after the operator has
+[settled the event](NATIVE_WORKFLOW_WATCH_RECOVERY.md#an-event-without-a-result).
 
 The inventory is derived execution custody, not canonical repository authority.
 Only ordinary authenticated canonical publication can record checks. Retained

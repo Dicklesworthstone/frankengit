@@ -83,6 +83,8 @@ request handling.
 | `frankengit_backup_restore_drill_repository_status` | gauge | `route`, `status` (`failed`, `unproven`) | Emitted **only** for repositories with a failed or unproven restore drill (all affected routes on the loopback operator listener; strictly caller-authorized routes on the authenticated main listener so no cross-tenant existence oracle is created). |
 | `frankengit_index_maintenance_running` | gauge | `index` (`lexical`, `symbols`) | `1` while the server maintains this search index, `0` while maintenance is interrupted (it is tried again by itself) or has ended. Present only for profiles configured with `--index-profile`. It does not say that the index is current. |
 | `frankengit_index_maintenance_interruptions_total` | counter | `index` (`lexical`, `symbols`) | Runs of index maintenance that failed since the listener started. |
+| `frankengit_workflow_service_running` | gauge | *(none)* | `1` while the server looks for new workflow events, `0` while that is interrupted (it is tried again by itself) or has ended. Present only with `--workflow-trusted-local`. It says nothing about the result of a workflow. |
+| `frankengit_workflow_service_interruptions_total` | counter | *(none)* | Runs of the workflow service that failed since the listener started. A value that keeps growing usually means an event without a result: see `fg workflow events list`. |
 | `frankengit_metrics_samples_total` | counter | *(none)* | Completed off-path background sampler passes. |
 | `frankengit_metrics_sample_errors_total` | counter | *(none)* | Background sampler passes that encountered a filesystem or receipt read error. |
 

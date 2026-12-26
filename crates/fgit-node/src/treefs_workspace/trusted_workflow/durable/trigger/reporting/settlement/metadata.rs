@@ -30,6 +30,61 @@ pub(super) struct Dispatch {
     pub(super) definitions: Vec<Definition>,
 }
 
+/// What an event record says about itself. The caller starts from a folder
+/// name; the record has to name exactly this folder and this repository.
+pub(in super::super::super) struct Subject {
+    pub(in super::super::super) reference: RefName,
+    pub(in super::super::super) workflow_directory: Vec<u8>,
+    pub(in super::super::super) commit: GitOid,
+}
+
+/// `None` is a readable record of another repository that uses the same run
+/// parent.
+pub(super) fn subject(
+    node: &OneNode,
+    path: &Path,
+    key: &str,
+    budget: &mut Budget,
+    live: &dyn Fn() -> bool,
+) -> Result<Option<Subject>, TrustedWorkflowFailure> {
+    let event = read_json(&path.join("event.json"), 192 * 1024, budget, live)?;
+    let event = object(&event)?;
+    equal_text(event, "event_id", key)?;
+    equal_text(event, "dispatch_id", &key[..32])?;
+    equal_text(
+        event,
+        "custody_directory_hex",
+        &hex(path.as_os_str().as_bytes()),
+    )?;
+    for name in ["tenant_id", "repository_id", "repository_incarnation"] {
+        text(event, name)?;
+    }
+    if scope(node, event).is_err() {
+        return Ok(None);
+    }
+    let subject = match text(event, "profile")? {
+        "latest-canonical-pull-request-merge-v1" | "latest-canonical-queue-head-merge-v1" => {
+            object(
+                event
+                    .get("merge_candidate")
+                    .ok_or_else(|| invalid("missing original candidate binding"))?,
+            )?
+        }
+        _ => event,
+    };
+    let commit = GitOid::from_hex(node.object_format(), text(subject, "commit")?)
+        .map_err(|_| invalid("invalid watch source commit"))?;
+    if commit.is_zero() {
+        return Err(invalid("zero watch source commit"));
+    }
+    Ok(Some(Subject {
+        reference: RefName::try_new(&unhex(text(subject, "ref_hex")?, 4096)?)
+            .map_err(|_| invalid("invalid watch reference"))?,
+        workflow_directory: path_bytes(text(event, "workflow_directory_hex")?)?,
+        commit,
+    }))
+}
+
 pub(super) fn dispatch(
     node: &OneNode,
     reference: &RefName,
@@ -300,7 +355,12 @@ pub(super) fn marker(
     budget: &mut Budget,
     live: &dyn Fn() -> bool,
 ) -> Result<Value, TrustedWorkflowFailure> {
-    let marker = read_json(&child.join("attempt.json"), 512 * 1024, budget, live)?;
+    let marker = read_json(
+        &child.join("attempt.json"),
+        super::journal::MAX_MARKER,
+        budget,
+        live,
+    )?;
     let fields = object(&marker)?;
     scope(node, fields)?;
     schema(fields)?;
@@ -448,14 +508,18 @@ fn bytes<const N: usize>(text: &str) -> Result<[u8; N], TrustedWorkflowFailure> 
     }
     Ok(bytes)
 }
-fn path_bytes(text: &str) -> Result<Vec<u8>, TrustedWorkflowFailure> {
-    if text.is_empty() || text.len() > 8192 || !text.len().is_multiple_of(2) {
+pub(super) fn unhex(text: &str, maximum: usize) -> Result<Vec<u8>, TrustedWorkflowFailure> {
+    if text.is_empty() || text.len() > 2 * maximum || !text.len().is_multiple_of(2) {
         return Err(invalid("watch custody path length invalid"));
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
     for pair in text.as_bytes().as_chunks::<2>().0 {
         bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
     }
+    Ok(bytes)
+}
+fn path_bytes(text: &str) -> Result<Vec<u8>, TrustedWorkflowFailure> {
+    let bytes = unhex(text, 4096)?;
     fgit_treefs::TreePath::parse_default(&bytes)
         .map_err(|_| invalid("watch custody path invalid"))?;
     Ok(bytes)

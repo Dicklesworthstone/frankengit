@@ -106,13 +106,15 @@ for fmt in ('sha1', 'sha256'):
             assert all(job['outcome'] == 'succeeded' for job in jobs)
         else:
             assert not report['succeeded'] and not report['workspaces_closed']
-            assert jobs[0]['outcome'] == 'refused'
             assert all(job['outcome'] == 'cancelled' and not job['steps'] for job in jobs[1:])
             observation = jobs[0]['steps'][0]
             assert observation['workspace_retained']
-            assert observation['outcome'] in ('containment_failure', 'cancelled', 'timed_out')
-            if name == 'orphan':
-                assert observation['exit_code'] == 0 and observation['outcome'] == 'containment_failure'
+            # The report says which kind of forced end it was. Its processes were
+            # all seen to end, so the job is not refused as unresolved.
+            forced = 'cancelled' if name == 'deadline' else 'containment_failure'
+            assert observation['outcome'] == forced and jobs[0]['failure'] is None, jobs[0]
+            assert jobs[0]['outcome'] == ('cancelled' if name == 'deadline' else 'failed')
+            assert (observation['exit_code'] == 0) == (name == 'orphan')
             output = bytes.fromhex(observation['stdout_hex'])
             pids = [int(pid) for pid in re.findall(rb'(?:worker|grandchild)=(\d+)', output)]
             assert len(pids) == (2 if name == 'deadline' else 1), (name, output)
@@ -136,7 +138,8 @@ for fmt in ('sha1', 'sha256'):
             publish = ['workflow', 'publish', *scope, 'refs/heads/main', '--trusted-local', '--run-directory', directory, '--journal-id', journal, '--batch', entry['batch_sha256'], '--fact-index', index, '--principal-id', principal, '--idempotency-key', f'{fmt}-{name}-{fact["job"]}-observation', '--object-format', fmt]
             published, _ = invoke(fmt + '-' + name + '-' + fact['job'] + '-publish', publish)
             record = json.loads(published)
-            conclusion = 'success' if name == 'joined' else ('failure' if fact['job'] == 'a' else 'cancelled')
+            conclusion = 'success' if name == 'joined' else (
+                'failure' if fact['job'] == 'a' and name != 'deadline' else 'cancelled')
             assert record['command_committed'] and record['node_closed'] and record['cleanup_error'] is None
             assert record['conclusion'] == conclusion
             assert record['source_commit'] == tip and record['evidence_sha256'] == fact['evidence_sha256']

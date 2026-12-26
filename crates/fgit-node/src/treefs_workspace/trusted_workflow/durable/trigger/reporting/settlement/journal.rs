@@ -1,8 +1,8 @@
 //! Reconcile each full, closed execution receipt with every terminal job in
 //! the exact handoff journal. A useful partial proposal stream never suffices.
 use super::{
-    Budget, GitOid, OneNode, Path, Run, TrustedWorkflowFailure, checkpoint, hex, invalid, metadata,
-    root,
+    Budget, Commitment, Ending, GitOid, OneNode, Path, Run, TrustedWorkflowFailure, checkpoint,
+    digest_bytes, hex, invalid, metadata, read_private, root,
 };
 use fgit_runner::coordinator::delivery::journal::attempt::FileWorkflowAttempt;
 use fgit_runner::coordinator::delivery::journal::history::decode_trusted_observation;
@@ -15,6 +15,44 @@ use fgit_schema::json::Value;
 use fgit_types::{CANONICAL_CODEC_VERSION, RepositoryAuthorityHeadId};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const MAX_MARKER: usize = 512 * 1024;
+
+/// Name what a finished child recorded about itself when the dispatch left no
+/// handoff. The caller must still `verify` it against the original definition.
+pub(super) fn observe(
+    node: &OneNode,
+    directory: &Path,
+    run: [u8; 16],
+    budget: &Budget,
+    live: &dyn Fn() -> bool,
+) -> Result<Run, TrustedWorkflowFailure> {
+    checkpoint(live)?;
+    let marker = read_private(
+        &directory.join("attempt.json"),
+        MAX_MARKER.min(budget.metadata),
+    )?;
+    let journal_id = Commitment::of_bytes(&marker);
+    let recorded = FileWorkflowAttempt::read_completed_scoped(
+        &directory.join("execution.owner"),
+        CheckJournalScope {
+            tenant: node.tenant_id(),
+            repository: node.repository_id(),
+            journal_id,
+        },
+        None,
+        budget.receipts,
+        live,
+    )
+    .map_err(|error| failure(directory, error))?;
+    let pin = recorded.journal_pin();
+    Ok(Run {
+        run,
+        journal: digest_bytes(journal_id)?,
+        bytes: pin.byte_len(),
+        tail: digest_bytes(pin.tail())?,
+    })
+}
+
 pub(super) fn verify(
     node: &OneNode,
     directory: &Path,
@@ -22,7 +60,7 @@ pub(super) fn verify(
     definition: &metadata::Definition,
     source: &Run,
     commit: GitOid,
-    terminal_dispatch: bool,
+    ending: Ending,
     budget: &mut Budget,
     live: &dyn Fn() -> bool,
 ) -> Result<(), TrustedWorkflowFailure> {
@@ -48,7 +86,10 @@ pub(super) fn verify(
         live,
     )
     .map_err(|error| failure(directory, error))?;
-    if recorded.requires_containment() || recorded.journal_pin() != pin {
+    // A job that was ended by force keeps its workspace. The watch settles it
+    // only as part of a stopped dispatch, never as a complete one.
+    let retained = recorded.requires_containment();
+    if (retained && ending == Ending::Complete) || recorded.journal_pin() != pin {
         return Err(invalid(
             "watch execution is unclosed or has another final journal pin",
         ));
@@ -84,8 +125,9 @@ pub(super) fn verify(
         || completed.attempt_id() != AttemptId::derive(expected_run, 1)
         || completed.run_id() != recorded.binding().run_id()
         || completed.attempt_id() != recorded.binding().attempt_id()
-        || completed.requires_containment()
-        || (!terminal_dispatch
+        || completed.requires_containment() != retained
+        || (completed.containment_unresolved() && ending != Ending::Operator)
+        || (ending == Ending::Complete
             && report
                 .jobs
                 .iter()
@@ -209,7 +251,7 @@ pub(super) fn verify(
                     || job.source != report.source
                     || job.graph != report.graph
                     || job.limits != report.limits
-                    || observed.requires_containment()
+                    || (observed.containment_unresolved() && ending != Ending::Operator)
                     || observed.job_attempt(&fact.job_id) != completed.job_attempt(&fact.job_id)
                 {
                     return Err(invalid(

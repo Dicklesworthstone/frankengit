@@ -392,14 +392,16 @@ def interrupted_tag(fmt, *, cancel):
         else:
             observed = [json.loads(line) for line in invoke(label, watch, 1).splitlines()]
         summary = observed[-1]
-        assert summary['requires_reconciliation'] and summary['node_closed'], summary
-        assert summary['committed_check_decisions'] == 0 and f.count() == 'x'
+        assert summary['non_green'] and not summary['requires_reconciliation'] and summary['node_closed'], summary
+        assert summary['committed_check_decisions'] == 0 and summary['dispatched'] == 1
         result, = [row['poll'] for row in observed if row['type'] == 'workflow_watch_poll']
-        assert not result['execution_settled']
+        assert result['state'] == 'dispatched' and result['execution_settled']
         return result
 
     first = annotate(1)
     stopped = poll('cancel-tag' if cancel else 'time-out-tag', stop=cancel)
+    assert f.count() == 'x' and stopped['dispatch']['stop_reason'] == (
+        'request_stopped' if cancel else 'workflow_timed_out')
     assert stopped['event']['tag_tip'] == first
     run, = stopped['dispatch']['runs']
     assert run['source_tag_tip'] == first and run['executed_commit'] == f.tip
@@ -408,21 +410,28 @@ def interrupted_tag(fmt, *, cancel):
     assert step['outcome'] == ('cancelled' if cancel else 'timed_out') and step['workspace_retained'], step
     assert not alive(int(f.pids.read_text()))
     custody = Path(os.fsdecode(bytes.fromhex(stopped['event']['custody_directory_hex'])))
-    assert (custody / 'event.json').is_file()
-    for entry in ('settled', 'check-sources'):
-        assert not (custody / entry).exists()
+    for entry in ('event.json', 'settled', 'check-sources'):
+        assert (custody / entry).is_file()
+    kept = Path(os.fsdecode(bytes.fromhex(run['run_directory_hex'])))
+    retained = {path: path.stat().st_mtime_ns for path in kept.rglob('*')}
+    assert any(path.name.startswith('job-') for path in retained)
     deleted = json.loads(invoke('delete-tag', ['tag', 'delete', *mutation, '--expected-tip', first,
                                                '--idempotency-key', 'delete-first']))
     assert deleted['command_committed'] and deleted['node_closed']
     next_tip = annotate(2)
     assert first != next_tip
-    blocked = poll('block-reannotated-tag')
-    assert blocked['state'] == 'blocked_unresolved' and blocked['dispatch'] is None, blocked
-    for entry in ('settled', 'check-sources'):
-        assert not (custody / entry).exists()
-    name = 'cancelled-tag-fences-new-annotation' if cancel else 'interrupted-tag-fences-new-annotation'
+    # The interrupted run is settled and is never repeated. The new annotation
+    # runs in a folder of its own beside the retained one.
+    if cancel:
+        watch.extend(['--workflow-step-timeout-secs', '1'])
+    again = poll('run-reannotated-tag')
+    assert again['event']['tag_tip'] == next_tip and f.count() == 'xx', again
+    successor, = again['dispatch']['runs']
+    assert successor['source_tag_tip'] == next_tip and successor['run_id'] != run['run_id']
+    assert {path: path.stat().st_mtime_ns for path in kept.rglob('*')} == retained
+    name = 'cancelled-tag-settles-before-new-annotation' if cancel else 'timed-out-tag-settles-before-new-annotation'
     case(fmt, name, original=first, successor=next_tip,
-         peeled=f.tip, effects=1, step=step['outcome'])
+         peeled=f.tip, effects=2, step=step['outcome'])
 
 
 def tag_definition_refusal(fmt):
@@ -620,11 +629,13 @@ for fmt in ('sha1','sha256'):
         child.send_signal(signal.SIGTERM);time.sleep(.02)
         if child.poll()is None:child.send_signal(signal.SIGTERM)
         observed=complete(child,out,err,1);wait_for(lambda:not alive(pid),seconds=1)
-        assert observed[-1]['requires_reconciliation']and interrupted.count()=='x'
+        assert observed[-1]['non_green']and not observed[-1]['requires_reconciliation']and interrupted.count()=='x'
     finally:
         if child.poll()is None:child.kill();child.wait()
         if pid and alive(pid):os.kill(pid,signal.SIGKILL)
-    interrupted.advance();blocked=interrupted.poll(code=1);assert blocked[0]['poll']['state']=='blocked_unresolved' and interrupted.count()=='x';case(fmt,'active-drain-blocks-later-events')
+    assert interrupted.poll()[0]['poll']['state']=='previously_settled'and interrupted.count()=='x';case(fmt,'active-drain-settles-without-retry')
+    interrupted.advance();limited=[*interrupted.args(),'--workflow-step-timeout-secs','1'];later=[json.loads(l)for l in invoke('after-active-drain',limited,1).splitlines()]
+    assert later[0]['poll']['dispatch']['stop_reason']=='workflow_timed_out'and later[0]['poll']['execution_settled']and interrupted.count()=='xx';case(fmt,'active-drain-does-not-hold-back-later-events')
     old=f.count();invalid=f.args();invalid.extend(['--event','push']);invoke('reject-caller-event',invalid,2);assert f.count()==old;case(fmt,'caller-event-refused')
     definition_refusal(fmt, ordered=False)
     definition_refusal(fmt, ordered=True)

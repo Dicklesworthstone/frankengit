@@ -65,8 +65,8 @@ fn cancel_active(f: &Fixture, mode: Mode) -> Retained {
 }
 
 #[test]
-fn cancelling_a_live_process_does_not_certify_a_clean_stop() {
-    let f = fixture_with_command(GitHashAlgorithm::Sha1, Mode::Ref, |root| {
+fn cancelling_a_live_process_settles_as_cancelled_and_keeps_its_workspace() {
+    let mut f = fixture_with_command(GitHashAlgorithm::Sha1, Mode::Ref, |root| {
         format!(
             "printf x >> '{}'; printf ready > '{}'; sleep 30 & wait",
             root.join("executed").display(),
@@ -101,13 +101,94 @@ fn cancelling_a_live_process_does_not_certify_a_clean_stop() {
         observer.join().unwrap();
         result.unwrap()
     });
-    assert!(!observed.execution_settled());
-    assert!(observed.requires_reconciliation());
-    let event = observed.dispatch().unwrap().run_directory.parent().unwrap();
-    assert!(!event.join("settled").exists());
-    assert!(!event.join("check-sources").exists());
-    assert!(observed.to_json().contains("\"workspaces_closed\":false"));
+    // The runner saw every process of the step end, so the result is final. Its
+    // workspace is evidence, and stays.
+    assert!(observed.execution_settled());
+    assert!(!observed.requires_reconciliation());
+    let dispatch = observed.dispatch().unwrap();
+    assert!(!dispatch.succeeded());
+    assert!(!dispatch.runs()[0].workspaces_closed);
+    let workspace = dispatch.runs()[0].run_directory.join("job-000");
+    assert!(workspace.is_dir());
+    let event = dispatch.run_directory.parent().unwrap();
+    assert!(event.join("settled").is_file());
+    assert_eq!(
+        &fs::read(event.join("check-sources")).unwrap()[..8],
+        b"FGWCS002"
+    );
+    f.reopen();
+    let (committed, previous, lines, error) = publish(&f, Mode::Ref);
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!((committed, previous), (1, 0));
+    assert!(lines[1].contains("\"conclusion\":\"cancelled\""));
+    let (repeated, dispatch) = poll(&f, Mode::Ref).unwrap();
+    assert!(repeated.contains("\"state\":\"previously_settled\""));
+    assert!(dispatch.is_none());
+    assert!(workspace.is_dir());
     assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
+}
+
+#[test]
+fn a_step_ended_by_force_publishes_one_red_check_and_is_never_repeated() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for (command, outcome, stop) in [
+            // It would not end by itself; one that does leaves a clean workspace.
+            (
+                "seq 1 60000; sleep 20",
+                "output_limit",
+                "workflow_output_limit",
+            ),
+            (
+                "kill -SEGV $$",
+                "containment_failure",
+                "workflow_containment_failure",
+            ),
+            (
+                "sleep 20 & true",
+                "containment_failure",
+                "workflow_containment_failure",
+            ),
+        ] {
+            let mut f = fixture_with_command(format, Mode::Ref, |root| {
+                format!(
+                    "printf x >> '{}'; {command}",
+                    root.join("executed").display()
+                )
+            });
+            let (json, retained) = poll(&f, Mode::Ref).unwrap();
+            assert!(json.contains("\"execution_settled\":true"), "{json}");
+            assert!(json.contains("\"workspaces_closed\":false"), "{json}");
+            assert!(json.contains("\"succeeded\":false"), "{json}");
+            assert!(
+                json.contains(&format!("\"outcome\":\"{outcome}\"")),
+                "{json}"
+            );
+            assert!(json.contains(stop), "{command}: {json}");
+            let retained = retained.unwrap();
+            let workspace = retained.child.join("job-000");
+            assert!(workspace.is_dir());
+            assert_eq!(
+                &fs::read(retained.event.join("check-sources")).unwrap()[..8],
+                b"FGWCS002"
+            );
+            // A crash before the last mark must not lose the red result either.
+            fs::remove_file(retained.event.join("settled")).unwrap();
+            f.reopen();
+            let (committed, previous, lines, error) = publish(&f, Mode::Ref);
+            assert!(error.is_none(), "{command}: {error:?}");
+            assert_eq!((committed, previous), (1, 0));
+            assert!(
+                lines[1].contains("\"conclusion\":\"failure\""),
+                "{command}: {lines:?}"
+            );
+            let (repeated, dispatch) = poll(&f, Mode::Ref).unwrap();
+            assert!(repeated.contains("\"state\":\"previously_settled\""));
+            assert!(dispatch.is_none());
+            assert_eq!(publish(&f, Mode::Ref).0, 0);
+            assert!(workspace.is_dir());
+            assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
+        }
+    }
 }
 
 #[test]

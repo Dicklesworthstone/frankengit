@@ -117,6 +117,40 @@ fn explicit_containment_failure_stops_independent_always_job_without_retention_h
 }
 
 #[test]
+fn a_forced_end_that_was_seen_is_final_and_an_unseen_one_stays_unresolved() {
+    for (step, job) in [
+        (StepOutcome::ContainmentFailure, JobOutcome::Failed),
+        (StepOutcome::Cancelled, JobOutcome::Cancelled),
+        (StepOutcome::TimedOut, JobOutcome::TimedOut),
+        (StepOutcome::OutputLimit, JobOutcome::OutputLimit),
+    ] {
+        let mut observed = observation(step);
+        observed.retain_workspace = true;
+        let mut executor = Executor::new(observed);
+        let report = run(&mut executor);
+        // The kind of the end stays visible, and nothing claims a failed close.
+        assert_eq!(report.jobs[0].outcome, job);
+        assert_eq!(report.jobs[0].failure, None);
+        assert!(report.jobs[0].requires_containment());
+        assert!(!report.jobs[0].containment_unresolved());
+        // The workspace is kept, so no other job may start beside it.
+        assert_eq!(executor.events[2], "close:true");
+        assert_eq!(report.jobs[1].outcome, JobOutcome::Cancelled);
+        assert!(!report.jobs[1].containment_unresolved());
+        assert!(!report.succeeded());
+
+        // The same end with a close that fails cannot be settled.
+        let mut observed = observation(step);
+        observed.retain_workspace = true;
+        let mut executor = Executor::new(observed);
+        executor.close_error = true;
+        let report = run(&mut executor);
+        assert_eq!(report.jobs[0].outcome, JobOutcome::Refused);
+        assert!(report.jobs[0].containment_unresolved());
+    }
+}
+
+#[test]
 fn output_clamping_cannot_hide_containment_failure_or_bad_success_exit() {
     for outcome in [StepOutcome::ContainmentFailure, StepOutcome::Succeeded] {
         let mut observed = observation(outcome);

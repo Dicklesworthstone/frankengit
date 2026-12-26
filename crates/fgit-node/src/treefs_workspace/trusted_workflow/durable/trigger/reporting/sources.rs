@@ -3,12 +3,15 @@ use super::{
     File, Format, GitOid, MetadataExt, Path, Read, TrustedWorkflowDispatch, TrustedWorkflowFailure,
     fs, hex, invalid, io, sha256_digest, write_new,
 };
-use crate::treefs_workspace::trusted_workflow::durable::dispatch::WORKFLOW_DEFINITION_LIMIT;
+use crate::treefs_workspace::trusted_workflow::durable::dispatch::{
+    WORKFLOW_CONTAINMENT_FAILURE, WORKFLOW_DEFINITION_LIMIT,
+};
+use fgit_runner::Commitment;
 use std::collections::BTreeSet;
 const MAGIC: &[u8; 8] = b"FGWCS001";
 const TERMINAL_MAGIC: &[u8; 8] = b"FGWCS002";
 const TERMINAL_BYTES: usize = 37;
-const MAX_BYTES: usize = 4096;
+pub(super) const MAX_BYTES: usize = 4096;
 const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Explicit local producer proof of a stopped, closed native dispatch. The
@@ -33,7 +36,10 @@ impl TerminalDispatch {
         let reason = match reason {
             "request_stopped" => 1,
             "output_budget_exhausted" => 2,
-            "workflow_refused" => 3,
+            // Both say that a job ended without a result of its own. The stored
+            // evidence tells them apart. A separate number would keep an older
+            // build from reading any event of this scope after a rollback.
+            "workflow_refused" | WORKFLOW_CONTAINMENT_FAILURE => 3,
             "workflow_timed_out" => 4,
             "workflow_output_limit" => 5,
             "definition_refused" if selected == 0 => Self::DEFINITION_REFUSED,
@@ -48,6 +54,18 @@ impl TerminalDispatch {
             reason,
             plan,
         })
+    }
+
+    /// An operator settled an event whose execution was cut short. This is never
+    /// a complete dispatch, whatever its recorded children say.
+    pub(super) const fn by_operator(selected: usize, recorded: usize, plan: [u8; 32]) -> Self {
+        Self {
+            selected,
+            // The numbers that a stopped or a refused dispatch uses, so that an
+            // older build can read this event after a rollback.
+            reason: if recorded == 0 { 1 } else { 3 },
+            plan,
+        }
     }
 
     pub(super) const fn permits_empty_prefix(self) -> bool {
@@ -132,22 +150,7 @@ impl Sources {
             ));
         }
         checkpoint(live)?;
-        let mut body = Vec::new();
-        body.try_reserve_exact(MAX_BYTES)
-            .map_err(|_| invalid("watch handoff allocation refused"))?;
-        body.extend_from_slice(if terminal.is_some() {
-            TERMINAL_MAGIC
-        } else {
-            MAGIC
-        });
-        body.extend(scope);
-        body.extend(event);
-        body.push(match commit.algorithm() {
-            Format::Sha1 => 1,
-            Format::Sha256 => 2,
-        });
-        body.extend_from_slice(commit.as_bytes());
-        body.extend_from_slice(&(dispatch.runs().len() as u32).to_be_bytes());
+        let mut runs = Vec::with_capacity(dispatch.runs().len());
         let mut journal_bytes = MAX_JOURNAL_BYTES;
         for run in dispatch.runs() {
             checkpoint(live)?;
@@ -177,16 +180,49 @@ impl Sources {
                     "watch terminal journal changed during finalization",
                 ));
             }
-            body.extend(run.run_id);
-            body.extend_from_slice(
-                run.check_journal_scope()
-                    .journal_id
-                    .digest()
-                    .bytes()
-                    .as_bytes(),
-            );
-            body.extend(journal.pin().byte_len().to_be_bytes());
-            body.extend_from_slice(journal.pin().tail().digest().bytes().as_bytes());
+            runs.push(Run {
+                run: run.run_id,
+                journal: digest_bytes(run.check_journal_scope().journal_id)?,
+                bytes: journal.pin().byte_len(),
+                tail: digest_bytes(journal.pin().tail())?,
+            });
+        }
+        let body = Self::encode(&scope, &event, commit, &runs, terminal)?;
+        checkpoint(live)?;
+        write_new(&path.join("check-sources"), &body)
+            .and_then(|()| File::open(path)?.sync_all())
+            .map_err(io)
+    }
+
+    /// The exact stored form. `decode` accepts nothing else.
+    pub(super) fn encode(
+        scope: &[u8; 32],
+        event: &[u8; 32],
+        commit: GitOid,
+        runs: &[Run],
+        terminal: Option<TerminalDispatch>,
+    ) -> Result<Vec<u8>, TrustedWorkflowFailure> {
+        let mut body = Vec::new();
+        body.try_reserve_exact(MAX_BYTES)
+            .map_err(|_| invalid("watch handoff allocation refused"))?;
+        body.extend_from_slice(if terminal.is_some() {
+            TERMINAL_MAGIC
+        } else {
+            MAGIC
+        });
+        body.extend_from_slice(scope);
+        body.extend_from_slice(event);
+        body.push(match commit.algorithm() {
+            Format::Sha1 => 1,
+            Format::Sha256 => 2,
+        });
+        body.extend_from_slice(commit.as_bytes());
+        body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+        for run in runs {
+            body.extend_from_slice(&run.run);
+            body.extend_from_slice(&run.journal);
+            body.extend_from_slice(&run.bytes.to_be_bytes());
+            body.extend_from_slice(&run.tail);
         }
         if let Some(terminal) = terminal {
             body.extend_from_slice(&(terminal.selected as u32).to_be_bytes());
@@ -194,11 +230,8 @@ impl Sources {
             body.extend_from_slice(&terminal.plan);
         }
         let checksum = sha256_digest(&body);
-        body.extend(checksum);
-        checkpoint(live)?;
-        write_new(&path.join("check-sources"), &body)
-            .and_then(|()| File::open(path)?.sync_all())
-            .map_err(io)
+        body.extend_from_slice(&checksum);
+        Ok(body)
     }
     pub(in super::super) fn read(
         path: &Path,
@@ -208,7 +241,11 @@ impl Sources {
         let bytes = read_private(&path.join("check-sources"), MAX_BYTES)?;
         Self::decode(&bytes, scope, key)
     }
-    fn decode(bytes: &[u8], scope: &[u8; 32], key: &str) -> Result<Self, TrustedWorkflowFailure> {
+    pub(super) fn decode(
+        bytes: &[u8],
+        scope: &[u8; 32],
+        key: &str,
+    ) -> Result<Self, TrustedWorkflowFailure> {
         if bytes.len() < 129
             || bytes.len() > MAX_BYTES
             || (&bytes[..8] != MAGIC && &bytes[..8] != TERMINAL_MAGIC)
@@ -313,6 +350,14 @@ impl Sources {
             terminal,
         })
     }
+}
+pub(super) fn digest_bytes(value: Commitment) -> Result<[u8; 32], TrustedWorkflowFailure> {
+    value
+        .digest()
+        .bytes()
+        .as_bytes()
+        .try_into()
+        .map_err(|_| invalid("watch digest width"))
 }
 fn checkpoint(live: &dyn Fn() -> bool) -> Result<(), TrustedWorkflowFailure> {
     if live() {

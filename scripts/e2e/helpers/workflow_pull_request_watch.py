@@ -274,9 +274,13 @@ for fmt in ('sha1','sha256'):
         finally:
             if child.poll() is None:child.kill();child.wait()
             if pid and alive(pid):os.kill(pid,signal.SIGKILL)
-    summary=rows(out.read_bytes())[-1];assert summary['requires_reconciliation'] and summary['node_closed'] and slow.count()==1
+    summary=rows(out.read_bytes())[-1];assert summary['non_green'] and not summary['requires_reconciliation'] and summary['node_closed'] and slow.count()==1
+    stopped=polled(out.read_bytes())[0];assert stopped['execution_settled'] and stopped['dispatch']['stop_reason']=='request_stopped'
+    repeated=polled(invoke('stopped-pr-run-is-not-repeated',slow.watch))[0]
+    assert repeated['state']=='previously_settled' and slow.count()==1;record(fmt,'signal-drain-settles-the-pr-run-as-cancelled')
     slow.transition('close',1);slow.transition('reopen',2)
-    blocked=polled(invoke('reopened-unresolved',slow.watch,1))[0]
-    assert blocked['state']=='blocked_unresolved' and slow.count()==1;record(fmt,'signal-drain-preserves-pr-replay-fence')
+    again=polled(invoke('reopened-pr-runs-again',[*slow.watch,'--workflow-step-timeout-secs','1'],1))[0]
+    assert again['state']=='dispatched' and again['execution_settled'] and again['dispatch']['stop_reason']=='workflow_timed_out' and slow.count()==2
+    record(fmt,'stopped-pr-run-does-not-hold-back-a-reopened-pr')
     runner_policy(fmt)
 (ROOT/'results.json').write_text(json.dumps(RESULTS,indent=2)+'\n')

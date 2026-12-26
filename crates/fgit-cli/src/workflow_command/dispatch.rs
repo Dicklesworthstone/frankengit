@@ -52,8 +52,9 @@ Artifact-input selectors require a direct needs dependency in that same workflow
 They materialize verified copies inside .fgit-artifacts/ before consumer scripts.
 All child deliveries share a separate 64 MiB default allowance; each consumer
 still fits the existing 64 MiB source-plus-input workspace envelope.
-Ordinary job failure does not suppress independent workflows. Lost containment,
-cancellation, exhausted time/output, or infrastructure failure stops later work.
+Ordinary job failure does not suppress independent workflows. A step ended by force
+(cancellation, exhausted time/output, a signal, a leftover process) or an
+infrastructure failure stops later work.
 
 The parent must already be a nonsymlink 0700 directory. An exclusive
  dispatch-<run-id>/dispatch.json records the plan BEFORE any job. Each selected

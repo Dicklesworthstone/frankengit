@@ -272,6 +272,7 @@ suites-workflow-confluent_normal_form_e2e	frankengit-a2e66	single-node	scripts/e
 suites-workflow-continue_on_error	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/continue_on_error.sh	linux	optional	mechanism	pass
 suites-workflow-http_artifacts	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/http_artifacts.sh	linux	optional	mechanism	pass
 suites-workflow-http_service	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/http_service.sh	linux	optional	mechanism	pass
+suites-workflow-job_ends_service	frankengit-tynhx	single-node	scripts/e2e/suites/workflow/job_ends_service.sh	linux	optional	mechanism	pass
 suites-workflow-matrix_execution	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/matrix_execution.sh	linux	optional	mechanism	pass
 suites-workflow-merge_dispatch	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/merge_dispatch.sh	linux	optional	mechanism	pass
 suites-workflow-merge_queue_races	frankengit-fg083b-merge-queue-races-ipfh	g3	scripts/e2e/suites/workflow/merge_queue_races.sh	linux	required	fault	pass

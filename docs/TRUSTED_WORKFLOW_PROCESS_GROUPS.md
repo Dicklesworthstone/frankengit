@@ -36,6 +36,14 @@ They are distinguished from live descendants and left to their operating-system
 reaper. All forced-stop paths still retain the workspace and a non-passing
 outcome, including when group members have stopped.
 
+A step observation is returned only after that drain saw every group member stop.
+If the drain could not see it, the runner reports a job failure with
+`workspace_retained: true` instead of an observation. A workflow watch relies on
+this difference: a step that was ended by force and seen to end settles its event
+as a non-green result, and a job failure of that kind leaves the event without a
+result until the operator
+[settles it](NATIVE_WORKFLOW_WATCH_RECOVERY.md#an-event-without-a-result).
+
 Normal completion inspects procfs once under the step or command's **remaining
 absolute execution deadline**, checking request cancellation throughout. It does
 not impose a shorter completion timer or discard a partial scan and restart it

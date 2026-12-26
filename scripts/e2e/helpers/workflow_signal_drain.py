@@ -194,13 +194,13 @@ jobs:
             assert not remaining_live, ('native drain left live descendants before fixture cleanup', remaining_live)
             if signum:
                 assert not run['succeeded'] and run['request_interrupted']
-                assert jobs[0]['outcome'] in ('cancelled', 'refused')
+                assert jobs[0]['outcome'] in ('cancelled', 'failed') and jobs[0]['failure'] is None
                 assert jobs[0]['steps'][0]['outcome'] in ('cancelled', 'containment_failure')
                 assert all(job['outcome'] == 'cancelled' and job['steps'] == [] for job in jobs[1:])
                 assert not late.exists(), 'always() and independent jobs must not start after a stop request'
                 if mode == 'dispatch':
                     assert report['executed_count'] == 1 and report['matched_count'] == 2
-                    assert report['stop_reason'] in ('request_stopped', 'containment_unproved')
+                    assert report['stop_reason'] == 'request_stopped'
             else:
                 assert run['succeeded'] and run['workspaces_closed']
                 assert all(job['outcome'] == 'succeeded' for job in jobs)

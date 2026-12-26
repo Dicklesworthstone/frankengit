@@ -260,7 +260,8 @@ continuing. A missing branch is an idle observation, never a passing check.
 Normal success, normal job failure, a safely settled native stop, and no matching
 definitions are distinct results. Native success remains a trusted-local execution observation,
 **not a green protected check**, independent execution attestation, or merge
-permission. Completed children must be identity-matched and report closed workspaces. The
+permission. Completed children must be identity-matched and report closed
+workspaces, except the last child of a stopped dispatch as described below. The
 watcher also checks the nested native execution profile, job/step outcomes,
 retention flags, exit/success consistency and aggregate jobs/steps/output bounds.
 A top-level success bit cannot override a retained workspace or containment failure.
@@ -281,8 +282,15 @@ finalization record remains unresolved. Older batches with a verified
 retained positive reply can use that reply for recovery.
 
 Known native stops (`request_stopped`, `output_budget_exhausted`,
-`workflow_refused`, `workflow_timed_out`, `workflow_output_limit`) with fully
-settled reported children are recorded as **observed_stopped**, not success. The
+`workflow_refused`, `workflow_timed_out`, `workflow_output_limit`,
+`workflow_containment_failure`) with fully settled reported children are recorded
+as **observed_stopped**, not success. When the native runner ends a step by force,
+because of a time or output limit, a stop, a signal or a process that the step
+left behind, it reports the step only after it saw every process of the step's
+group end. It keeps that step's folder and never uses it again, so the child
+reports `workspaces_closed: false` and the step `workspace_retained: true`. That
+is a settled stop too. A child whose processes were not seen to end says so in
+its job failure and stops with `containment_unproved`. The
 number of selected but unstarted workflows remains visible; none is implicitly
 resumed. A later commit may then run. Unknown stop reasons, missing reports,
 contradictory success and any containment warning remain pending and block work.

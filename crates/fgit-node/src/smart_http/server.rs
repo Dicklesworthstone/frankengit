@@ -997,6 +997,10 @@ fn serve_smart_http_profiles_on_runtime(
     } else {
         (None, maintenance_stopped)
     };
+    #[cfg(target_os = "linux")]
+    if let Some(worker) = &workflow {
+        metrics_registry.observe_workflow_service(worker.status());
+    }
     #[cfg(not(target_os = "linux"))]
     let mut startup_stopped = maintenance_stopped;
     let completed = Arc::new(AtomicUsize::new(0));
@@ -1110,14 +1114,6 @@ fn serve_smart_http_profiles_on_runtime(
         }
         sweep_retired_profiles(&mut retired_profiles);
         // Check lifetime control even while all connection slots are full.
-        #[cfg(target_os = "linux")]
-        if workflow.as_ref().is_some_and(workflow::Worker::finished) {
-            failure = Some(io_error(
-                "supervise workflow service",
-                io::Error::other("workflow service stopped while HTTP acceptance was active"),
-            ));
-            break;
-        }
         // A stop retires acceptance without abandoning any accepted child.
         // Stop/error retires acceptance, not the responsibility for any
         // accepted request. The common epilogue joins every child.

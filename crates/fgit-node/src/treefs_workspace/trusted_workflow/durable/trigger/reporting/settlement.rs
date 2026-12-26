@@ -2,7 +2,7 @@
 //! handoff is durable. No script, CI publication, check submission or execution
 //! fence is created here. A generic completed check prefix is insufficient.
 
-use super::sources::Run;
+use super::sources::{self, Run, digest_bytes};
 use super::{
     File, GitOid, MetadataExt, OneNode, Path, RefName, Sources, TrustedWorkflowFailure, digest, fs,
     hex, invalid, io, lower_hash, read_private, settled, write_new,
@@ -14,8 +14,35 @@ use std::path::PathBuf;
 
 mod journal;
 mod metadata;
+mod operator;
 #[cfg(test)]
 mod tests;
+pub(in super::super) use metadata::Subject;
+pub(in super::super) use operator::{
+    finish as finish_by_operator, hash, recorded as recorded_by_operator,
+    settle as settle_by_operator,
+};
+
+/// How a settled dispatch ended, which decides what its children may show.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ending {
+    /// Every selected workflow ran to its own end.
+    Complete,
+    /// It stopped early, and every process of every job was seen to end.
+    Stopped,
+    /// An operator settled it. Nobody may have seen the last process end.
+    Operator,
+}
+
+/// Read what an event record says about itself, without trusting the folder.
+pub(in super::super) fn subject(
+    node: &OneNode,
+    path: &Path,
+    key: &str,
+    live: &dyn Fn() -> bool,
+) -> Result<Option<Subject>, TrustedWorkflowFailure> {
+    metadata::subject(node, path, key, &mut Budget::default(), live)
+}
 
 struct Budget {
     jobs: usize,
@@ -102,13 +129,22 @@ fn verify(
     live: &dyn Fn() -> bool,
 ) -> Result<bool, TrustedWorkflowFailure> {
     checkpoint(live)?;
-    let already_settled = settled(path, key)?;
-    if already_settled && !require_complete {
+    let already_settled = settled(path, key);
+    if !require_complete && matches!(already_settled, Ok(true)) {
         return Ok(true);
     }
     if !lower_hash(key) {
         return Err(invalid("invalid watch settlement identity"));
     }
+    // An operator's decision stands, and is finished here if a crash cut it
+    // short. It never makes a dispatch complete.
+    if operator::recorded(path)? {
+        if !require_complete {
+            operator::finish(path, scope, key)?;
+        }
+        return Ok(!require_complete);
+    }
+    let already_settled = already_settled?;
     match fs::symlink_metadata(path.join("check-sources")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(io(error)),
@@ -181,7 +217,11 @@ fn verify(
             definition,
             run,
             sources.commit,
-            sources.terminal.is_some(),
+            if sources.terminal.is_some() {
+                Ending::Stopped
+            } else {
+                Ending::Complete
+            },
             &mut budget,
             live,
         )?;

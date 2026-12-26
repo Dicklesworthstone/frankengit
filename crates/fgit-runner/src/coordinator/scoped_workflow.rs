@@ -576,6 +576,10 @@ where
         Option<&TrustedWorkflowReceipt>,
     ) -> Result<(), CoordinatorRefusal>,
 {
+    fn run_time_spent(&self) -> std::time::Duration {
+        self.inner.run_time_spent()
+    }
+
     fn begin_job(
         &mut self,
         index: usize,

@@ -287,12 +287,13 @@ fn canonical_ref_updates_execute_once_and_unrelated_head_changes_do_not_retrigge
     }
 }
 #[test]
-fn interrupted_execution_blocks_new_ref_events_even_after_restart() {
-    let mut f = Fixture::new(GitHashAlgorithm::Sha256, "push", "sleep 30");
+fn a_step_over_its_time_limit_settles_red_and_a_later_push_runs_in_a_new_folder() {
+    let mut f = Fixture::with_command(GitHashAlgorithm::Sha256, "push", |root| {
+        format!("test -e '{}' || sleep 30", root.join("later").display())
+    });
     let n = f.node();
     let limits = WorkflowLimits {
         step_timeout: Duration::from_millis(100),
-        run_timeout: Duration::from_secs(3),
         ..Default::default()
     };
     let result = n
@@ -307,17 +308,26 @@ fn interrupted_execution_blocks_new_ref_events_even_after_restart() {
             None,
         ))
         .unwrap();
-    assert!(result.requires_reconciliation());
+    assert!(result.execution_settled());
+    assert!(!result.requires_reconciliation());
     assert!(!result.stopped_before_reservation());
-    assert!(!result.execution_settled());
+    assert!(result.to_json().contains("workflow_timed_out"));
+    let dispatch = result.dispatch().unwrap();
+    assert!(!dispatch.succeeded());
+    let kept = dispatch.runs()[0].run_directory.join("job-000");
+    assert!(kept.is_dir());
     assert_eq!(f.count(), "x");
+    fs::write(f.root.join("later"), b"").unwrap();
     f.advance();
     f.reopen();
-    let stopped = poll!(f).unwrap();
-    assert_eq!(stopped.state(), "blocked_unresolved");
-    assert!(stopped.requires_reconciliation());
-    assert!(!stopped.execution_settled());
-    assert_eq!(f.count(), "x");
+    let next = poll!(f).unwrap();
+    assert_eq!(next.state(), "dispatched");
+    let dispatch = next.dispatch().unwrap();
+    assert!(dispatch.succeeded());
+    assert_eq!(dispatch.runs()[0].source_commit, f.tip);
+    assert!(!kept.starts_with(&dispatch.run_directory));
+    assert!(kept.is_dir());
+    assert_eq!(f.count(), "xx");
 }
 #[test]
 fn no_matching_definitions_is_a_zero_run_not_a_passing_check() {
@@ -455,6 +465,8 @@ fn a_completed_process_report_without_event_settlement_remains_unresolved_after_
     // handoff. Its absence must fence replay even after restart.
     fs::remove_file(event.join("check-sources")).unwrap();
     fs::remove_file(event.join("settled")).unwrap();
+    // A later push does not get past it either.
+    f.advance();
     let before = f
         .node()
         .runtime()

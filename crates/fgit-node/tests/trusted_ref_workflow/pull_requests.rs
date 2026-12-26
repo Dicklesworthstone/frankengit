@@ -242,13 +242,16 @@ fn unresolved_pr_custody_blocks_reopened_events_and_never_becomes_a_check() {
             &[b"ci".to_vec()],
             WorkflowLimits {
                 step_timeout: Duration::from_millis(100),
-                run_timeout: Duration::from_secs(3),
                 ..Default::default()
             },
             None,
         ))
         .unwrap();
-    assert!(run.requires_reconciliation());
+    // As a kill leaves it: the step ran, and no result of the event was stored.
+    let dispatch = run.dispatch().unwrap();
+    let event = dispatch.run_directory.parent().unwrap();
+    fs::remove_file(event.join("settled")).unwrap();
+    fs::remove_file(event.join("check-sources")).unwrap();
     assert_eq!(f.count(), "x");
     transition(&f, 7, 1, PullRequestAction::Close, &data);
     transition(&f, 7, 2, PullRequestAction::Reopen, &data);

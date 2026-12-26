@@ -571,7 +571,7 @@ fn reannotation_of_the_same_commit_is_a_distinct_event_but_unrelated_heads_are_n
 }
 
 #[test]
-fn interrupted_tag_execution_fences_later_annotations_after_reopen() {
+fn a_tag_step_over_its_time_limit_settles_red_and_a_later_annotation_runs() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256, "push", "sleep 30");
     let name = b"refs/tags/v1";
     let first = fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 1);
@@ -591,7 +591,7 @@ fn interrupted_tag_execution_fences_later_annotations_after_reopen() {
 }
 
 #[test]
-fn cancelling_a_running_tag_step_also_fences_the_next_annotation() {
+fn cancelling_a_running_tag_step_settles_it_and_the_next_annotation_runs() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha1, "push", "sleep 30 & wait");
     let name = b"refs/tags/v1";
     let first = fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 1);
@@ -633,12 +633,8 @@ fn assert_interrupted_tag(
     interrupted: TrustedRefWorkflowPoll,
     expected: StepOutcome,
 ) {
-    assert!(
-        interrupted.requires_reconciliation(),
-        "{}",
-        interrupted.to_json()
-    );
-    assert!(!interrupted.execution_settled());
+    assert!(interrupted.execution_settled(), "{}", interrupted.to_json());
+    assert!(!interrupted.requires_reconciliation());
     assert!(!interrupted.stopped_before_reservation());
     let dispatch = interrupted.dispatch().unwrap();
     let [run] = dispatch.runs() else {
@@ -650,22 +646,39 @@ fn assert_interrupted_tag(
     let step = &run.execution.jobs[0].steps[0].observation;
     assert_eq!(step.outcome, expected);
     assert!(step.retain_workspace);
+    assert!(!dispatch.succeeded());
+    let kept = run.run_directory.join("job-000");
+    assert!(kept.is_dir());
     let event = dispatch.run_directory.parent().unwrap();
-    assert!(!event.join("settled").exists());
-    assert!(!event.join("check-sources").exists());
+    assert!(event.join("settled").is_file());
+    assert!(event.join("check-sources").is_file());
+    assert_eq!(fixture.effects(), "x");
+    fixture.reopen();
+    assert_eq!(
+        fixture.poll(name, limits()).unwrap().state(),
+        "previously_settled"
+    );
     assert_eq!(fixture.effects(), "x");
     fixture.delete(name, first);
     let next = fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 2);
     assert_ne!(next, first);
     fixture.reopen();
-    let blocked = fixture.poll(name, limits()).unwrap();
-    assert_eq!(blocked.state(), "blocked_unresolved");
-    assert!(blocked.requires_reconciliation());
-    assert!(!blocked.execution_settled());
-    assert!(blocked.dispatch().is_none());
-    assert_eq!(fixture.effects(), "x");
-    assert!(!event.join("settled").exists());
-    assert!(!event.join("check-sources").exists());
+    let later = fixture
+        .poll(
+            name,
+            WorkflowLimits {
+                step_timeout: Duration::from_millis(100),
+                ..limits()
+            },
+        )
+        .unwrap();
+    assert_eq!(later.state(), "dispatched");
+    assert_eq!(
+        later.dispatch().unwrap().runs()[0].source_tag_tip,
+        Some(next)
+    );
+    assert!(kept.is_dir());
+    assert_eq!(fixture.effects(), "xx");
 }
 
 #[test]

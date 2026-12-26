@@ -156,6 +156,23 @@ fn index_maintenance_series_exist_only_where_maintenance_is_configured() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn workflow_service_series_exist_only_where_a_workflow_service_runs() {
+    let metrics = MetricsRegistry::new();
+    assert!(!metrics.render_prometheus(0, 0).contains("workflow_service"));
+    metrics.observe_workflow_service(WorkflowServiceStatus::default());
+    let rendered = metrics.render_prometheus(0, 0);
+    for sample in [
+        "# TYPE frankengit_workflow_service_running gauge\n",
+        "frankengit_workflow_service_running 1\n",
+        "# TYPE frankengit_workflow_service_interruptions_total counter\n",
+        "frankengit_workflow_service_interruptions_total 0\n",
+    ] {
+        assert!(rendered.contains(sample), "{sample}: {rendered}");
+    }
+}
+
+#[test]
 fn closed_label_enumerations_and_exhaustive_status_to_refusal_cause_mapping() {
     assert_eq!(ServiceClass::ALL.len(), 10);
     assert_eq!(RequestOutcome::ALL.len(), 2);

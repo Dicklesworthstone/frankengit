@@ -30,6 +30,7 @@ struct ClockExecutor<'a> {
     fault: Fault,
     events: Vec<String>,
     budgets: Vec<Duration>,
+    spent: Duration,
 }
 
 impl<'a> ClockExecutor<'a> {
@@ -45,6 +46,7 @@ impl<'a> ClockExecutor<'a> {
             fault: Fault::None,
             events: Vec::new(),
             budgets: Vec::new(),
+            spent: Duration::ZERO,
         }
     }
     fn advance(&self, duration: Duration) {
@@ -56,6 +58,10 @@ impl<'a> ClockExecutor<'a> {
 }
 
 impl WorkflowExecutor for ClockExecutor<'_> {
+    fn run_time_spent(&self) -> Duration {
+        self.spent
+    }
+
     fn begin_job(
         &mut self,
         _: usize,
@@ -413,4 +419,91 @@ fn invalid_late_cap_is_rejected_before_a_plan_can_start_any_job() {
         Err(WorkflowError::Schema(_))
     ));
     assert!(WorkflowPlan::compile(SOURCE).is_ok());
+}
+
+/// `SOURCE` without a cap, so that only the operator's limits apply.
+fn uncapped() -> String {
+    SOURCE.replace("    timeout-minutes: 1\n", "")
+}
+
+#[test]
+fn a_run_out_of_time_is_timed_out_and_a_stopped_one_is_cancelled() {
+    let limits = WorkflowLimits {
+        step_timeout: Duration::from_secs(5),
+        run_timeout: Duration::from_secs(10),
+        ..WorkflowLimits::default()
+    };
+    let outcomes = |steps: &[u64], fault| {
+        let (clock, caller) = (Cell::new(Duration::ZERO), Cell::new(true));
+        let mut worker = ClockExecutor::new(&clock, &caller);
+        worker.step_times = steps.iter().copied().map(Duration::from_secs).collect();
+        worker.fault = fault;
+        execute(&uncapped(), &mut worker, limits)
+            .jobs
+            .iter()
+            .map(|job| job.outcome)
+            .collect::<Vec<_>>()
+    };
+    // The limit passes while the third step runs, or exactly between two steps.
+    // Jobs that never started have no other reason either.
+    for steps in [&[4, 4, 4][..], &[5, 5]] {
+        assert_eq!(
+            outcomes(steps, Fault::None),
+            [JobOutcome::TimedOut; 3],
+            "{steps:?}"
+        );
+    }
+    // Neither a stop by the worker itself nor a passed step limit is a run limit.
+    for steps in [&[4][..], &[6]] {
+        assert_eq!(
+            outcomes(steps, Fault::IndependentCancellation),
+            [JobOutcome::Cancelled; 3],
+            "{steps:?}"
+        );
+    }
+    assert_eq!(
+        outcomes(&[3, 3, 3], Fault::None),
+        [JobOutcome::Succeeded; 3]
+    );
+}
+
+#[test]
+fn a_caller_that_stops_after_the_run_limit_is_still_a_cancellation() {
+    let (clock, caller) = (Cell::new(Duration::ZERO), Cell::new(true));
+    let mut worker = ClockExecutor::new(&clock, &caller);
+    worker.step_times = VecDeque::from([Duration::from_secs(10)]);
+    let report = WorkflowPlan::compile(&uncapped())
+        .unwrap()
+        .execute_with_elapsed(
+            WorkflowLimits {
+                step_timeout: Duration::from_secs(5),
+                run_timeout: Duration::from_secs(10),
+                ..WorkflowLimits::default()
+            },
+            &mut worker,
+            &|| caller.get() && clock.get() < Duration::from_secs(10),
+            &|| clock.get(),
+        )
+        .unwrap();
+    assert!(
+        report
+            .jobs
+            .iter()
+            .all(|job| job.outcome == JobOutcome::Cancelled)
+    );
+}
+
+#[test]
+fn time_spent_before_the_first_job_counts_towards_the_run_limit() {
+    for (spent, outcome) in [(0, JobOutcome::Succeeded), (3600, JobOutcome::TimedOut)] {
+        let (clock, caller) = (Cell::new(Duration::ZERO), Cell::new(true));
+        let mut worker = ClockExecutor::new(&clock, &caller);
+        worker.spent = Duration::from_secs(spent);
+        let report = WorkflowPlan::compile(&uncapped())
+            .unwrap()
+            .execute(WorkflowLimits::default(), &mut worker, &|| true)
+            .unwrap();
+        assert!(report.jobs.iter().all(|job| job.outcome == outcome));
+        assert_eq!(worker.events.is_empty(), spent != 0);
+    }
 }

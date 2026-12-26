@@ -70,6 +70,7 @@ or merge candidate and cannot publish canonical checks in this profile.
 The engine derives immutable event/run IDs; --event, --run-id, --expected-head and
 --expected-commit are not accepted. Retain the run parent across restart/restore.
 An unresolved event blocks later events; no script is automatically retried.
+fg workflow events list shows such events, fg workflow events settle ends one.
 SIGTERM/SIGINT stop new polls and drain active execution before node shutdown.
 Output: one flushed JSON poll per iteration, followed by a node-close summary.
 No checks are published by default. Opt in with --publish-checks --principal-id

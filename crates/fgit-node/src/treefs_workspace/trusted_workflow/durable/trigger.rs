@@ -3,8 +3,8 @@
 use super::super::{
     DirBuilderExt, File, Format, GitOid, NodeRequestContext, NodeWorkspaceRefusal, OneNode,
     OpenOptions, OpenOptionsExt, OsStrExt, Path, RefName, RepositoryAuthorityHeadId,
-    TrustedWorkflowArtifactConfig, TrustedWorkflowFailure, WorkflowLimits, fs, hex,
-    validate_inputs, workspace_request_live, write_new,
+    TrustedWorkflowArtifactConfig, TrustedWorkflowFailure, TrustedWorkflowRun, WorkflowLimits, fs,
+    hex, validate_inputs, workspace_request_live, write_new,
 };
 use super::dispatch::TrustedWorkflowDispatch;
 use fgit_crypto::sha256_digest;
@@ -15,6 +15,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 
 mod cancellation;
+mod events;
 mod merge_queue;
 mod prestart;
 mod pull_request;
@@ -26,6 +27,7 @@ mod reporting;
 pub mod service;
 
 const MAX_EVENTS: usize = 1024;
+const SCOPE_IN_USE: &str = "another workflow watcher owns this scope";
 
 /// A poll observation is not a green check, a push-protocol receipt or a queue.
 #[derive(Debug)]
@@ -1011,15 +1013,10 @@ fn finish_dispatch(
     })
 }
 
+/// Every child ended, and nothing of it still runs. A job that was ended by
+/// force counts: it keeps its workspace, but its processes were seen to end.
 fn closed(dispatch: &TrustedWorkflowDispatch) -> bool {
-    dispatch.runs().iter().all(|run| {
-        run.workspaces_closed
-            && run
-                .execution
-                .jobs
-                .iter()
-                .all(|job| !job.requires_containment())
-    })
+    dispatch.runs().iter().all(TrustedWorkflowRun::settles)
 }
 const fn invalid(detail: &'static str) -> TrustedWorkflowFailure {
     TrustedWorkflowFailure::InvalidInput(detail)
@@ -1115,8 +1112,7 @@ impl Owner {
             }
             Err(e) => return Err(io(e)),
         };
-        file.try_lock()
-            .map_err(|_| invalid("another workflow watcher owns this scope"))?;
+        file.try_lock().map_err(|_| invalid(SCOPE_IN_USE))?;
         let actual = file.metadata().map_err(io)?;
         let named = fs::symlink_metadata(&path).map_err(io)?;
         if !actual.is_file()

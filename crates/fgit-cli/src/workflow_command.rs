@@ -3,6 +3,7 @@
 
 pub mod artifacts;
 mod dispatch;
+mod events;
 #[cfg(target_os = "linux")]
 mod fusion;
 mod merge;
@@ -59,6 +60,7 @@ For a complete linear rebase candidate: fg workflow run-rebase-candidate --help.
 For all selected candidate workflows: fg workflow dispatch-merge-candidate --help.
 For event-matched directory dispatch: fg workflow dispatch --help.
 For canonical ref-change polling: fg workflow watch --help.
+For events that a killed watch left without a result: fg workflow events --help.
 For offline saved results/evidence (without replay): fg workflow recover --help.
 For certified FG-095 DAG fusion & certificate checks: fg workflow fuse-dag --help, fg workflow verify-fusion --help.
 To record a saved job observation on its canonical branch: fg workflow publish --help.
@@ -188,6 +190,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     if args.first().is_some_and(|action| action == "watch") {
         return watch::run(args);
+    }
+    if args.first().is_some_and(|action| action == "events") {
+        return events::run(args);
     }
     if args.first().is_some_and(|action| action == "dispatch") {
         return dispatch::run(args);

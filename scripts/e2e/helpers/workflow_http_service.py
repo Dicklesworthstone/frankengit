@@ -265,24 +265,33 @@ def active_stop(campaign, fmt):
             workflow, transport = server.stop(1)
             assert all(not live(pid) for pid in pids), "native HTTP service returned before workflow child drain"
             assert workflow["dispatched"] == 1 and workflow["checks_committed"] == 0
-            assert workflow["non_green"] and workflow["interrupted"] and workflow["requires_reconciliation"]
+            assert workflow["non_green"] and workflow["interrupted"] and not workflow["requires_reconciliation"]
             assert not workflow["publication_pending"] and transport["accepted"] >= 1
         assert fixture.effects_count() == 1 and not fixture.late.exists()
         assert fixture.authority() == before
         campaign.record(fmt, "http-and-active-workflow-drain-before-return", drained_processes=2)
-        fixture.advance()
-        after_update = fixture.authority()
-        refused = campaign.invoke("http-unresolved-restart", arguments(
-            fixture, fixture.root / "unresolved.stop",
-        ), 2)
-        rows = [json.loads(line) for line in refused.splitlines() if line]
-        assert not any(row.get("type") == "smart_http_listening" for row in rows)
-        for row in rows:
-            if row.get("type") == "workflow_service_drained":
-                assert row["service_failed"] and row["node_closed"] and row["dispatched"] == 0
-        assert fixture.effects_count() == 1 and not fixture.late.exists()
+        # The stopped run is settled as cancelled: the next start serves, does not
+        # repeat it, and runs a later source in a folder of its own.
+        fixture.pids.unlink()
+        with Server(fixture, "after-active-stop") as server:
+            server.ready()
+            assert server.request("GET", "/info/refs?service=git-upload-pack")[0] == 200
+            until = time.monotonic() + 0.5
+            while time.monotonic() < until:
+                assert server.child.poll() is None and fixture.effects_count() == 1
+                time.sleep(0.03)
+            fixture.advance()
+            after_update = fixture.authority()
+            server.wait(lambda _: fixture.pids.exists() and len(fixture.pids.read_text().splitlines()) == 2)
+            pids += [int(value) for value in fixture.pids.read_text().splitlines()]
+            assert server.request("GET", "/info/refs?service=git-upload-pack")[0] == 200
+            workflow, _ = server.stop(1)
+            assert all(not live(pid) for pid in pids)
+            assert workflow["dispatched"] == 1 and not workflow["requires_reconciliation"]
+        assert len(event_directories(fixture)) == 2
+        assert fixture.effects_count() == 2 and not fixture.late.exists()
         assert fixture.authority() == after_update
-        campaign.record(fmt, "unresolved-workflow-refuses-http-readiness-after-source-update")
+        campaign.record(fmt, "stopped-workflow-settles-and-does-not-hold-back-http-or-a-later-source")
     finally:
         for pid in pids:
             if live(pid):

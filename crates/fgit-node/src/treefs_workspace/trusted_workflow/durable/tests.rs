@@ -461,7 +461,7 @@ fn workflow_node_with_source(
     workflow_node_with_extra_source(temp, format, workflow_source, None)
 }
 
-fn workflow_node_with_extra_source(
+pub(super) fn workflow_node_with_extra_source(
     temp: &Temp,
     format: GitHashAlgorithm,
     workflow_source: &str,

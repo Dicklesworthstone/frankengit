@@ -331,7 +331,8 @@ after reordering, dequeue, head landing or queue removal. Keep the private run
 parent, candidate bundle, publication receipt, event record, execution journal
 and check handoff together across restart and restore. The existing bound of
 1,024 retained events applies per scope. There is no automatic deletion or
-force-reset path.
+force-reset path. An operator can settle an unresolved event as not successful
+with [`fg workflow events settle`](NATIVE_WORKFLOW_WATCH_RECOVERY.md#an-event-without-a-result).
 
 Previously settled events do not rerun scripts. Original check publication can
 recover after the selected PR disappears or the queue becomes empty; recovery

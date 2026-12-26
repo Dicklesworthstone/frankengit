@@ -475,7 +475,7 @@ fn collection_stop_drains_active_member_and_never_admits_a_second_child() {
 }
 
 #[test]
-fn immediate_collection_stop_overrides_a_drain_and_preserves_unproved_custody() {
+fn immediate_collection_stop_overrides_a_drain_and_settles_the_member_as_cancelled() {
     let f = setup(GitHashAlgorithm::Sha1, "sleep 30 & wait");
     open(&f, 2);
     open(&f, 9);
@@ -487,10 +487,14 @@ fn immediate_collection_stop_overrides_a_drain_and_preserves_unproved_custody() 
     running.control.request_drain();
     let receipt = running.join();
     assert!(receipt.node_closed() && receipt.interrupted() && receipt.non_green());
-    assert!(receipt.requires_reconciliation(), "{receipt:?}");
+    assert!(!receipt.requires_reconciliation(), "{receipt:?}");
     assert_eq!(receipt.dispatched, 1);
     assert_eq!(f.count(), "x");
     assert_eq!(reported(&f), 0);
-    assert!(refused_before_ready(&f, watch).contains("unresolved"));
+    let recovered = initialize(&f, watch);
+    assert_eq!(recovered.dispatched, 0);
+    assert_eq!(recovered.checks_committed, 1);
+    assert!(!recovered.requires_reconciliation());
+    assert_eq!(reported(&f), 1);
     assert_eq!(f.count(), "x");
 }

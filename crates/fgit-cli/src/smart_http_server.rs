@@ -163,6 +163,10 @@ to publish historical results while their executed commit remains a verified
 ancestor of that same visible branch. Older results cannot satisfy a newer
 commit's required check. Preserve this policy with the original custody on restart.
 Stopping drains execution and reports workflow_service_drained before HTTP drain.
+Once the service is ready, workflow trouble never ends the HTTP service: Git goes
+on while the workflow part reports the cause on stderr, waits and tries again. An
+event that a killed server left without a result blocks later events until you
+settle it with fg workflow events settle; fg workflow events list shows it.
 Select up to 64 exact workflow/job/output files with --workflow-artifact or its
 byte-safe hex form. Logs and files share the capture allowance: 16 MiB per payload
 and 64 MiB cumulative by default. Explicit artifact inputs copy a successful
@@ -226,7 +230,7 @@ granted. Mode, namespace or commit-input changes cannot bypass retained custody.
 all retained members, including closed or hidden PRs. Durable membership and
 each member's original execution/check custody survive restart; there is no
 automatic retirement. Incomplete discovery or capacity overflow refuses new
-admission. Unknown execution in any member stops the service. See
+admission. Unknown execution in any member interrupts the whole collection. See
 docs/NATIVE_PULL_REQUEST_WORKFLOW_COLLECTION.md for scope and recovery.
 No workflow option enables receive, source or another HTTP permission. See
 docs/NATIVE_HTTP_WORKFLOW_SERVICE.md for retained custody and recovery limits.
@@ -1594,7 +1598,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                             || receipt.non_green()
                             || receipt.interrupted()
                             || receipt.requires_reconciliation()
-                            || receipt.publication_pending(),
+                            || receipt.publication_pending()
+                            || receipt.service_failed(),
                     );
                     let mut output = io::stdout().lock();
                     writeln!(output, "{}", receipt.to_json()).and_then(|()| output.flush())

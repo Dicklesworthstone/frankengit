@@ -33,6 +33,8 @@ use crate::source_retrieval::backup::installation_receipt::{
     BackupCompleteness, DEFAULT_MAX_UNPROVEN_SECS, RestoreDrillStatus,
     classify_repository_restore_drills, parse_installation_backup_receipt, sanitize_route_label,
 };
+#[cfg(target_os = "linux")]
+use crate::workflow_watch::{WorkflowServiceState, WorkflowServiceStatus};
 use crate::{
     DeadlineTcpStream, GitDaemonSessionDeadline, GitDaemonSessionTimeout,
     GitDaemonSessionWorkScaling, HttpMetricsConfig, WRITER_WAIT_BUCKET_LABELS,
@@ -457,6 +459,8 @@ pub(super) struct MetricsRegistry {
     transient_accept_errors: AtomicU64,
     auth_rate_limited: AtomicU64,
     index_maintenance: OnceLock<Vec<MaintenanceStatus>>,
+    #[cfg(target_os = "linux")]
+    workflow_service: OnceLock<WorkflowServiceStatus>,
     sampled: SampledAtomics,
 }
 
@@ -477,6 +481,8 @@ impl MetricsRegistry {
             transient_accept_errors: AtomicU64::new(0),
             auth_rate_limited: AtomicU64::new(0),
             index_maintenance: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            workflow_service: OnceLock::new(),
             sampled: SampledAtomics::default(),
         }
     }
@@ -553,6 +559,12 @@ impl MetricsRegistry {
     /// Why a refused index does not catch up, if its maintenance is the reason.
     pub(super) fn index_maintenance_notice(&self, code: &str) -> Option<&'static str> {
         maintenance_notice(self.index_maintenance.get()?, code)
+    }
+
+    /// Called once, after the configured workflow service has started.
+    #[cfg(target_os = "linux")]
+    pub(super) fn observe_workflow_service(&self, status: WorkflowServiceStatus) {
+        let _ = self.workflow_service.set(status);
     }
 
     pub(super) fn apply_sample(&self, sample: &StorageSample) {
@@ -1231,6 +1243,30 @@ impl MetricsRegistry {
                     status.interruptions(),
                 );
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(status) = self.workflow_service.get() {
+            enc.help(
+                "frankengit_workflow_service_running",
+                "1 while the server looks for new workflow events, 0 while that is interrupted or has ended.",
+            );
+            enc.metric_type("frankengit_workflow_service_running", "gauge");
+            enc.sample_u64(
+                "frankengit_workflow_service_running",
+                &[],
+                u64::from(status.state() == WorkflowServiceState::Running),
+            );
+            enc.help(
+                "frankengit_workflow_service_interruptions_total",
+                "Times that the workflow service failed and was started again.",
+            );
+            enc.metric_type("frankengit_workflow_service_interruptions_total", "counter");
+            enc.sample_u64(
+                "frankengit_workflow_service_interruptions_total",
+                &[],
+                status.interruptions(),
+            );
         }
 
         let _ = WRITER_WAIT_BUCKET_MICROS;

@@ -310,6 +310,16 @@ impl TrustedWorkflowRun {
             })
     }
 
+    /// Whether the run came to an end that may be recorded for good: every
+    /// process group was seen to end, and each workspace is closed or was kept
+    /// on purpose because a step was ended by force. This is not success.
+    #[must_use]
+    pub(super) fn settles(&self) -> bool {
+        let jobs = &self.execution.jobs;
+        !jobs.iter().any(|job| job.containment_unresolved())
+            && (self.workspaces_closed || jobs.iter().any(|job| job.requires_containment()))
+    }
+
     #[must_use]
     pub fn succeeded(&self) -> bool {
         self.workspaces_closed
@@ -952,6 +962,7 @@ fn run_inputs<A: GitHashAlgorithm>(
     let mut worker = Executor {
         plan: host_plan,
         request,
+        started,
         control: &node.workflow_control,
         source_bytes: inputs.payload_bytes(),
         capability,
@@ -965,11 +976,14 @@ fn run_inputs<A: GitHashAlgorithm>(
         artifacts: collector,
         shared_inputs,
     };
-    // This outer predicate also charges source discovery against the run budget.
+    // The scheduler charges the run limit, and counts what source discovery took
+    // through `run_time_spent`. It hears only of a stop that somebody asked for,
+    // so that a run out of time is not recorded as cancelled.
+    let requested = || workspace_request_live(request);
     // The scheduler owns every begun job and always calls non-cancellable close.
     // Queue custody and a durable Started fence precede the first process.
     // Each normalized job result is synced before a dependent scope can open.
-    let execution = coordinated.execute(&report.run_directory, &mut worker, &live);
+    let execution = coordinated.execute(&report.run_directory, &mut worker, &requested);
     // Finalization is independent of run cancellation or a journal error.
     // The cache never owns job files: every clone has a distinct private inode.
     let drained = worker.shared_inputs.close();
@@ -1034,6 +1048,7 @@ fn hex(bytes: &[u8]) -> String {
 struct Executor<'a, A: GitHashAlgorithm> {
     plan: SparseWorkspacePlan<A>,
     request: &'a NodeRequestContext,
+    started: Instant,
     control: &'a workflow_watch::WorkflowWatchControl,
     source_bytes: usize,
     capability: &'a TreeCapability,
@@ -1048,6 +1063,10 @@ struct Executor<'a, A: GitHashAlgorithm> {
     shared_inputs: shared_inputs::SharedInputs,
 }
 impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
+    fn run_time_spent(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+
     fn begin_job(
         &mut self,
         index: usize,
@@ -1337,13 +1356,14 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
             ));
         };
         if retain {
+            // Keep the workspace and captures as evidence and admit no later
+            // job here. This says nothing about the processes: the scheduler
+            // has recorded that itself, in the job's failure if their end was
+            // not seen, and otherwise in the step that was ended by force.
             self.retained = true;
             drop(workspace);
             let _unsettled = ledger.close();
-            return Err(WorkerFailure::new(
-                "workspace and captures retained: descendant quiescence is unproved",
-                true,
-            ));
+            return Ok(());
         }
         let closed = workspace.close();
         let settled = matches!(ledger.close(), RegionCloseOutcome::Quiescent(_));

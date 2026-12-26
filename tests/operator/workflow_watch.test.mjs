@@ -712,6 +712,21 @@ test('a timed-out exact lookup leaves no original intent or execution', LINUX_WO
   assert.deepEqual((await status(f.config)).records, []);
 });
 
+// The native runner reports a forced end only after it saw every process of the
+// step end. The folder is kept, so "closed" is false, and nothing is unresolved.
+for (const [reason, outcome, exit_code] of [['workflow_timed_out', 'timed_out', null], ['workflow_output_limit', 'output_limit', null],
+  ['request_stopped', 'cancelled', null], ['workflow_containment_failure', 'containment_failure', null], ['workflow_containment_failure', 'containment_failure', 0]]) {
+  test(`a step ended by force (${outcome}, exit ${exit_code}) settles as non-green, keeps its folder and allows a later commit`, LINUX_WORKFLOW, async t => {
+    const f = await fixture(t, 'sha1', { job_failure: true, report_patch: { stop_reason: reason }, step_patch: { outcome, exit_code, workspace_retained: true },
+      run_patch: { workspaces_closed: false, request_interrupted: reason === 'request_stopped' } });
+    const first = await once(f.config); assert.equal(first.outcome, 'observed_stopped'); assert.equal(first.stop_reason, reason);
+    assert.equal(first.authoritative_check, false); assert.equal((await once(f.config)).reason, 'commit_already_observed');
+    await f.set({ commit: 'e'.repeat(40), job_failure: false, report_patch: null, run_patch: null, step_patch: null });
+    assert.equal((await once(f.config)).outcome, 'observed_succeeded');
+    assert.equal((await f.lines('effects.ndjson')).length, 2);
+  });
+}
+
 for (const reason of ['request_stopped', 'output_budget_exhausted', 'workflow_refused', 'workflow_timed_out', 'workflow_output_limit']) {
   test(`native ${reason} with closed workspaces settles as non-green and allows a later commit`, LINUX_WORKFLOW, async t => {
     const f = await fixture(t, 'sha1', { job_failure: true, report_patch: { stop_reason: reason }, run_patch: { request_interrupted: reason === 'request_stopped' } });
@@ -735,6 +750,11 @@ for (const patch of [
   { report_patch: { stop_reason: 'new_unknown_reason', succeeded: false } },
   { report_patch: { stop_reason: 'workflow_timed_out', succeeded: true } },
   { report_patch: { stop_reason: 'workflow_timed_out', succeeded: false }, run_patch: { workspaces_closed: false } },
+  { job_failure: true, report_patch: { stop_reason: 'workflow_containment_failure' } },
+  { job_failure: true, report_patch: { stop_reason: 'workflow_containment_failure', runs: [], executed_count: 0 } },
+  { job_failure: true, step_patch: { outcome: 'timed_out', exit_code: null, workspace_retained: true }, run_patch: { workspaces_closed: false } },
+  { job_failure: true, report_patch: { stop_reason: 'workflow_timed_out' }, step_patch: { workspace_retained: true }, run_patch: { workspaces_closed: false } },
+  { job_failure: true, report_patch: { stop_reason: 'workflow_containment_failure' }, step_patch: { outcome: 'containment_failure' }, run_patch: { workspaces_closed: false } },
 ]) test(`stopped reports cannot hide uncertainty or claim success: ${JSON.stringify(patch)}`, LINUX_WORKFLOW, async t => {
   const f = await fixture(t, 'sha1', patch); await assert.rejects(once(f.config));
   assert.equal((await status(f.config)).records[0].state, 'execution_unknown');
@@ -759,8 +779,9 @@ for (const patch of [
   assert.equal((await f.lines('effects.ndjson')).length, 1);
 });
 
-test('even a recognized timeout cannot conceal a retained native step workspace', LINUX_WORKFLOW, async t => {
-  const f = await fixture(t, 'sha1', { job_failure: true, report_patch: { stop_reason: 'workflow_timed_out' }, step_patch: { workspace_retained: true } });
+test('a recognized timeout cannot conceal a retained step workspace that its run calls closed', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { job_failure: true, report_patch: { stop_reason: 'workflow_timed_out' },
+    step_patch: { outcome: 'timed_out', exit_code: null, workspace_retained: true } });
   await assert.rejects(once(f.config), /containment/);
   await assert.rejects(reconcile(f.config), /containment/);
   assert.equal((await status(f.config)).records[0].state, 'execution_unknown');

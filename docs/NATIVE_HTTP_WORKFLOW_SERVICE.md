@@ -397,26 +397,53 @@ callback to succeed before starting scripts. A broken readiness output cannot
 start a workflow. This lifetime lock supplements the existing per-event custody
 locks; permanent event identities remain the protection against duplicate work.
 
+Git serving does not depend on workflows. Before readiness the server refuses to
+start only for a cause that waiting cannot repair: wrong options, a run parent or
+scope folder that is missing, foreign or not private, another check publisher
+than the stored one, or a second service on the same scope. Everything else
+leaves the HTTP service running, before and after readiness. An event without a
+result, a busy folder, a full or failing disk, or an attempt that used up its
+time ends only the current run of the workflow service. The server then:
+
+- closes that run's native node and releases its locks;
+- writes the cause to stderr, once per new cause, and says that Git requests are
+  still served;
+- waits and starts the next run. The pause begins at `--workflow-interval-ms` and
+  doubles up to 60 seconds. Every run verifies the retained events again before
+  it starts a script, so waiting never repeats a job;
+- shows `frankengit_workflow_service_running 0` and counts the interruption in
+  `frankengit_workflow_service_interruptions_total`.
+
+One case needs a new server process: if the workflow service's own node does not
+confirm its shutdown, the workflow part stays off, says so on stderr, and Git is
+still served.
+
 `smart_http_listening` includes `workflow_enabled`. On stop, HTTP acceptance
 retires and the controller receives a cooperative stop before accepted sessions
 are joined. Active workflow processes drain under their existing native owners.
 The worker's node closes before the listener emits `workflow_service_drained`;
 the usual `smart_http_drained` follows the outer node's close. The workflow receipt
 reports observed execution/check counts, non-green results, interruption,
-reconciliation, publication pending, and node/service failure separately.
+reconciliation, publication pending, and node/service failure separately. The
+counts cover every run of the service since the server started.
 
 An ordinary failed build can settle and the service can execute a later source
-event. A cooperatively cancelled build also settles when native owners prove
-process, workspace and shared-input closure: one bounded terminal handoff keeps
-its original cancelled checks for the next live publisher. Restart uses those
+event. So does a job that was ended by force, because of a time or output limit,
+a signal, a process that it left behind, or a stop, once the runner has seen every
+process of its group end. Its check says how it ended and is never green, its
+folder is kept and never used again, and later events run in new folders. One
+bounded terminal handoff keeps the original checks of a stopped dispatch for the
+next live publisher. Restart uses those
 same receipts and never reruns the original scripts. A stop while diagnostic
 reports drain preserves the completed status of an already settled successful
 dispatch. Pending check publication remains visible in the drain receipt.
-Unknown or unclosed execution, corrupt custody, incomplete publication or a
-worker failure stops the service. An idle clean stop exits 0. A requested
-shutdown that drains normally but reports non-green execution, interruption,
-unresolved custody or known pending publication exits 1. Startup, controller
-operation (including an exhausted attempt), output or cleanup failure exits 2.
+Unknown or unclosed execution, damaged event custody and incomplete publication
+interrupt the workflow service as described above and never end the HTTP service.
+
+An idle clean stop exits 0. A requested shutdown that drains normally exits 1 if
+a workflow was not green, an execution was interrupted, an event is unresolved, a
+publication is known to be pending, or the workflow service was interrupted and
+had not completed a poll again. Startup, output and cleanup failures exit 2.
 A successful transport close is not proof of green CI. A cancelled read-only
 publication scan alone does not invent pending work; that field retains observed
 publication responsibility until a complete recovery pass clears it. After the
@@ -448,7 +475,33 @@ The startup check publisher only skips and counts it. Its original CI publicatio
 retry and first script dispatch occur after the HTTP readiness callback succeeds,
 using the original key, old-tip lease, candidate and head guard. Failed readiness
 or a startup stop performs neither effect. Legacy events without that intent,
-begun executions and corrupt or mismatched custody still refuse readiness.
+begun executions and corrupt or mismatched events stay blocked: the HTTP service
+starts, and the workflow part waits for the operator.
+
+### An event without a result
+
+A server that is killed in the middle of a job cannot know what the job did. The
+next start serves Git, never starts that event again, and starts no later event
+of the same scope. With a pull-request collection, one such event holds up the
+whole collection. The same holds when the runner could not see the processes of a
+job end. To continue:
+
+1. `fg workflow events list ROOT TENANT REPO --trusted-local --run-parent DIR`
+   names each blocked event, its branch and commit, and its `custody_directory`.
+   This works while the server runs.
+2. Look for processes that the job left behind, for example with
+   `ps -eo pid,args` and the working directories below `/proc`, and end them. No
+   `fg` command does this for you.
+3. `fg workflow events settle ... --event ID --not-successful` records the event
+   as stopped. The running server continues by itself after its current pause.
+   No restart and no new run parent is needed.
+
+Workflows of that event that had finished keep their results, and the service
+reports them. A workflow that was cut short reports **no** check, because nothing
+is known about it. If the branch requires that check, it stays missing until a new
+commit is pushed. No option records success, repeats a script, or removes a file.
+[Native-watch recovery](NATIVE_WORKFLOW_WATCH_RECOVERY.md) describes what is
+stored.
 
 Source index maintenance can run alongside CI with its existing explicit flags.
 Both workers belong to the same listener's stop/drain path; enabling CI grants

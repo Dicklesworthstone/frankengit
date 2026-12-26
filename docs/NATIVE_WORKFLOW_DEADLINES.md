@@ -144,7 +144,9 @@ process adapter applies the limit through its existing process-group cleanup.
 
 ## Outcomes and replay
 
-Cap exhaustion reports `TimedOut`. A worker that observes a deadline through
+Cap exhaustion reports `TimedOut`, and so does a job that was running when the
+whole run had used up its limit. Time spent on reading the source counts towards
+that limit. A worker that observes a deadline through
 its supplied liveness predicate may report cancellation internally; the
 interpreter distinguishes that deadline from actual caller cancellation.
 Observed caller cancellation stays latched even if a caller callback later
@@ -157,7 +159,17 @@ jobs may continue when the executor reports clean containment and the overall
 request remains live. Existing containment rules still apply: the trusted host
 process adapter retains a workspace after forced termination because it cannot
 prove that an escaped descendant released access. Such a retained scope stops
-later jobs and requires reconciliation.
+later jobs of that dispatch. If every process of the step's group was seen to
+end, a workflow watch still settles the event with its non-green results and goes
+on with later events. That is safe without proof about an escaped descendant,
+because the retained folder is never used again and every later job starts in a
+new one. A script that daemonizes leaves such a process behind after a successful
+job too; nothing here detects or stops it. Only an execution whose end was not
+seen requires reconciliation.
+
+The limit of a whole watch attempt (`--attempt-timeout-secs`) is a deadline of the
+request, not of the job. A job that it cuts off is therefore recorded as
+cancelled, not as timed out.
 
 Graph version `fgit-workflow/v4` commits every explicitly declared job and step
 cap, together with existing context and matrix bindings. Graphs without either

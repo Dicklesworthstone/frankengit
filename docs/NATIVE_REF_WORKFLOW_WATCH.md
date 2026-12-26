@@ -266,8 +266,11 @@ and the final `requires_reconciliation` before restarting. An interrupted
 dispatch exits nonzero even if its workspace closed. Keep the run parent
 and original publisher configuration, then restart with a fresh, absent
 stop path. When closure and the retained plan verify, the new owner can
-publish the cancelled check once without rerunning the script. A forced
-cleanup can leave the event unresolved and block later work. See
+publish the cancelled check once without rerunning the script. A step that had
+to be ended by force settles in the same way once every process of its group was
+seen to end. If that was not seen, or the watch itself was killed, the event stays
+unresolved and blocks later work until `fg workflow events settle` records it as
+not successful. See
 [workflow recovery](NATIVE_WORKFLOW_WATCH_RECOVERY.md#cooperative-cancellation-after-proved-closure).
 
 ### Continuous watch limits and observations
@@ -319,7 +322,8 @@ updates from terminating an idle watcher without weakening replay suppression.
 An exit of zero means the requested observations completed, not that all history
 or any unexecuted workflow has passed. Ordinary failed builds return non-green
 and may settle; a restart reports `previously_settled`, not historical success.
-Unresolved events stop the loop and require reconciliation. No event, caller run
+Unresolved events stop the loop and require reconciliation: `fg workflow events
+list` shows them and `fg workflow events settle` settles one. No event, caller run
 ID, fixed head or commit may be supplied to override canonical selection.
 By default this command does not publish checks or grant merge authority; completed
 jobs remain available through the native recover/publish boundary. Explicit
