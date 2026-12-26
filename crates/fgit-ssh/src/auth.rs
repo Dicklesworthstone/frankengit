@@ -145,6 +145,9 @@ impl SshCommandGrant {
 /// principal remains fixed through that command and rekey. Later sessions must
 /// consult their source again, so a live source can observe revocation,
 /// rotation and scope changes without altering an already admitted command.
+/// A transport that checks one push again at a newer repository head must ask
+/// again for the same key and command first, and may continue only with an
+/// equal grant (frankengit-2i710).
 pub trait SshCommandAuthorizer: Send + Sync {
     /// Authorize the complete parsed repository path and service for one
     /// cryptographically authenticated key. The session invokes this boundary

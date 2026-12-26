@@ -24,6 +24,7 @@ use fgit_ssh::{
 use fgit_types::{PrincipalId, RepositoryId};
 use fgit_wire::{UploadPackRepository, WireLimits};
 
+use crate::smart_http::{Reauthorization, StillAuthorized};
 use crate::{
     GitDaemonRequest, GitDaemonServerReceipt, GitDaemonService, GitDaemonSessionDeadline,
     GitDaemonSessionOutcome, GitDaemonSessionTimeout, GitDaemonSessionWorkScaling,
@@ -396,6 +397,24 @@ impl SshCommandAuthorizer for SessionCommandAuthorizer {
             return Err(AuthRefusal::AuthorizationSourceUnavailable);
         }
         grant
+    }
+}
+
+/// Asks the source that granted a running push again, for the same key and
+/// command, before the push is checked at a newer repository head. Only an
+/// equal grant (principal and reference ceiling) lets it continue.
+fn reauthorize_command(
+    source: &dyn SshCommandAuthorizer,
+    authenticated_key: Option<&[u8; 32]>,
+    command: &SshGitCommand,
+    granted: Option<&SshCommandGrant>,
+) -> Reauthorization {
+    match authenticated_key.map(|key| source.authorize_repository_command(key, command)) {
+        Some(Ok(current)) if Some(&current) == granted => Reauthorization::Unchanged,
+        None | Some(Err(AuthRefusal::AuthorizationSourceUnavailable)) => {
+            Reauthorization::Unavailable
+        }
+        Some(Ok(_) | Err(_)) => Reauthorization::Withdrawn,
     }
 }
 
@@ -796,6 +815,7 @@ impl OneNode {
         }
 
         let grant = session.authenticated_grant().cloned();
+        let authenticated_key = session.authenticated_key();
         // GIT_PROTOCOL selects the same wire version as a daemon greeting.
         let git_protocol = session
             .git_protocol()
@@ -855,11 +875,20 @@ impl OneNode {
                 SshGitService::ReceivePack => {
                     let mut reader = SshReader(&state_cell);
                     let mut writer = SshWriter(&state_cell);
+                    let mut still_authorized = || {
+                        reauthorize_command(
+                            &*services,
+                            authenticated_key.as_ref(),
+                            &command,
+                            grant.as_ref(),
+                        )
+                    };
                     child_node
                         .serve_ssh_receive_pack(
                             &mut reader,
                             &mut writer,
-                            grant,
+                            grant.as_ref(),
+                            &mut still_authorized,
                             &git_protocol,
                             &selected.writers,
                             &selected.quota,
@@ -1071,7 +1100,8 @@ impl OneNode {
         &self,
         reader: &mut R,
         writer: &mut W,
-        grant: Option<SshCommandGrant>,
+        grant: Option<&SshCommandGrant>,
+        still_authorized: StillAuthorized<'_>,
         git_protocol: &[u8],
         writers: &crate::WriterGate,
         quota: &PushQuota,
@@ -1082,15 +1112,13 @@ impl OneNode {
         self.serve_guarded_receive_session(
             reader,
             writer,
-            grant.as_ref().map(SshCommandGrant::principal),
+            grant.map(SshCommandGrant::principal),
             AdmissionAuthentication::SshDeployKey,
-            grant
-                .as_ref()
-                .and_then(SshCommandGrant::ref_write_scope)
-                .cloned(),
+            grant.and_then(SshCommandGrant::ref_write_scope).cloned(),
             ingress,
             Some(quota),
             Some(writers),
+            Some(still_authorized),
             &WireLimits::default(),
             |_| Ok(route),
             |request, session, validated, staging, live| {
@@ -1113,6 +1141,8 @@ fn ssh_git_service(
 
 #[cfg(test)]
 mod authorization_tests;
+#[cfg(all(test, unix))]
+mod overtaken_push_tests;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]

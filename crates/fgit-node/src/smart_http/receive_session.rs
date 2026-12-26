@@ -7,6 +7,7 @@
 
 use crate::bounded_receive_intake as bounded_intake;
 mod daemon;
+pub(super) mod rounds;
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
@@ -113,7 +114,7 @@ impl OneNode {
         validated: &BasisBoundValidatedReceive,
         limits: AdmissionLimits,
         staging: Option<&crate::receive_staging::ReceiveStaging>,
-        combiner_guard: Option<crate::CombinerQueueGuard<'_>>,
+        queued: Option<&crate::CombinerQueueGuard<'_>>,
     ) -> Result<AdmissionResult, NodeSmartHttpRefusal> {
         let authenticated = session
             .authenticated_session()
@@ -152,10 +153,15 @@ impl OneNode {
                 })
             }
         };
-        let combiner_guard = match combiner_guard {
-            Some(guard) => guard,
-            None => self.enter_adaptive_combiner_queue()?,
+        // A caller that waited in the queue keeps its place for every check of
+        // the same push; any other caller enters for this admission alone.
+        let entered = match queued {
+            Some(_) => None,
+            None => Some(self.enter_adaptive_combiner_queue()?),
         };
+        let entered_depth = queued
+            .or(entered.as_ref())
+            .map_or(1, crate::CombinerQueueGuard::entered_depth);
         let combiner_started = std::time::Instant::now();
         let joint_permit = if matches!(
             checkpoint_pack_context(request.authority()),
@@ -205,8 +211,7 @@ impl OneNode {
             .iter()
             .map(|c| u64::try_from(c.ref_name.len().saturating_add(64)).unwrap_or(64))
             .sum();
-        let entered_depth = combiner_guard.entered_depth();
-        drop(combiner_guard);
+        drop(entered);
         let head_sha_hex = match &result {
             Ok(adm) => validated
                 .request()
@@ -221,15 +226,21 @@ impl OneNode {
                 .unwrap_or_default(),
             Err(_) => String::new(),
         };
-        let _ = self.adaptive_combiner.record_commit(
-            &self.storage_root,
-            self.object_format,
-            payload_bytes,
-            batch_size,
-            entered_depth,
-            elapsed_us,
-            head_sha_hex,
-        );
+        // A round that another process overtook published nothing, so its time
+        // says nothing about how long a commit takes.
+        let overtaken = matches!(&result, Err(NodeSmartHttpRefusal::ReceiveInterrupted(session))
+            if rounds::nothing_decided(session));
+        if !overtaken {
+            let _ = self.adaptive_combiner.record_commit(
+                &self.storage_root,
+                self.object_format,
+                payload_bytes,
+                batch_size,
+                entered_depth,
+                elapsed_us,
+                head_sha_hex,
+            );
+        }
         let result = result?;
         if result.commands.iter().any(|command| {
             matches!(
@@ -391,15 +402,10 @@ impl OneNode {
         validated: &BasisBoundValidatedReceive,
         limits: AdmissionLimits,
         staging: Option<&crate::receive_staging::ReceiveStaging>,
-        combiner_guard: Option<crate::CombinerQueueGuard<'_>>,
+        queued: Option<&crate::CombinerQueueGuard<'_>>,
     ) -> Result<AdmissionResult, NodeSmartHttpRefusal> {
         Box::pin(self.admit_receive_session_publishing_with_guard_in(
-            request,
-            session,
-            validated,
-            limits,
-            staging,
-            combiner_guard,
+            request, session, validated, limits, staging, queued,
         ))
         .await
     }

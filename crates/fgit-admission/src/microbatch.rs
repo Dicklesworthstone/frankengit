@@ -941,8 +941,10 @@ where
                 &known,
                 input.closure.object_closure_root,
             )?;
-            let snapshot = if validation.is_some_and(|validation| validation.head != basis.id()) {
-                Err(RefusalCode::AuthorityReceiptStale)
+            let snapshot = if let Some(stale) =
+                validation.filter(|validation| validation.head != basis.id())
+            {
+                Err(stale.moved_batch()?)
             } else {
                 projection.snapshot(&basis, &authenticated)
             };
@@ -1202,28 +1204,28 @@ where
             )
             .await?;
             let stale = validation.filter(|validation| validation.head != basis.id());
-            let snapshot = if stale.is_some_and(|validation| validation.authority.is_none()) {
-                Err(RefusalCode::AuthorityReceiptStale)
-            } else {
-                match projection
-                    .snapshot_async(store, cx, &basis, &authenticated)
-                    .await
-                {
-                    Ok(snapshot) => {
-                        if stale.is_some_and(|validation| {
-                            validation.authority != projection.validation_authority(&basis)
-                        }) {
-                            Err(RefusalCode::AuthorityReceiptStale)
-                        } else {
-                            Ok(snapshot)
+            let snapshot =
+                if let Some(stale) = stale.filter(|validation| validation.authority.is_none()) {
+                    Err(stale.moved_batch()?)
+                } else {
+                    match projection
+                        .snapshot_async(store, cx, &basis, &authenticated)
+                        .await
+                    {
+                        Ok(snapshot) => {
+                            match stale.filter(|validation| {
+                                validation.authority != projection.validation_authority(&basis)
+                            }) {
+                                Some(stale) => Err(stale.moved_batch()?),
+                                None => Ok(snapshot),
+                            }
+                        }
+                        Err(ProjectionFailure::Refuse(code)) => Err(code),
+                        Err(ProjectionFailure::Unavailable(code)) => {
+                            return Err(AdmissionError::AsyncProjectionUnavailable(code));
                         }
                     }
-                    Err(ProjectionFailure::Refuse(code)) => Err(code),
-                    Err(ProjectionFailure::Unavailable(code)) => {
-                        return Err(AdmissionError::AsyncProjectionUnavailable(code));
-                    }
-                }
-            };
+                };
             // A successfully checked equivalent basis is itself a permitted
             // witness. Retain it before our own chunk changes visible refs or
             // closure; the next chunk must not need to cross the earlier

@@ -1789,7 +1789,8 @@ impl From<NodeSmartHttpRefusal> for Status {
             NodeSmartHttpRefusal::Http(error) => Self::from(*error),
             NodeSmartHttpRefusal::TrailingRequestBytes { .. } => Self::BadRequest,
             NodeSmartHttpRefusal::UnauthenticatedReceive => Self::Unauthorized,
-            NodeSmartHttpRefusal::RefWriteScopeDenied => Self::Forbidden,
+            NodeSmartHttpRefusal::RefWriteScopeDenied
+            | NodeSmartHttpRefusal::AuthorizationWithdrawn => Self::Forbidden,
             NodeSmartHttpRefusal::RepositoryRouteMismatch => Self::NotFound,
             // Quota and writer containment precede admission: nothing of the
             // request was admitted, so the client is told to retry later.
@@ -1877,6 +1878,38 @@ fn authenticated_session(
     };
     let key = IdempotencyKey::new(key.to_vec()).map_err(|_| Status::BadRequest)?;
     Ok(grant.session(key))
+}
+
+/// Asks the live credential, visibility, collaborator and account records of a
+/// running push again, from the route's own profile and not from the grant that
+/// was selected when the request arrived. The client's time is spent by now, so
+/// the question gets a budget of its own.
+fn receive_reauthorization(
+    base_profile: &Profile,
+    envelope: &head::Envelope<'_>,
+    raw_head: &[u8],
+    request: &RequestHead<'_>,
+    session: &LoopbackReceiveSession,
+) -> super::Reauthorization {
+    let deadline =
+        GitDaemonSessionDeadline::new(base_profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+    let current =
+        canonical_tokens::authenticate(base_profile, envelope, &deadline).and_then(|canonical| {
+            let live = canonical.as_ref().unwrap_or(base_profile);
+            let adjusted = access::revalidate_live_route_access(
+                live,
+                canonical.is_some(),
+                envelope,
+                raw_head,
+                &deadline,
+            )?;
+            authenticated_session(request, raw_head, adjusted.as_ref().unwrap_or(live))
+        });
+    match current {
+        Ok(current) if current == *session => super::Reauthorization::Unchanged,
+        Err(Status::Unavailable | Status::Timeout) => super::Reauthorization::Unavailable,
+        Ok(_) | Err(_) => super::Reauthorization::Withdrawn,
+    }
 }
 
 /// Apply authentication's code-write ceiling to every parsed destination before
@@ -3374,6 +3407,15 @@ fn serve_connection_with_ingress(
                         }
                         Operation::Rpc(Service::ReceivePack) => {
                             let mut live = || !is_cancelled();
+                            let mut still_authorized = || {
+                                receive_reauthorization(
+                                    base_profile,
+                                    &envelope,
+                                    &bytes[..envelope.consumed],
+                                    request,
+                                    &session,
+                                )
+                            };
                             let outcome = node.smart_http_receive_body_in(
                                 request,
                                 &session,
@@ -3383,6 +3425,7 @@ fn serve_connection_with_ingress(
                                 super::ReceiveIntake {
                                     writers: Some(&profile.writers),
                                     deferred_quota,
+                                    still_authorized: Some(&mut still_authorized),
                                 },
                                 &mut live,
                                 &mut writer,
@@ -3409,8 +3452,16 @@ fn serve_connection_with_ingress(
                     if writer.started {
                         // A verdict on the received commands already reached
                         // the client as per-ref report-status (frankengit-87c7).
+                        // Commands decided before another server took the head
+                        // keep their own status there (frankengit-2i710).
+                        let refused =
+                            if matches!(error, NodeSmartHttpRefusal::ReceiveInterrupted(_)) {
+                                "the undecided commands"
+                            } else {
+                                "every command"
+                            };
                         eprintln!(
-                            "Smart HTTP receive refused every command per ref: {}",
+                            "Smart HTTP receive refused {refused} per ref: {}",
                             sanitize_operator_log_detail(error)
                         );
                     } else {
@@ -3666,6 +3717,7 @@ fn log_cleanup(error: &NodeRefusal) {
 mod tests {
     mod agent_credentials;
     mod issue_search;
+    mod overtaken_push;
     mod pull_search;
     mod queue_preparation;
     mod upload_unavailable;

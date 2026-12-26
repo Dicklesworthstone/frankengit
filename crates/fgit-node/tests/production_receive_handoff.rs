@@ -9,7 +9,9 @@ use fgit_admission::{AdmissionError, AdmissionLimits};
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest};
 use fgit_git_object::ParseLimits;
-use fgit_node::{LoopbackReceiveSession, NodeConfig, NodeReceiveTransportRefusal, OneNode};
+use fgit_node::{
+    LoopbackReceiveSession, MaterializedAdmission, NodeConfig, NodeReceiveTransportRefusal, OneNode,
+};
 use fgit_types::cell::CellState;
 use fgit_types::numeric::HeadGeneration;
 use fgit_types::{
@@ -325,8 +327,23 @@ fn raw_receive_cancellation_prevents_quarantine_handoff_and_publication() {
     }
 }
 
+fn materialize(node: &OneNode) -> MaterializedAdmission {
+    node.runtime()
+        .block_on(node.materialize_admission_in(&node.request_context()))
+        .expect("the current head materializes")
+}
+
 #[test]
-fn stale_validation_basis_refuses_thin_base_after_successor_omits_it() {
+fn a_receive_checked_at_an_older_head_gets_the_answer_of_the_newer_one() {
+    // A thin pack may only build on an object that a visible ref reaches. While
+    // another tag holds the base, losing the race is no reason to refuse.
+    receive_around_a_deletion(true);
+    // When the deleted tag was the last one, the push is refused, and for that
+    // reason: not because its first check was overtaken (frankengit-2i710).
+    receive_around_a_deletion(false);
+}
+
+fn receive_around_a_deletion(base_stays_visible: bool) {
     let scratch = ScratchDirectory::new();
     let node = serving_node(scratch.path().join("node"));
     let base_body = b"basis-selected blob\n";
@@ -335,39 +352,33 @@ fn stale_validation_basis_refuses_thin_base_after_successor_omits_it() {
     let target_id = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, target_body);
     let mut live = || true;
 
-    let genesis_request = node.request_context();
-    let genesis = node
-        .runtime()
-        .block_on(node.materialize_admission_in(&genesis_request))
-        .expect("empty genesis state materializes");
-    let create_command = format!(
-        "{} {base_id} refs/tags/transport-base\0report-status",
-        zero_oid()
-    )
-    .into_bytes();
-    let create = node
-        .runtime()
-        .block_on(node.receive_loopback_pack_durable_in(
-            &node.request_context(),
-            &authenticated_session_with_key(b"basis-stale-create"),
-            &genesis,
-            receive_context(),
-            &packet_line(create_command, &one_blob_pack(base_body)),
-            ParseLimits::default(),
-            AdmissionLimits::default(),
-            &mut live,
-        ))
-        .expect("base object receives under the genesis basis");
-    assert!(matches!(
-        create.commands[0].terminal.outcome,
-        DecisionOutcome::Committed { .. }
-    ));
-
-    let basis_with_base_request = node.request_context();
-    let selected_a = node
-        .runtime()
-        .block_on(node.materialize_admission_in(&basis_with_base_request))
-        .expect("basis A materializes after the base publication");
+    let mut selected_a = materialize(&node);
+    let mut names = vec!["transport-base"];
+    if base_stays_visible {
+        names.push("transport-kept");
+    }
+    for name in names {
+        let command =
+            format!("{} {base_id} refs/tags/{name}\0report-status", zero_oid()).into_bytes();
+        let create = node
+            .runtime()
+            .block_on(node.receive_loopback_pack_durable_in(
+                &node.request_context(),
+                &authenticated_session_with_key(name.as_bytes()),
+                &selected_a,
+                receive_context(),
+                &packet_line(command, &one_blob_pack(base_body)),
+                ParseLimits::default(),
+                AdmissionLimits::default(),
+                &mut live,
+            ))
+            .expect("base object receives");
+        assert!(matches!(
+            create.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        selected_a = materialize(&node);
+    }
     let base_ref =
         RefName::try_new(b"refs/tags/transport-base").expect("fixed native tag ref is valid");
     assert_eq!(selected_a.snapshot().refs.get(&base_ref), Some(&base_id));
@@ -395,47 +406,99 @@ fn stale_validation_basis_refuses_thin_base_after_successor_omits_it() {
         DecisionOutcome::Committed { .. }
     ));
 
-    let basis_without_base_request = node.request_context();
-    let selected_b = node
-        .runtime()
-        .block_on(node.materialize_admission_in(&basis_without_base_request))
-        .expect("successor basis B materializes after deletion");
-    assert!(selected_b.snapshot().refs.is_empty());
+    let selected_b = materialize(&node);
+    assert_eq!(
+        selected_b.snapshot().refs.len(),
+        usize::from(base_stays_visible)
+    );
 
-    let stale_command = format!(
-        "{} {target_id} refs/tags/transport-stale\0report-status",
-        zero_oid()
-    )
-    .into_bytes();
-    let stale = node
+    // One push starts at the head after the deletion. The other was checked at
+    // the head before it, is checked again, and must get the same answer.
+    let mut answers = Vec::new();
+    for (name, selected) in [("after", &selected_b), ("before", &selected_a)] {
+        let command = format!(
+            "{} {target_id} refs/tags/thin-{name}\0report-status",
+            zero_oid()
+        )
+        .into_bytes();
+        let received = node
+            .runtime()
+            .block_on(node.receive_loopback_pack_durable_in(
+                &node.request_context(),
+                &authenticated_session_with_key(name.as_bytes()),
+                selected,
+                receive_context(),
+                &packet_line(
+                    command,
+                    &thin_ref_delta_pack(base_id, base_body, target_body),
+                ),
+                ParseLimits::default(),
+                AdmissionLimits::default(),
+                &mut live,
+            ));
+        answers.push(match received {
+            Ok(decided) => match decided.commands[0].terminal.outcome {
+                DecisionOutcome::Committed { .. } => "committed".to_owned(),
+                ref other => format!("{other:?}"),
+            },
+            Err(refusal) => format!("{refusal:?}"),
+        });
+    }
+    let expected = if base_stays_visible {
+        "committed"
+    } else {
+        "Admission(Receive(AuthoritativeRefusal(ObjectClosureIncomplete)))"
+    };
+    assert_eq!(
+        answers,
+        [expected, expected],
+        "started after and before the deletion"
+    );
+
+    // The older head cannot revive what it saw: this deletion was valid there.
+    let gone = node
         .runtime()
-        .block_on(node.receive_loopback_pack_durable_in(
-            &node.request_context(),
-            &authenticated_session_with_key(b"basis-stale-thin"),
-            &selected_a,
-            receive_context(),
-            &packet_line(
-                stale_command,
-                &thin_ref_delta_pack(base_id, base_body, target_body),
+        .block_on(
+            node.receive_loopback_pack_durable_in(
+                &node.request_context(),
+                &authenticated_session_with_key(b"basis-stale-delete-again"),
+                &selected_a,
+                receive_context(),
+                &packet_line(
+                    format!(
+                        "{base_id} {} refs/tags/transport-base\0report-status delete-refs",
+                        zero_oid()
+                    )
+                    .into_bytes(),
+                    &[],
+                ),
+                ParseLimits::default(),
+                AdmissionLimits::default(),
+                &mut live,
             ),
-            ParseLimits::default(),
-            AdmissionLimits::default(),
-            &mut live,
-        ))
-        .expect("stale validation reaches the basis-bound admission refusal");
+        )
+        .expect("the second deletion is decided");
     assert!(matches!(
-        stale.commands[0].terminal.outcome,
+        gone.commands[0].terminal.outcome,
         DecisionOutcome::Refused {
-            code: RefusalCode::AuthorityReceiptStale,
+            code: RefusalCode::ExpectedOldRefMismatch,
             ..
         }
     ));
 
-    let after_request = node.request_context();
-    let after = node
-        .runtime()
-        .block_on(node.materialize_admission_in(&after_request))
-        .expect("basis-stale refusal leaves successor materializable");
-    assert!(after.snapshot().refs.is_empty());
+    let after = materialize(&node);
+    let tags: Vec<_> = after
+        .snapshot()
+        .refs
+        .iter()
+        .map(|(name, oid)| (name.as_bytes().to_vec(), *oid))
+        .collect();
+    let mut expected = Vec::new();
+    if base_stays_visible {
+        expected.push((b"refs/tags/thin-after".to_vec(), target_id));
+        expected.push((b"refs/tags/thin-before".to_vec(), target_id));
+        expected.push((b"refs/tags/transport-kept".to_vec(), base_id));
+    }
+    assert_eq!(tags, expected);
     node.shutdown().expect("node closes cleanly");
 }

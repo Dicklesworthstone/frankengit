@@ -371,6 +371,8 @@ pub struct BasisBoundValidatedReceive {
     validated: ValidatedReceive,
     validation_basis: RepositoryAuthorityHeadId,
     validation_authority: Option<ReceiveValidationAuthority>,
+    /// The proof may not be used at another head, whatever its authority says.
+    exact_basis: bool,
     on_moved_basis: OnMovedBasis,
 }
 
@@ -389,9 +391,13 @@ impl BasisBoundValidatedReceive {
     }
 
     /// The validator's commitment to the authority it derived from
-    /// [`Self::validation_basis`], if it reported one.
+    /// [`Self::validation_basis`], if it reported one and admission may use it
+    /// at another head ([`Self::requiring_exact_publication_basis`]).
     #[must_use]
     pub const fn validation_authority(&self) -> Option<ReceiveValidationAuthority> {
+        if self.exact_basis {
+            return None;
+        }
         self.validation_authority
     }
 
@@ -401,8 +407,10 @@ impl BasisBoundValidatedReceive {
     /// commitment when a successor head preserves the objects and policy that
     /// validation used. Additional authorization bound to the exact head, such
     /// as a current agent revocation check, must not inherit that optimization.
-    /// This consumes the proof and removes its optional reuse commitment; the
-    /// validated request, closure and original head identity remain unchanged.
+    /// This consumes the proof and hides its optional reuse commitment from
+    /// admission; the validated request, closure and original head identity
+    /// remain unchanged. [`Self::rebound_at`] can still move the proof to
+    /// another head after the caller has checked that authorization there.
     ///
     /// Terminal retries still recover the original decision before checking
     /// freshness. Require an atomic receive when the whole session must share
@@ -410,8 +418,33 @@ impl BasisBoundValidatedReceive {
     /// an earlier command in that session commits.
     #[must_use]
     pub const fn requiring_exact_publication_basis(mut self) -> Self {
-        self.validation_authority = None;
+        self.exact_basis = true;
         self
+    }
+
+    /// Moves this proof to `basis` when the check would find the same there.
+    ///
+    /// `validator` is the one that the caller built for `basis`. An equal
+    /// commitment means that it would read the same objects and refs as the
+    /// original one and reach the same result, so the check of a large pack is
+    /// not repeated for a head that changed something else, such as an issue
+    /// or a token. `None` means that the request must be validated again: the
+    /// commitments differ, or one of the validators made none.
+    #[must_use]
+    pub fn rebound_at<Validator>(
+        mut self,
+        basis: &PublicationBasis,
+        validator: &Validator,
+    ) -> Option<Self>
+    where
+        Validator: QuarantineValidator + ?Sized,
+    {
+        let original = self.validation_authority?;
+        if validator.validation_authority() != Some(original) {
+            return None;
+        }
+        self.validation_basis = basis.id();
+        Some(self)
     }
 
     /// Hands a moved basis back to the caller instead of deciding it.
@@ -423,9 +456,11 @@ impl BasisBoundValidatedReceive {
     /// caller validates the same request at the new head and admits it again;
     /// it must bound its own rounds.
     ///
-    /// Only an atomic receive honours this. The commands of a non-atomic
-    /// session are decided one by one, and one that meets a moved basis is
-    /// refused as before.
+    /// The commands of a non-atomic session are decided in turn, so some may
+    /// have their decision when another writer moves the head. Those decisions
+    /// stand and nothing is stored for the rest. The interrupted session names
+    /// the decided prefix, and admitting the same request again finds it
+    /// instead of deciding it twice.
     #[must_use]
     pub const fn returning_a_moved_basis(mut self) -> Self {
         self.on_moved_basis = OnMovedBasis::Return;
@@ -545,6 +580,7 @@ where
         )?,
         validation_basis: basis.id(),
         validation_authority: validator.validation_authority(),
+        exact_basis: false,
         on_moved_basis: OnMovedBasis::Refuse,
     })
 }
@@ -883,13 +919,22 @@ pub(crate) struct ValidationBasis {
 }
 
 impl ValidationBasis {
-    /// What one atomic transaction gets when its validation does not hold at
-    /// the head it would replace: a refusal to store, or nothing decided.
+    /// What one transaction gets when its validation does not hold at the
+    /// head it would replace: a refusal to store, or nothing decided.
     const fn moved(self) -> Result<PublicationPreparation, AdmissionError> {
         match self.on_moved {
             OnMovedBasis::Refuse => Ok(PublicationPreparation::Refuse(
                 RefusalCode::AuthorityReceiptStale,
             )),
+            OnMovedBasis::Return => Err(AdmissionError::ValidationBasisMoved),
+        }
+    }
+
+    /// [`Self::moved`] for the undecided members of one ref batch: the code to
+    /// refuse them with, or nothing decided.
+    pub(crate) const fn moved_batch(self) -> Result<RefusalCode, AdmissionError> {
+        match self.on_moved {
+            OnMovedBasis::Refuse => Ok(RefusalCode::AuthorityReceiptStale),
             OnMovedBasis::Return => Err(AdmissionError::ValidationBasisMoved),
         }
     }
@@ -937,12 +982,8 @@ fn basis_bound_receive_input(validated: &BasisBoundValidatedReceive) -> Admissio
     let mut input = receive_input(&validated.validated);
     input.validation_basis = Some(ValidationBasis {
         head: validated.validation_basis,
-        authority: validated.validation_authority,
-        on_moved: if input.atomic {
-            validated.on_moved_basis
-        } else {
-            OnMovedBasis::Refuse
-        },
+        authority: validated.validation_authority(),
+        on_moved: validated.on_moved_basis,
     });
     input
 }

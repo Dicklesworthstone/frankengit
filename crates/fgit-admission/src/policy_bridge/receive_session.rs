@@ -11,7 +11,11 @@
 //! the shared admission planner, lowerer, seal, and authority-head CAS.
 //!
 //! The conservative profile deliberately does not walk arbitrary descendants.
-//! An intervening publication requires a newly validated request on retry.
+//! An intervening publication requires a newly validated request. A caller that
+//! kept the request can ask for exactly that
+//! ([`BasisBoundValidatedReceive::returning_a_moved_basis`]): the session then
+//! stops with [`InterruptedSession::is_overtaken`] and stores nothing for the
+//! commands that are not decided yet. Any other caller gets a stored refusal.
 
 pub mod recovery;
 
@@ -83,6 +87,15 @@ impl InterruptedSession {
     #[must_use]
     pub fn completed_commands(&self) -> &[CommandOutcome] {
         &self.completed
+    }
+
+    /// Another writer moved the head after the request was validated, and the
+    /// caller asked to validate again. Every command outside
+    /// [`Self::completed_commands`] is undecided: this attempt stored nothing
+    /// for it.
+    #[must_use]
+    pub fn is_overtaken(&self) -> bool {
+        matches!(*self.source, AdmissionError::ValidationBasisMoved)
     }
 
     /// The exact underlying failure; no timeout is rewritten as non-commit.
@@ -238,8 +251,7 @@ where
                 Some(crate::ValidationBasis {
                     head: permitted,
                     authority: validated.validation_authority(),
-                    // Earlier refs of this session may be decided already.
-                    on_moved: crate::OnMovedBasis::Refuse,
+                    on_moved: validated.on_moved_basis,
                 }),
                 lowered,
                 projection,

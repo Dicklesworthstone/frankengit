@@ -68,6 +68,9 @@ fn read_key(key: &Key, input: &mut impl Read) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
+/// Marks a request that other transactions overtook in every round of checks.
+const OVERTAKEN: &str = "overtaken: ";
+
 enum Completed {
     Mutation(TxId, TerminalOutcome),
     Read(String),
@@ -123,7 +126,13 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                         command,
                         Default::default(),
                     ))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|error| {
+                        if error.is_overtaken() {
+                            format!("{OVERTAKEN}{error}")
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
                 let first = result
                     .commands
                     .first()
@@ -194,6 +203,11 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             let cleanup =
                 cleanup.map_or_else(String::new, |e| format!("; node shutdown also failed: {e}"));
             if session.is_some() {
+                if let Some(reason) = error.strip_prefix(OVERTAKEN) {
+                    return Err(format!(
+                        "tag request not decided: {reason}{cleanup}; no refs were changed"
+                    ));
+                }
                 Err(format!(
                     "no terminal tag outcome returned: {error}{cleanup}; this is not evidence of non-commit. Retry identical inputs/key or use fg outcome; do not silently replace the key or expected tip"
                 ))

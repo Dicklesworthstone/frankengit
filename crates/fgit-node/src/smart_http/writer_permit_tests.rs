@@ -237,6 +237,7 @@ fn raw_and_ssh_shared_receive_releases_the_writer_before_success_or_lost_respons
                 &deadline(Duration::from_secs(30)),
                 None,
                 Some(&writers),
+                None,
                 &WireLimits::default(),
                 |_| Ok(route.clone()),
                 |request, selected_session, validated, staging, live| {
@@ -403,6 +404,7 @@ fn quarantine_verdicts_release_the_writer_before_raw_and_http_delivery() {
                 &deadline(Duration::from_secs(30)),
                 None,
                 Some(&writers),
+                None,
                 &WireLimits::default(),
                 |_| Ok(route),
                 |_, _, _, _, _| panic!("a quarantine refusal must not reach admission"),

@@ -31,15 +31,23 @@ pub(super) const fn command_verdict_phrase(code: RefusalCode) -> Option<&'static
     })
 }
 
-/// Report-status packets rejecting every command of `request` for `code`.
+/// Report-status packets rejecting for `code` every command of `request` that
+/// has no canonical status yet. `decided` holds the statuses of the commands
+/// before those, in wire order; it is empty unless another writer overtook a
+/// push that was partly decided (frankengit-2i710).
 pub(super) fn command_verdict_report(
     request: &ReceiveRequest,
     code: RefusalCode,
+    decided: Vec<ReceiveCommandStatus>,
     limits: &ReceiveLimits,
 ) -> Option<Result<Vec<Packet>, ReceiveError>> {
     let phrase = command_verdict_phrase(code)?;
     let message = format!("{phrase} ({code:?})").into_bytes();
-    let statuses = vec![ReceiveCommandStatus::Rejected { message }; request.commands.len()];
+    let mut statuses = decided;
+    statuses.resize(
+        request.commands.len(),
+        ReceiveCommandStatus::Rejected { message },
+    );
     Some(report_status(request, UnpackStatus::Ok, &statuses, limits))
 }
 

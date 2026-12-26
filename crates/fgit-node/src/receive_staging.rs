@@ -261,8 +261,14 @@ impl ReceiveStaging {
         pending: PendingReceivedPack,
     ) -> Result<(), RefusalCode> {
         let mut state = self.lock();
-        if state.is_sealed() {
+        if state.unpublished.is_some() || state.failed.is_some() {
             return Err(RefusalCode::InternalInvariantBreach);
+        }
+        if state.published {
+            // An earlier check of this push placed its objects and settled its
+            // representations before another process took the head
+            // (frankengit-2i710). Nothing is left to keep.
+            return Ok(());
         }
         if !state
             .received_packs

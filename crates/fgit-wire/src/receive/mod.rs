@@ -343,8 +343,8 @@ pub struct QuarantineReceipt {
 /// pack framing, DEFLATE streams and native trailer have been checked. Raw
 /// input bytes are discarded unless the parser's explicit retention cap admits
 /// their allocation. Retained bytes and decoded entries are seen only by a
-/// handoff: the one consuming [`Self::handoff`], or an advisory
-/// [`Self::speculate`] that decides nothing. This owner is deliberately neither cloneable
+/// handoff: the one consuming [`Self::handoff`], or a borrowing
+/// [`Self::offer`]. This owner is deliberately neither cloneable
 /// nor an admission proof: expected-old, visibility, native object identities,
 /// connectivity and policy remain the authoritative handoff's responsibility.
 ///
@@ -402,33 +402,27 @@ impl ReceiveQuarantine {
         Handoff: ReceiveQuarantineHandoff,
         Cancellation: ReceiveCancellation,
     {
-        if !cancellation.checkpoint() {
-            return Err(ReceiveError::Cancelled);
-        }
-        let mut deadline = PackDeadline { cancellation };
-        handoff.handoff_with_deadline_and_shallows(
-            &self.request,
-            self.pack.as_ref(),
-            &self.receipt,
-            &self.client_shallows,
-            &mut deadline,
-        )?;
+        self.offer(handoff, cancellation)?;
         Ok(ReceiveCompletion {
             request: self.request,
             quarantine: self.receipt,
         })
     }
 
-    /// Runs `handoff` over this request without transferring custody.
+    /// Runs `handoff` over this request and keeps custody of it.
     ///
-    /// A host waiting for writer capacity may use the wait for the expensive,
-    /// basis-independent half of validation: placing verified, content-
-    /// addressed objects, which carries no canonical visibility. The result is
-    /// advisory and never an admission proof. The caller still makes exactly
-    /// one consuming [`Self::handoff`] against an authority basis selected
-    /// after admission, and decides from that alone
-    /// (frankengit-root-doctrine-x2mv.4.9).
-    pub fn speculate<Handoff, Cancellation>(
+    /// The whole validation runs every time, and whatever it proves holds only
+    /// at the authority basis its handoff was built for. Two callers need more
+    /// than one:
+    ///
+    /// * a host waiting for writer capacity uses the wait for the expensive,
+    ///   basis-independent half, placing verified, content-addressed objects,
+    ///   and discards every result (frankengit-root-doctrine-x2mv.4.9);
+    /// * a host whose basis another writer replaced before publication
+    ///   validates the same request again at the new head, so the client sends
+    ///   nothing twice (section 5.2 of the normative contract,
+    ///   frankengit-2i710). It must bound its own rounds.
+    pub fn offer<Handoff, Cancellation>(
         &self,
         handoff: &mut Handoff,
         cancellation: &mut Cancellation,

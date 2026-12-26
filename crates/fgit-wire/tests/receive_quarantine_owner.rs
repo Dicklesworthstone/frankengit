@@ -390,14 +390,14 @@ fn speculation_sees_the_same_input_and_leaves_the_one_consuming_handoff() {
                 .unwrap();
             let mut cancelled = Observe::new(expected_body);
             assert_eq!(
-                quarantine.speculate(&mut cancelled, &mut || false),
+                quarantine.offer(&mut cancelled, &mut || false),
                 Err(ReceiveError::Cancelled)
             );
             assert_eq!(cancelled.calls, 0);
             let mut speculative = Observe::new(expected_body);
             speculative.refusal = Some(RefusalCode::EvidenceInvalid);
             assert_eq!(
-                quarantine.speculate(&mut speculative, &mut || true),
+                quarantine.offer(&mut speculative, &mut || true),
                 Err(ReceiveError::AuthoritativeRefusal(
                     RefusalCode::EvidenceInvalid
                 ))

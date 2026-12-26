@@ -216,7 +216,10 @@ Request-level errors use `source_error`. Invalid forms/media, wrong domains,
 unsafe names, duplicate or inapplicable fields and truncated HTTP are rejected.
 Pre-admission default-branch restrictions return 409 `branch_operation_refused`;
 non-commit targets return 409 `branch_target_not_commit`. These are not invented
-terminal decisions. An awaited authority failure, timeout or failed response
+terminal decisions. A command that other transactions overtake is checked again at
+the newer head; if they win every check, the answer is 503
+`overtaken_retry_same_key`, nothing was decided, and the identical command may be
+sent again under its original key. An awaited authority failure, timeout or failed response
 construction after admission remains outcome-unknown; recover the same key.
 
 Forms are bounded to 256 KiB, ref pages to 100 entries, and complete responses to

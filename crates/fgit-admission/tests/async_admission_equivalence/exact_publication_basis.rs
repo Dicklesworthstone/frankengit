@@ -341,6 +341,60 @@ fn exact_basis_refuses_the_cas_replan_while_equivalent_authority_can_reuse() {
     }
 }
 
+/// A caller that checked its own condition at the new head may take the finished
+/// validation there, but only when the new validator commits to the same.
+#[test]
+fn a_proof_moves_to_a_head_with_the_same_authority_and_to_no_other() {
+    for exact in [false, true] {
+        let context = context(b"rebound-proof");
+        let (store, canonical) = setup(&context, Basis::NamedPredecessor);
+        let projection = EquivalentAuthorityProjection::new(canonical, false);
+        let mut first = bound_receive(&store, &context, &projection);
+        if exact {
+            first = first.requiring_exact_publication_basis();
+        }
+        let valid = delete_main();
+        let uncommitted = validate_receive_at_basis(
+            valid.request(),
+            None,
+            valid.receipt(),
+            &current_basis(&store, &context).0,
+            &DeleteOnlyValidator,
+            &mut live_deadline(),
+        )
+        .expect("a validator without a commitment");
+
+        advance_head_without_changing_validation(&store, &projection.inner);
+        let (basis, authenticated) = current_basis(&store, &context);
+        let snapshot = projection
+            .inner
+            .snapshot(&basis, &authenticated)
+            .expect("the successor still selects the canonical refs");
+        let same = CommittedValidator(validation_authority(&basis, &snapshot));
+        let closure = permitted_object_closure_root(&PermittedObjectClosure::new(BTreeSet::new()))
+            .expect("empty closure root");
+        let other = CommittedValidator(ReceiveValidationAuthority::new(
+            &basis,
+            &closure,
+            &BTreeSet::from([oid(OTHER_OID)]),
+        ));
+        assert_eq!(first.clone().rebound_at(&basis, &other), None);
+        assert_eq!(first.clone().rebound_at(&basis, &DeleteOnlyValidator), None);
+        assert_eq!(uncommitted.rebound_at(&basis, &same), None);
+
+        let moved = first
+            .clone()
+            .rebound_at(&basis, &same)
+            .expect("the same authority");
+        assert_eq!(moved.request(), first.request());
+        assert_eq!(moved.validation_basis(), basis.id());
+        assert_ne!(moved.validation_basis(), first.validation_basis());
+        assert_eq!(moved.validation_authority().is_none(), exact);
+        let view = AsyncView(store);
+        assert_outcome(&admit(&view, &context, &moved, &projection), false);
+    }
+}
+
 /// The head moves before admission, or between its snapshot and its
 /// publication. The validation no longer holds because it demanded its exact
 /// basis, or because it committed to an authority the new head does not have.

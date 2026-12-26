@@ -139,7 +139,10 @@ Atomically replace the private credential file to narrow, expand, rotate, or
 revoke grants. Each new request reloads the complete table. Missing, invalid, or
 foreign-incarnation files fail closed. A valid v2 header with no rows revokes all
 tokens. Already authenticated in-flight requests retain their originally selected
-bounded grant, as in the v1 deployment profile.
+bounded grant, as in the v1 deployment profile. A Git push that another writer
+overtakes is the exception: it continues only if the credential still gives the
+same grant (see
+[When another writer publishes first](SMART_HTTP_STOCK_RECEIVE.md#when-another-writer-publishes-first)).
 
 A narrowed credential cannot resubmit a now-denied write, even when its original
 key already committed. Use independently granted `outcomes-read` with the

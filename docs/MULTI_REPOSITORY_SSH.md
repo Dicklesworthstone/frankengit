@@ -195,8 +195,9 @@ Each configured deploy-key file supports the existing legacy and
 that source is used for a command. Atomically replacing that file changes the principal, read/write
 service grants and ref ceiling for later commands without restarting the
 listener. An already authorized command retains its selected principal and
-ceiling. An invalid replacement grants nothing; there is no last-good-table
-fallback.
+ceiling, except that a push which another writer overtakes continues only if the
+source still gives the same grant. An invalid replacement grants nothing; there
+is no last-good-table fallback.
 
 A push requires all three deployment/credential gates:
 

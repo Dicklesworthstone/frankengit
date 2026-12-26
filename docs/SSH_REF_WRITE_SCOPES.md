@@ -50,7 +50,9 @@ and ref ceiling from one fully validated file read. Both travel in one
 `SshCommandGrant` and stay fixed for that command, including across rekey.
 Atomically replace the private regular file to revoke, rotate or narrow grants
 for later commands. A malformed or unavailable replacement grants nothing.
-An already admitted bounded command keeps its selected grant.
+An already admitted bounded command keeps its selected grant. A push that another
+writer overtakes continues only if the source still gives the same grant (see
+[When another writer publishes first](SMART_HTTP_STOCK_RECEIVE.md#when-another-writer-publishes-first)).
 
 The [multi-repository listener](MULTI_REPOSITORY_SSH.md) binds an exact
 `tenant/repository` path to a canonical repository incarnation and its own live

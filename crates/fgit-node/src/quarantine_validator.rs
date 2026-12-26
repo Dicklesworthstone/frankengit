@@ -92,6 +92,15 @@ impl<'node> ProductionReceiveQuarantineHandoff<'node> {
         }
     }
 
+    /// The proof of an earlier handoff for the same quarantined request, moved
+    /// to this handoff's basis if this validator would read the same authority.
+    pub(crate) fn rebind(
+        &self,
+        earlier: BasisBoundValidatedReceive,
+    ) -> Option<BasisBoundValidatedReceive> {
+        earlier.rebound_at(&self.validation_basis, &self.validator)
+    }
+
     /// Transfers the one validated proof to the asynchronous durable-admission
     /// phase after the synchronous handoff completed.
     ///

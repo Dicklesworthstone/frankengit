@@ -13,7 +13,6 @@ use fgit_admission::evidence::AdmissionAuthentication;
 use fgit_admission::{AdmissionLimits, AdmissionResult, BasisBoundValidatedReceive};
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DigestHasher, GitHashAlgorithm, Sha256};
-use fgit_git_object::ParseLimits;
 use fgit_pack::{PackBoundaryScanner, ScanStatus};
 use fgit_types::cell::admits_staging_intake;
 use fgit_wire::receive::{ReceiveError, ReceiveEvent, ReceivePack, advertise_receive_pack};
@@ -21,12 +20,13 @@ use fgit_wire::{Packet, WireLimits, encode_packets};
 
 use super::super::verdict::command_verdict_report;
 use super::super::{NodeSmartHttpRefusal, command_limit, drive_request_while};
+use super::rounds::{Rounds, Settled, StillAuthorized, decided_statuses};
 use crate::{
     AdmissionReceivePackAdvertisement, DeadlineTcpStream, GitDaemonService,
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, GitDaemonTransportRefusal,
     LoopbackReceiveSession, NodeAdmissionViewRefusal, NodeGitDaemonServeRefusal,
-    NodeReceiveTransportRefusal, NodeRequestContext, OneNode, ProductionReceiveQuarantineHandoff,
-    read_git_daemon_request, read_receive_frame,
+    NodeReceiveTransportRefusal, NodeRequestContext, OneNode, read_git_daemon_request,
+    read_receive_frame,
 };
 
 const COMMAND_BYTES: usize = 4 * 1024 * 1024;
@@ -180,10 +180,11 @@ fn write_command_verdict(
     writer: &mut impl crate::ReceiveResponseWriter,
     ready: &fgit_wire::receive::ReceiveRequest,
     code: fgit_types::RefusalCode,
+    decided: Vec<fgit_wire::receive::ReceiveCommandStatus>,
     limits: &fgit_wire::receive::ReceiveLimits,
     timeout: crate::GitDaemonSessionTimeout,
 ) -> Result<bool, NodeSmartHttpRefusal> {
-    let Some(report) = command_verdict_report(ready, code, limits) else {
+    let Some(report) = command_verdict_report(ready, code, decided, limits) else {
         return Ok(false);
     };
     let bytes = encode_packets(&report?, &limits.wire)?;
@@ -259,7 +260,7 @@ impl OneNode {
         admit: F,
     ) -> Result<Option<AdmissionResult>, NodeSmartHttpRefusal>
     where
-        F: FnOnce(
+        F: FnMut(
             &NodeRequestContext,
             &LoopbackReceiveSession,
             &BasisBoundValidatedReceive,
@@ -288,6 +289,7 @@ impl OneNode {
             &ingress,
             shared_quota,
             writers,
+            None,
             &limits,
             |reader| {
                 let greeting = read_git_daemon_request(reader, &limits)
@@ -331,6 +333,8 @@ impl OneNode {
     /// immutable ref ceiling comes from that same command authorization.
     /// `authentication` retains that boundary's proof: a raw Git operator
     /// assertion cannot acquire the SSH binding's credential provenance.
+    /// `still_authorized` asks that boundary again before a push that another
+    /// process overtook is checked at the newer head (`rounds`).
     pub(crate) fn serve_guarded_receive_session<R, W, G, F>(
         &self,
         reader: &mut R,
@@ -341,6 +345,7 @@ impl OneNode {
         ingress: &GitDaemonSessionDeadline,
         shared_quota: Option<&crate::PushQuota>,
         writers: Option<&crate::WriterGate>,
+        still_authorized: Option<StillAuthorized<'_>>,
         limits: &WireLimits,
         route: G,
         admit: F,
@@ -349,7 +354,7 @@ impl OneNode {
         R: Read,
         W: crate::ReceiveResponseWriter,
         G: FnOnce(&mut R) -> Result<Vec<u8>, NodeSmartHttpRefusal>,
-        F: FnOnce(
+        F: FnMut(
             &NodeRequestContext,
             &LoopbackReceiveSession,
             &BasisBoundValidatedReceive,
@@ -357,7 +362,7 @@ impl OneNode {
             &mut dyn FnMut() -> bool,
         ) -> Result<AdmissionResult, NodeSmartHttpRefusal>,
     {
-        let mut admission_started = false;
+        let outcome_open = std::cell::Cell::new(false);
         let mut final_attempted = false;
         let mut verdict_reported = false;
         let processing_expired = std::cell::Cell::new(false);
@@ -516,7 +521,7 @@ impl OneNode {
             };
             let receive_envelope_bytes =
                 u64::try_from(receive_limits.pack.max_input_bytes).unwrap_or(u64::MAX);
-            let mut capacity_guard = if let Some(auth) = session.authenticated_session() {
+            let capacity = if let Some(auth) = session.authenticated_session() {
                 drive_request_while(
                     self,
                     &capacity_request,
@@ -559,83 +564,53 @@ impl OneNode {
                         &mut live,
                     );
                 })?;
-            let request = NodeRequestContext {
-                authority: self
-                    .receive_admission_authority_context(input_bytes, processing.deadline()),
-            };
-            let selected = drive_request_while(
-                self,
-                &request,
-                self.materialize_admission_in(&request),
-                &mut live,
-            )
-            .map_err(NodeAdmissionViewRefusal::from)?;
-            let validator = self
-                .production_quarantine_validator(
-                    &selected,
-                    receive_limits.pack.clone(),
-                    ParseLimits {
-                        tree_reference_bytes: self.object_format.digest_len(),
-                        ..ParseLimits::default()
-                    },
-                )
-                .map_err(ReceiveError::AuthoritativeRefusal)?
-                .with_receive_blob_ceiling()
-                .with_receive_staging(&staging);
-            let mut handoff =
-                ProductionReceiveQuarantineHandoff::new(validator, selected.basis().clone());
-            let completion = match quarantine.handoff(&mut handoff, &mut live) {
-                Err(ReceiveError::AuthoritativeRefusal(code)) => {
-                    // The verdict needs no further authority writes. Raw TCP
-                    // and SSH must not reserve writer capacity during delivery.
-                    drop(writer_permit);
+            let received = quarantine.request().clone();
+            let settled = Rounds {
+                node: self,
+                session: &session,
+                quarantine: &quarantine,
+                pack_limits: &receive_limits.pack,
+                staging: &staging,
+                input_bytes,
+                processing: &processing,
+                capacity,
+                maximum: AdmissionLimits::default().max_cas_replans,
+                outcome_open: &outcome_open,
+            }
+            .run(&mut live, still_authorized, admit);
+            // The canonical result is fixed, or there is none. Raw TCP and SSH
+            // must not reserve writer capacity or the received pack during
+            // delivery: a stalled receiver may delay only its own response.
+            drop(writer_permit);
+            drop(quarantine);
+            let outcome = match settled {
+                Ok(Settled::Decided(outcome)) => outcome,
+                Ok(Settled::Refused { error, interrupted }) => {
                     // A verdict on the received commands is reported to the
                     // client per ref; the refusal itself is still returned, so
-                    // the session counts as refused and nothing is admitted.
-                    verdict_reported = write_command_verdict(
-                        writer,
-                        &ready,
-                        code,
-                        &receive_limits,
-                        self.git_daemon_session_timeout,
-                    )?;
-                    return Err(ReceiveError::AuthoritativeRefusal(code).into());
-                }
-                completion => completion?,
-            };
-            let validated = handoff.into_validated_receive()?;
-            // Phase 2 capacity refinement AFTER quarantine computes exact
-            // staged-byte delta (`frankengit-epic-zy8q.38`).
-            let staged_delta_bytes = staging.staged_physical_bytes();
-            if let Some(guard) = capacity_guard.as_mut()
-                && let Err(err) = guard.refine_after_quarantine(staged_delta_bytes)
-            {
-                drop(writer_permit);
-                return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
-                    Self::map_capacity_error(err),
-                )));
-            }
-            admission_started = true;
-            let outcome = admit(&request, &session, &validated, Some(&staging), &mut live)?;
-            let any_committed = outcome.commands.iter().any(|c| {
-                matches!(
-                    c.terminal.outcome,
-                    fgit_types::DecisionOutcome::Committed { .. }
-                )
-            });
-            if any_committed {
-                if let Some(guard) = capacity_guard.take() {
-                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
-                        objects_bytes: staged_delta_bytes,
-                        ..Default::default()
+                    // the session counts as refused and nothing more is
+                    // admitted.
+                    if let ReceiveError::AuthoritativeRefusal(code) = &error {
+                        verdict_reported = write_command_verdict(
+                            writer,
+                            &received,
+                            *code,
+                            decided_statuses(interrupted.as_deref()),
+                            &receive_limits,
+                            self.git_daemon_session_timeout,
+                        )?;
+                    }
+                    return Err(match interrupted {
+                        Some(session) => NodeSmartHttpRefusal::ReceiveInterrupted(session),
+                        None => error.into(),
                     });
                 }
-            } else if let Some(guard) = capacity_guard.take() {
-                guard.release();
-            }
-            // Publication and outcome resolution are complete. A stalled
-            // receiver may delay its own response, never another writer.
-            drop(writer_permit);
+                Err(error) => {
+                    // Name an expired deadline even if no poll saw it expire.
+                    live();
+                    return Err(error);
+                }
+            };
             // A late deadline or socket failure cannot erase canonical knowledge.
             final_attempted = true;
             writer.restart_deadline(GitDaemonSessionDeadline::new(
@@ -643,7 +618,7 @@ impl OneNode {
                 GitDaemonSessionWorkScaling::FLAT,
             ));
             let delivered: Result<(), NodeSmartHttpRefusal> = (|| {
-                let packets = outcome.report_packets(&completion.request, &receive_limits)?;
+                let packets = outcome.report_packets(&received, &receive_limits)?;
                 let bytes = encode_packets(&packets, &receive_limits.wire)?;
                 writer
                     .write_all(&bytes)
@@ -677,7 +652,7 @@ impl OneNode {
                 .and_then(crate::receive_refusal::client_cause);
             if let Err(error) = fatal(
                 writer,
-                admission_started,
+                outcome_open.get(),
                 processing_expired.get(),
                 command_bound,
                 cause.as_deref(),
@@ -845,6 +820,7 @@ mod tests {
                     &mut writer,
                     &request,
                     RefusalCode::CancellationInProgress,
+                    Vec::new(),
                     &limits,
                     timeout
                 )
@@ -856,6 +832,7 @@ mod tests {
                     &mut writer,
                     &request,
                     RefusalCode::ObjectClosureIncomplete,
+                    Vec::new(),
                     &limits,
                     timeout
                 )

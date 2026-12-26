@@ -599,6 +599,7 @@ fn validated(
             .0
             .id(),
         validation_authority: equivalent.then_some(ReceiveValidationAuthority([42; 32])),
+        exact_basis: false,
         on_moved_basis: OnMovedBasis::Refuse,
     }
 }
@@ -1192,6 +1193,9 @@ fn an_equivalent_foreign_cas_replan_continues_own_chunks_in_the_same_attempt() {
 
 #[path = "receive_batch/large_session.rs"]
 mod large_session;
+
+#[path = "receive_batch/overtaken.rs"]
+mod overtaken;
 
 #[path = "receive_batch/request_closure.rs"]
 mod request_closure;

@@ -97,6 +97,7 @@ fn receive(
             &deadline(Duration::from_secs(30)),
             None,
             gate,
+            None,
             &WireLimits::default(),
             |_| Ok(route),
             |request, selected, validated, staging, live| {
@@ -173,6 +174,7 @@ fn corrupt_packs_are_refused_while_another_writer_holds_the_only_permit() {
             &deadline(Duration::from_secs(30)),
             None,
             Some(&gate),
+            None,
             &WireLimits::default(),
             |_| Ok(route),
             |_, _, _, _, _| panic!("structural corruption cannot reach admission"),

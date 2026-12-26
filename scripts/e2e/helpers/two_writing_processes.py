@@ -4,16 +4,22 @@
 Shapes, each in SHA-1 and SHA-256 and several rounds:
   two-servers           two `fg serve-http` on one store, each taking pushes
   server-and-commands   one `fg serve-http` taking pushes beside `fg branch create`
+                        and `fg tag create`
 
 Judge: stock SQLite's integrity check (Python's sqlite3) on a copy of the closed
-database, a mirror clone from a fresh server, and every acknowledged push and
-branch in that clone. fsqlite's own check is not enough: it does not compare the
+database, a mirror clone from a fresh server, and every acknowledged push, branch
+and tag in that clone. fsqlite's own check is not enough: it does not compare the
 keys of a leaf with those of its parent, which is where this damage shows.
+
+Every writer has refs of its own, so none is in another's way. A stored refusal
+for a stale head would mean that a writer was refused for having lost the race
+(frankengit-2i710); the same copy of the database shows those.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import importlib.util
 import json
 import shutil
@@ -35,8 +41,8 @@ _SPEC.loader.exec_module(base)
 
 SHAPES = ("two-servers", "server-and-commands")
 PARALLEL_RUNS = 4
-# What Git prints for a push whose refusal the server has stored as a decision.
-DECIDED_AGAINST = "(admission refused)"
+# RefusalCode::AuthorityReceiptStale, as a stored refusal ends with it.
+STALE_HEAD = "0x0106"
 
 
 def git(
@@ -58,25 +64,26 @@ def push_until(
         git(git_bin, home, clone, "commit", "-q", "-m", f"{branch} {number}")
         oid = git(git_bin, home, clone, "rev-parse", "HEAD").stdout.strip()
         done = git(git_bin, home, clone, "push", url, f"HEAD:refs/heads/{branch}", auth=True)
-        said.append((done.returncode == 0, oid, done.stderr.strip()[-300:]))
+        said.append((done.returncode, oid, done.stderr.strip()[-300:]))
 
 
-def create_branches_until(
+def create_refs_until(
     fg_bin: Path, store: Path, fmt: str, target: str, until: float, said: list
 ) -> None:
     number = 0
     while time.monotonic() < until:
         number += 1
-        ref = f"refs/heads/command-{number}"
+        noun, folder = ("branch", "heads") if number % 2 else ("tag", "tags")
+        ref = f"refs/{folder}/command-{number}"
         done = base.run_cmd(
             [
-                str(fg_bin), "branch", "create", str(store), base.TENANT_ID, base.REPO_ID,
+                str(fg_bin), noun, "create", str(store), base.TENANT_ID, base.REPO_ID,
                 "--trusted-local", "--principal", base.PRINCIPAL_ID,
                 "--idempotency-key", f"command-{number:08}",
                 "--ref", ref, "--target", target, "--object-format", fmt,
             ]
         )
-        said.append((done.returncode == 0, ref, (done.stderr + done.stdout).strip()[-300:]))
+        said.append((done.returncode, ref, (done.stderr + done.stdout).strip()[-300:]))
 
 
 def stock_integrity(store: Path, copy: Path) -> str:
@@ -91,6 +98,20 @@ def stock_integrity(store: Path, copy: Path) -> str:
     except sqlite3.Error as error:
         return f"stock SQLite refuses the file: {error}"
     return "; ".join(str(row[0]).replace("\n", " ") for row in rows)
+
+
+def stored_refusals(copy: Path) -> dict[str, int]:
+    """How often each refusal code is stored. An evidence record ends with its code."""
+    try:
+        connection = sqlite3.connect(copy / "authority.fsqlite")
+        rows = connection.execute(
+            "SELECT body_bytes FROM fgit_immutable_body"
+            " WHERE instr(body_key, CAST('refusal-evidence' AS BLOB))"
+        ).fetchall()
+        connection.close()
+    except sqlite3.Error as error:
+        return {f"stock SQLite refuses the file: {error}": 1}
+    return dict(collections.Counter(f"0x{body[-2:].hex()}" for (body,) in rows))
 
 
 def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict[str, Any]:
@@ -127,7 +148,7 @@ def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict
         if shape == "server-and-commands":
             writers.append(
                 threading.Thread(
-                    target=create_branches_until, args=(args.fg, store, fmt, tip, until, created)
+                    target=create_refs_until, args=(args.fg, store, fmt, tip, until, created)
                 )
             )
         for writer in writers:
@@ -139,6 +160,7 @@ def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict
             stopped.append(base.stop_server(process, stderr, root / f"stop-{i}"))
 
     integrity = stock_integrity(store, root / "stock-sqlite")
+    stored = stored_refusals(root / "stock-sqlite")
     process, stderr, url = base.start_server(
         args.fg, store, creds, root / "stop-end", root / "stderr-end.log"
     )
@@ -162,23 +184,31 @@ def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict
     # Unknown, not zero and not all of them, when the store refuses the clone.
     lost: int | None = None
     if clone.returncode == 0:
-        lost = sum(ok and oid not in commits for ok, oid, _ in pushes)
-        lost += sum(ok and ref not in refs for ok, ref, _ in created)
-    # Every writer must really have written, otherwise nothing was tested. A push
-    # that lost the race against the other server is refused, and that decision
-    # is a write as well. One server can lose every time (frankengit-2i710), so
-    # the receipt shows what each writer got through.
-    writers_said = [client for client in pushed if client] + ([created] if created else [])
+        lost = sum(code == 0 and oid not in commits for code, oid, _ in pushes)
+        lost += sum(code == 0 and ref not in refs for code, ref, _ in created)
+    # Every writer must have got something through: a server whose pushes are
+    # all refused is as useless as one that is down.
+    said_by = [(k % count, said) for k, said in enumerate(pushed) if said]
+    if created:
+        said_by.append(("command", created))
     per_writer = [
         {
-            "accepted": sum(ok for ok, *_ in said),
-            "decided_against": sum(
-                not ok and DECIDED_AGAINST in text for ok, _, text in said
-            ),
+            "through": through,
+            "accepted": sum(code == 0 for code, *_ in said),
+            "refused": sum(code != 0 for code, *_ in said),
         }
-        for said in writers_said
+        for through, said in said_by
     ]
-    refusals = [text for ok, _, text in pushes + created if not ok]
+    requests = [
+        {
+            "through": through,
+            "sent": what,
+            "exit_code": code,
+            "said": text if code else "",
+        }
+        for through, said in said_by
+        for code, what, text in said
+    ]
     actual = {
         "stock_integrity": integrity[:600],
         "clone_exit": clone.returncode,
@@ -186,8 +216,9 @@ def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict
         "fsck_exit": fsck,
         "acknowledged_but_missing": lost,
         "server_exits": sorted(set(stopped)),
-        "every_writer_wrote": len(per_writer) == len(writers)
-        and all(sum(writer.values()) > 0 for writer in per_writer),
+        "every_writer_got_through": len(per_writer) == len(writers)
+        and all(writer["accepted"] > 0 for writer in per_writer),
+        "refused_for_a_stale_head": stored.get(STALE_HEAD, 0),
     }
     expected = {
         "stock_integrity": "ok",
@@ -196,7 +227,8 @@ def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict
         "fsck_exit": 0,
         "acknowledged_but_missing": 0,
         "server_exits": [0],
-        "every_writer_wrote": True,
+        "every_writer_got_through": True,
+        "refused_for_a_stale_head": 0,
     }
     return {
         "step": f"{shape}-{fmt}-{number}",
@@ -207,8 +239,10 @@ def one_run(args: argparse.Namespace, shape: str, fmt: str, number: int) -> dict
         "expected": expected,
         "actual": actual,
         "per_writer": per_writer,
-        "accepted": sum(ok for ok, *_ in pushes + created),
-        "refused": len(refusals),
+        "requests": requests,
+        "stored_refusals": stored,
+        "accepted": sum(writer["accepted"] for writer in per_writer),
+        "refused": sum(writer["refused"] for writer in per_writer),
         "exit_code": 0 if actual == expected else 1,
         "elapsed_ms": round((time.monotonic() - begun) * 1000),
     }

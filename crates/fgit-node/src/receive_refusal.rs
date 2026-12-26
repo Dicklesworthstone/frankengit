@@ -24,8 +24,12 @@ use fgit_wire::WireError;
 use fgit_wire::receive::ReceiveError;
 use fgit_wire::smart_http::rpc::RpcError;
 
-use crate::smart_http::NodeSmartHttpRefusal;
+use crate::smart_http::{NodeSmartHttpRefusal, nothing_decided};
 use crate::{GitDaemonTransportRefusal, NodeGitDaemonServeRefusal, NodeReceiveTransportRefusal};
+
+/// Tells a Git client that other transactions won every round of its push.
+pub(crate) const OVERTAKEN: &str =
+    "this repository kept changing while the push was being checked; push again";
 
 /// Longest echoed client-supplied ref name, in bytes.
 const MAX_ECHOED_REF_BYTES: usize = 256;
@@ -49,6 +53,16 @@ pub fn client_cause(error: &NodeSmartHttpRefusal) -> Option<String> {
         NodeSmartHttpRefusal::RefWriteScopeDenied => {
             Some("push refused: credential does not permit writing every requested reference in this attempt; any prior outcome remains recoverable using the original key".to_owned())
         }
+        NodeSmartHttpRefusal::AuthorizationWithdrawn => Some(
+            "push refused: this credential no longer has the permission it had when the push arrived"
+                .to_owned(),
+        ),
+        // Another server on this store published first and no further check was
+        // possible. Nothing of the push is stored, so sending it again is safe
+        // (frankengit-2i710).
+        NodeSmartHttpRefusal::ReceiveInterrupted(session) if nothing_decided(session) => {
+            Some(OVERTAKEN.to_owned())
+        }
         // git:// and SSH find the pack's end with a bounded scan before the
         // receive machine sees it; its bound refusals are the same envelope.
         NodeSmartHttpRefusal::Serve(serve) => match serve.as_ref() {
@@ -67,13 +81,20 @@ pub fn client_cause(error: &NodeSmartHttpRefusal) -> Option<String> {
 /// well-formed request that a server bound or policy refuses, which a stock
 /// client can send and must be told about, while a 4xx/5xx body is discarded
 /// by the client. A node that could not durably store the verified objects
-/// is told the same way (frankengit-vp29). A request the grammar rejects keeps
+/// is told the same way (frankengit-vp29), and so is a push that other servers
+/// on the same store overtook in every check (frankengit-2i710). A request the
+/// grammar rejects keeps
 /// its 400 (no stock client sends one, and Bad Request is the honest status
 /// for it), and the
 /// transport-state causes keep their status, which clients act on: 401
 /// (credentials), 429 (quota) and 503 (a cell not taking receive work).
 pub fn request_cause(error: &NodeSmartHttpRefusal) -> Option<String> {
-    if matches!(error, NodeSmartHttpRefusal::RefWriteScopeDenied) {
+    if matches!(
+        error,
+        NodeSmartHttpRefusal::RefWriteScopeDenied
+            | NodeSmartHttpRefusal::AuthorizationWithdrawn
+            | NodeSmartHttpRefusal::ReceiveInterrupted(_)
+    ) {
         return client_cause(error);
     }
     let receive = match error {

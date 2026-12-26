@@ -130,6 +130,10 @@ fn read_error(error: NodeWorkspaceRefusal) -> ApiError {
     }
 }
 fn publication_error(error: NodeWorkspaceRefusal) -> ApiError {
+    if error.is_overtaken() {
+        // Nothing was decided, so the identical request may be sent again.
+        return ApiError::new(Status::Unavailable, "overtaken_retry_same_key");
+    }
     match error {
         NodeWorkspaceRefusal::WorkspacePublication(source) => admission_error(*source),
         NodeWorkspaceRefusal::RefUnavailable => ApiError::not_found(),
@@ -174,5 +178,13 @@ mod tests {
             !publication_error(NodeWorkspaceRefusal::Tag(TagRefusal::InvalidName)).outcome_unknown
         );
         assert!(!read_error(NodeWorkspaceRefusal::Cancelled { exhaustion: None }).outcome_unknown);
+        let overtaken = publication_error(NodeWorkspaceRefusal::WorkspacePublication(Box::new(
+            crate::NodeReceiveTransportRefusal::Admission(Box::new(
+                fgit_admission::AdmissionError::ValidationBasisMoved,
+            )),
+        )));
+        assert_eq!(overtaken.code, "overtaken_retry_same_key");
+        assert_eq!(overtaken.status, Status::Unavailable);
+        assert!(!overtaken.outcome_unknown);
     }
 }

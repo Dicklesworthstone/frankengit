@@ -23,8 +23,8 @@ use fgit_pack::{
     PackWriter,
 };
 use fgit_types::cell::{ReadMode, admits_read};
-use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
-use fgit_wire::receive::{ReceiveContext, ReceiveLimits, SignedPushProfile};
+use fgit_types::{GitHashAlgorithm, GitOid, RefName, RefusalCode, RepositoryAuthorityHeadId};
+use fgit_wire::receive::{ReceiveContext, ReceiveError, ReceiveLimits, SignedPushProfile};
 use fgit_wire::visibility::RefVisibility;
 use fgit_wire::{Capabilities, GitObjectFormat, Packet, encode_packets};
 use std::{cell::Cell, collections::BTreeSet};
@@ -65,6 +65,11 @@ impl OneNode {
     /// checks; a changed command under the same key still fails seal binding.
     /// Objects are staged only by production quarantine; ordinary admission is
     /// the sole publication path. Infrastructure failure never proves abort.
+    ///
+    /// A request that another transaction overtakes is checked again at the
+    /// newer head, visibility included, and never refused for having lost. If
+    /// every round is lost, nothing is decided and
+    /// [`NodeWorkspaceRefusal::is_overtaken`] tells the caller so.
     pub async fn admit_tag_durable_in(
         &self,
         request: &NodeRequestContext,
@@ -95,21 +100,27 @@ impl OneNode {
         let admission_error =
             |error| receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)));
         let (tx_id, _) = attempt.derive().map_err(|e| admission_error(e.into()))?;
-        if let OutcomeLookup::Decided(terminal) = self
-            .resolve_outcome_checkpointed_in(request, tx_id)
-            .await
-            .map_err(|e| admission_error(e.into()))?
-        {
+        let decided = async || -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+            let OutcomeLookup::Decided(terminal) = self
+                .resolve_outcome_checkpointed_in(request, tx_id)
+                .await
+                .map_err(|e| admission_error(e.into()))?
+            else {
+                return Ok(None);
+            };
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|e| admission_error(e.into()))?;
-            return Ok(AdmissionResult {
+            Ok(Some(AdmissionResult {
                 session: SessionMapping {
                     atomic: true,
                     tx_ids: vec![tx_id],
                 },
                 commands: vec![CommandOutcome { tx_id, terminal }],
-            });
+            }))
+        };
+        if let Some(result) = decided().await? {
+            return Ok(result);
         }
         self.receive_publication_admitted().map_err(receive_error)?;
         let selected = self
@@ -197,7 +208,10 @@ impl OneNode {
             SignedPushProfile::Refuse,
         )
         .map_err(receive_error)?;
-        self.receive_loopback_pack_durable_in(
+        #[cfg(test)]
+        crate::tests::rival_publication::publish_before_checks(self).await;
+        let mut hidden = false;
+        let outcome = Box::pin(self.receive_rechecked_loopback_pack_durable_in(
             request,
             session,
             &selected,
@@ -206,9 +220,36 @@ impl OneNode {
             parse_limits,
             limits,
             &mut live,
-        )
+            |newer| {
+                hidden = newer
+                    .snapshot()
+                    .hidden_refs
+                    .hides(command.reference().as_bytes());
+                if hidden {
+                    return Err(NodeReceiveTransportRefusal::from(
+                        ReceiveError::AuthoritativeRefusal(RefusalCode::HiddenRefUnauthorized),
+                    ));
+                }
+                Ok(())
+            },
+        ))
         .await
-        .map_err(receive_error)
+        .map_err(receive_error);
+        let Err(error) = outcome else {
+            return outcome;
+        };
+        // The same request, sent twice, may have been decided during these
+        // checks. That decision is the answer, not what the checks found since.
+        if workspace_request_live(request)
+            && let Ok(Some(result)) = decided().await
+        {
+            return Ok(result);
+        }
+        Err(if hidden {
+            NodeWorkspaceRefusal::RefUnavailable
+        } else {
+            error
+        })
     }
 
     /// Read and recursively peel one visible current tag at an exact snapshot.

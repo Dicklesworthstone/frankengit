@@ -96,7 +96,7 @@ the parsed request, structural receipt and checked entries; it grants no ref,
 object-visibility or policy authority.
 
 After the wait, the node materializes a fresh authenticated head and passes the
-quarantine once to the ordinary native validator. Cancellation during the wait
+quarantine to the ordinary native validator. Cancellation during the wait
 is checked again before the handoff. The gate checks the work clock under the
 lock even when a slot is free, including after speculative placement. A stopped
 request leaves the slot available, wakes another waiter and returns the
@@ -121,6 +121,35 @@ when another push is already in flight or waiting; a lone push behind nobody is
 never refused for load. Any load or capacity refusal returns HTTP `429 Too Many
 Requests` with `Retry-After` and a plain-text body stating that the server is
 busy, that the push changed nothing, and when to retry.
+
+## When another writer publishes first
+
+Every check of a push holds at one repository head. If another transaction is
+published before the push, by a second server on the same store or by an `fg`
+command, the push is checked again at the newer head with the same bytes and the
+same transaction identity (section 5.2 of the
+[normative contracts](NORMATIVE_PROTOCOL_CONTRACTS.md)). The client sends
+nothing twice. Losing that race is never a reason to refuse; a refusal names what
+the newer head really forbids, for example a branch that has moved.
+
+- A non-atomic push keeps the commands that are already decided. Only the others
+  are checked again.
+- From the second check on, the credential is asked again too. If the token, the
+  key or its permission is gone or has changed, nothing more is decided and the
+  client reads that the credential no longer has the permission it had when the
+  push arrived. A push that no other writer overtakes keeps the grant that it was
+  given when it arrived.
+- If the other writer changed something that the check does not use, such as an
+  issue or a token, the credential is asked again but the check of the pack is
+  kept.
+- There are at most 16 checks (`AdmissionLimits::max_cas_replans`), within the
+  time limit of the push. If other writers win all of them, the client reads
+  `this repository kept changing while the push was being checked; push again`.
+  No decision is stored for the commands that are still open.
+
+SSH pushes, `git://` pushes to an operator-named principal and the tag commands
+follow the same rule. `git://` has no credential to ask again; tag commands check
+the visibility of the tag again, but not the credential.
 
 ## Large-RPC probe bodies
 

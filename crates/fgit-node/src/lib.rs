@@ -9303,8 +9303,16 @@ fn receive_rejection_message(
     refusal: &NodeReceiveTransportRefusal,
     max_status_message_bytes: usize,
 ) -> Vec<u8> {
-    let mut message: Vec<u8> = refusal
-        .to_string()
+    let text = match refusal {
+        // A Git client chooses no key; the same push is the same request.
+        NodeReceiveTransportRefusal::Admission(error)
+            if matches!(**error, AdmissionError::ValidationBasisMoved) =>
+        {
+            receive_refusal::OVERTAKEN.to_owned()
+        }
+        other => other.to_string(),
+    };
+    let mut message: Vec<u8> = text
         .into_bytes()
         .into_iter()
         .map(|byte| {
@@ -13808,7 +13816,12 @@ impl OneNode {
     /// The caller supplies the already authenticated materialization selected
     /// for this request; this method verifies that materialization against the
     /// node before the synchronous quarantine handoff can read its selected
-    /// external-base closure.  Authentication is checked before retaining or
+    /// external-base closure.  If another transaction is published before this
+    /// one, the same retained request is validated again at the newer head, at
+    /// most [`AdmissionLimits::max_cas_replans`] times altogether, and is never
+    /// refused for having lost that race.  When every round is lost the answer
+    /// is [`AdmissionError::ValidationBasisMoved`] and the same request can be
+    /// sent again.  Authentication is checked before retaining or
     /// parsing untrusted receive bytes.  The synchronous half owns every
     /// structural, cancellation, and validation refusal as [`ReceiveError`];
     /// this async transport maps that vocabulary losslessly into
@@ -13831,6 +13844,39 @@ impl OneNode {
     ) -> Result<AdmissionResult, NodeReceiveTransportRefusal>
     where
         Cancellation: ReceiveCancellation,
+    {
+        Box::pin(self.receive_rechecked_loopback_pack_durable_in(
+            request,
+            session,
+            materialized,
+            receive_context,
+            input,
+            parse_limits,
+            admission_limits,
+            cancellation,
+            |_| Ok(()),
+        ))
+        .await
+    }
+
+    /// [`Self::receive_loopback_pack_durable_in`] for a caller that checked
+    /// more than the pack against `materialized`: `recheck` repeats that at
+    /// every newer head before the request is validated there.
+    pub(crate) async fn receive_rechecked_loopback_pack_durable_in<Cancellation, Recheck>(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        materialized: &MaterializedAdmission,
+        receive_context: fgit_wire::receive::ReceiveContext,
+        input: &[u8],
+        parse_limits: fgit_git_object::ParseLimits,
+        admission_limits: AdmissionLimits,
+        cancellation: &mut Cancellation,
+        mut recheck: Recheck,
+    ) -> Result<AdmissionResult, NodeReceiveTransportRefusal>
+    where
+        Cancellation: ReceiveCancellation,
+        Recheck: FnMut(&MaterializedAdmission) -> Result<(), NodeReceiveTransportRefusal>,
     {
         let Some(authenticated) = session.authenticated_session() else {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
@@ -13884,13 +13930,23 @@ impl OneNode {
         // publishes them only when it stages a commit. Every other exit drops
         // `staging`, which removes them (frankengit-tz5z).
         let staging = receive_staging::ReceiveStaging::default();
-        let validator = self
-            .production_quarantine_validator(materialized, pack_limits, parse_limits)
+        let validator_at = |selected: &MaterializedAdmission| {
+            self.production_quarantine_validator(
+                selected,
+                pack_limits.clone(),
+                parse_limits.clone(),
+            )
+            .map(|validator| {
+                validator
+                    .with_receive_blob_ceiling()
+                    .with_receive_staging(&staging)
+            })
             .map_err(|code| {
                 NodeReceiveTransportRefusal::from(ReceiveError::AuthoritativeRefusal(code))
-            })?
-            .with_receive_blob_ceiling()
-            .with_receive_staging(&staging);
+            })
+        };
+        let mut basis = materialized.basis().clone();
+        let mut validator = validator_at(materialized)?;
         let wire_limits = receive_context.limits.wire.clone();
         let mut receive = ReceivePack::new(receive_context)
             .map_err(NodeReceiveTransportRefusal::from)?
@@ -13899,46 +13955,83 @@ impl OneNode {
             cancellation.checkpoint()
         })
         .map_err(NodeReceiveTransportRefusal::from)?;
-        let mut handoff =
-            ProductionReceiveQuarantineHandoff::new(validator, materialized.basis().clone());
-        receive
-            .finish_with_handoff(&mut handoff, cancellation)
-            .map_err(NodeReceiveTransportRefusal::from)?;
-        let validated = handoff
-            .into_validated_receive()
+        let quarantine = receive
+            .into_quarantine(cancellation)
             .map_err(NodeReceiveTransportRefusal::from)?;
 
-        // Phase 2 capacity refinement AFTER quarantine computes the exact
-        // physical stored-byte delta (`frankengit-epic-zy8q.38`). Refuses
-        // before any staged object is linked or published.
-        let staged_delta_bytes = staging.staged_physical_bytes();
-        if let Some(guard) = capacity_guard.as_mut() {
-            guard
-                .refine_after_quarantine(staged_delta_bytes)
-                .map_err(Self::map_capacity_error)?;
-        }
+        // Section 5.2 of the normative contract: a request that lost the race
+        // for the head is validated again at the newer one, and never refused
+        // for having lost (frankengit-2i710).
+        let mut rounds = 1..admission_limits.max_cas_replans;
+        let mut staged_delta_bytes = None;
+        let outcome = loop {
+            let mut handoff = ProductionReceiveQuarantineHandoff::new(validator, basis);
+            quarantine
+                .offer(&mut handoff, cancellation)
+                .map_err(NodeReceiveTransportRefusal::from)?;
+            let validated = handoff
+                .into_validated_receive()
+                .map_err(NodeReceiveTransportRefusal::from)?
+                .returning_a_moved_basis();
 
-        // PUBLICATION GATE. Quarantine and validation have both completed, so
-        // the work is staged and intact; what a staging-only cell may not do is
-        // make it canonical. Refusing HERE rather than at intake is the whole
-        // point of §22.6's middle response — the pack is not rejected, it is
-        // held — and §5.4's staged/visible split is what keeps "held" from
-        // silently becoming "published". The staged objects are never linked:
-        // dropping `staging` removes them, and the sender re-offers the push
-        // once the cell serves (frankengit-tz5z).
-        let state = self.cell_state();
-        if state == CellState::StagingOnly {
-            return Err(NodeReceiveTransportRefusal::StagedWithoutPublication { state });
-        }
+            // Phase 2 capacity refinement AFTER quarantine computes the exact
+            // physical stored-byte delta (`frankengit-epic-zy8q.38`). Refuses
+            // before any staged object is linked or published. A later round
+            // finds the objects of an earlier one and stages only new ones.
+            let staged = staging.staged_physical_bytes();
+            if staged_delta_bytes.is_none_or(|counted| staged > counted) {
+                if let Some(guard) = capacity_guard.as_mut() {
+                    guard
+                        .refine_after_quarantine(staged)
+                        .map_err(Self::map_capacity_error)?;
+                }
+                staged_delta_bytes = Some(staged);
+            }
 
-        let outcome = Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
-            request,
-            session,
-            &validated,
-            admission_limits,
-            Some(&staging),
-        ))
-        .await?;
+            // PUBLICATION GATE. Quarantine and validation have both completed,
+            // so the work is staged and intact; what a staging-only cell may
+            // not do is make it canonical. Refusing HERE rather than at intake
+            // is the whole point of §22.6's middle response — the pack is not
+            // rejected, it is held — and §5.4's staged/visible split is what
+            // keeps "held" from silently becoming "published". The staged
+            // objects are never linked: dropping `staging` removes them, and
+            // the sender re-offers the push once the cell serves
+            // (frankengit-tz5z).
+            let state = self.cell_state();
+            if state == CellState::StagingOnly {
+                return Err(NodeReceiveTransportRefusal::StagedWithoutPublication { state });
+            }
+
+            #[cfg(test)]
+            tests::rival_publication::publish_next(self).await;
+            let overtaken = match Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
+                request,
+                session,
+                &validated,
+                admission_limits,
+                Some(&staging),
+            ))
+            .await
+            {
+                Err(NodeReceiveTransportRefusal::Admission(error))
+                    if matches!(*error, AdmissionError::ValidationBasisMoved) =>
+                {
+                    NodeReceiveTransportRefusal::Admission(error)
+                }
+                settled => break settled?,
+            };
+            if rounds.next().is_none() {
+                return Err(overtaken);
+            }
+            // Without the newer head the last answer stands: this request was
+            // overtaken, and sending it again is safe.
+            let Ok(selected) = self.materialize_admission_in(request).await else {
+                return Err(overtaken);
+            };
+            recheck(&selected)?;
+            basis = selected.basis().clone();
+            validator = validator_at(&selected)?;
+        };
         let any_committed = outcome.commands.iter().any(|c| {
             matches!(
                 c.terminal.outcome,
@@ -13948,7 +14041,7 @@ impl OneNode {
         if any_committed {
             if let Some(guard) = capacity_guard.take() {
                 let _ = guard.commit(capacity_quota::StoredBytesBreakdown {
-                    objects_bytes: staged_delta_bytes,
+                    objects_bytes: staged_delta_bytes.unwrap_or(0),
                     ..Default::default()
                 });
             }

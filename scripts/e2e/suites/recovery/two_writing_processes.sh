@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Live dual-hash E2E suite for frankengit-fmpze: two processes that write to one
-# store at the same time must not damage the authority database.
+# store at the same time must not damage the authority database, and none of them
+# may be refused for having lost the race for the head (frankengit-2i710).
 #   - Two `fg serve-http` processes on one store, both taking pushes.
-#   - One `fg serve-http` taking pushes beside `fg branch create` commands.
+#   - One `fg serve-http` taking pushes beside `fg branch create` and
+#     `fg tag create` commands.
 #   - Stock SQLite's integrity check on a copy of the closed database, a strict
-#     fsck of a fresh mirror clone, and every acknowledged push and branch in it.
+#     fsck of a fresh mirror clone, and every acknowledged push, branch and tag
+#     in it.
+#   - Every writer gets something through, and the database holds no refusal for
+#     a stale head. The receipts list every push and command with its exit code.
 # FG_WRITERS_ROUNDS (default 3) repeats every shape in both object formats. The
 # build before the writers' lock (5aabcaebd) damaged all 12 stores of one run.
 set -euo pipefail
@@ -63,7 +68,7 @@ fi
 
 fge_phase assert
 fge_assert_exit WRITERS-003 0 "$DRIVER_RC" \
-  'stock SQLite accepts every store, every acknowledged push and branch is served, and each writer wrote'
+  'stock SQLite accepts every store, everything acknowledged is served, every writer gets through, and no refusal for a stale head is stored'
 fge_assert_file WRITERS-004 "$SUMMARY_JSON" 'two_writing_processes_summary.json artifact emitted'
 fge_assert_file WRITERS-005 "$NDJSON_LOG" 'two_writing_processes_receipts.ndjson artifact emitted'
 

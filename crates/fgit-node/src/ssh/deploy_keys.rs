@@ -85,7 +85,9 @@ impl Error for FileDeployKeyRefusal {
 /// table. Atomically replacing the file changes subsequent commands, including
 /// a connection that authenticated its SSH signature before the replacement.
 /// A command that already received a grant keeps its principal and scopes for
-/// its bounded lifetime. An invalid or missing replacement grants nothing.
+/// its bounded lifetime. A push that must be checked again because another
+/// writer moved the repository asks this table again and continues only with an
+/// equal grant. An invalid or missing replacement grants nothing.
 ///
 /// The configured path is operator-owned. Final-component symlinks, special
 /// files and nonprivate Unix modes are refused; this is not a containment API

@@ -221,6 +221,11 @@ preserves retry identity when the principal stays unchanged. Another principal
 using the same textual key observes its own namespace only. See
 [HTTP_OUTCOME_API.md](HTTP_OUTCOME_API.md).
 
+A command that other transactions overtake is checked again at the newer head and
+not refused for it. If they win every check, the answer is HTTP 503
+`overtaken_retry_same_key` with `outcome_unknown: false`: nothing was decided, and
+the identical command may be sent again under its original key.
+
 Some native quarantine, object or infrastructure failures are conservatively
 reported as HTTP 503 `outcome_unknown` on mutation entry. Do not interpret that
 as an authenticated refusal or assume that blindly retrying invalid input will

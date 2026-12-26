@@ -115,7 +115,8 @@ fn serve(
     node.serve_ssh_receive_pack(
         input,
         output,
-        grant,
+        grant.as_ref(),
+        &mut || panic!("nothing overtakes this push"),
         b"",
         &crate::WriterGate::new(1),
         &PushQuota::default(),
