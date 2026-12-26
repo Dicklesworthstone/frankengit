@@ -434,7 +434,29 @@ def unresolved_member_blocks_group(campaign, fmt):
     fixture.transition(1, "close")
     fixture.transition(2, "open")
     before = fixture.authority()
-    refused_start(fixture, "unresolved-closed-member", maximum=2)
+    # The unknown result holds up the whole collection, but not the Git server
+    # beside it (frankengit-tynhx).
+    with CollectionServer(fixture, "unresolved-closed-member", maximum=2) as server:
+        server.ready()
+        server.wait(lambda _: b"The workflow service was interrupted" in server.diagnostic.read_bytes())
+        status, discovery = server.request("GET", "/info/refs?service=git-upload-pack")
+        assert status == 200 and fixture.tips[2].encode() in discovery, (status, discovery)
+        # The service tries again after 0.1 and 0.2 seconds. No attempt may
+        # start the script of the healthy member either.
+        server.idle()
+        # A requested stop beside an unresolved event drains both parts, but
+        # does not report success.
+        server.stop_file.write_text("operator requested HTTP and workflow drain\n")
+        assert server.child.wait(timeout=30) == 1, (server.rows(), server.diagnostic.read_bytes())
+        drained = {row["type"]: row for row in server.rows() if row["type"].endswith("_drained")}
+        assert set(drained) == {"workflow_service_drained", "smart_http_drained"}, server.rows()
+        workflow = drained["workflow_service_drained"]
+        assert workflow["node_closed"] and workflow["service_failed"], workflow
+        assert workflow["requires_reconciliation"] and not workflow["execution_retried"], workflow
+        assert workflow["dispatched"] == workflow["checks_committed"] == 0, workflow
+        said = server.diagnostic.read_text(encoding="utf-8")
+        assert said.count("The workflow service was interrupted") == 1, said
+        assert "watch check-source checksum mismatch" in said and "fg workflow events settle" in said, said
     assert fixture.authority() == before and fixture.counts() == {1: 1}
     assert len(event_directories(fixture)) == 1
     assert proof.read_bytes() == original[:-1] and not (entry / "settled").exists()

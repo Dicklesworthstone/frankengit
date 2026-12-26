@@ -646,8 +646,9 @@ impl WorkflowWatchReceipt {
     }
 
     /// Add what another run of the same service observed. Counts and finished
-    /// results add up. Open responsibility is taken from that run only if it
-    /// completed a pass; a run that saw less cannot clear it.
+    /// results add up. Open responsibility and an earlier failure are cleared
+    /// only by a run that completed a pass. A run that the operator stopped
+    /// before that saw less and clears nothing.
     const fn follow(&mut self, run: &Self, complete: bool) {
         self.polls = self.polls.saturating_add(run.polls);
         self.dispatched = self.dispatched.saturating_add(run.dispatched);
@@ -673,7 +674,7 @@ impl WorkflowWatchReceipt {
         let kept = if complete {
             WorkflowWatchFlags::NON_GREEN | WorkflowWatchFlags::INTERRUPTED
         } else {
-            !(WorkflowWatchFlags::NODE_CLOSED | WorkflowWatchFlags::SERVICE_FAILED)
+            !WorkflowWatchFlags::NODE_CLOSED
         };
         if complete || run.pending_execution > self.pending_execution {
             self.pending_execution = run.pending_execution;

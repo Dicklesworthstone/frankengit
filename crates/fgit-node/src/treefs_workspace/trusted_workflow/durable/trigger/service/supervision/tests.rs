@@ -111,6 +111,30 @@ fn a_stop_reports_an_event_that_is_still_unresolved() {
     watch.finish();
 }
 
+/// The server ends with an error for as long as no pass has succeeded again. The
+/// moment of the stop must not decide it: a stop can meet the pause between two
+/// attempts or an attempt.
+#[test]
+fn a_stop_during_a_retry_still_reports_the_failure() {
+    let watch = Watch::finished(GitHashAlgorithm::Sha1);
+    let scope = super::super::reporting::scope(&watch.node, &watch.reference, b"ci");
+    let folder = watch
+        .parent
+        .join(format!("watch-{}", super::super::hex(&scope)));
+    let events = Owner::open(&folder).unwrap();
+    for wait in [0, 7, 21, 34, 55] {
+        let service = Service::start(&watch, selection(&watch, GitHashAlgorithm::Sha1));
+        service.ready.recv().unwrap();
+        service.until("one attempt", |status| status.interruptions() > 0);
+        std::thread::sleep(Duration::from_millis(wait));
+        let receipt = service.stop().unwrap();
+        assert!(receipt.service_failed(), "after {wait} ms: {receipt:?}");
+        assert!(receipt.node_closed(), "after {wait} ms: {receipt:?}");
+    }
+    drop(events);
+    watch.finish();
+}
+
 #[test]
 fn a_busy_event_lock_passes_and_a_second_service_is_refused() {
     let format = GitHashAlgorithm::Sha1;
@@ -218,12 +242,13 @@ fn an_unfinished_run_cannot_clear_what_an_earlier_run_left_open() {
     assert_eq!(unfinished.checks_committed, u64::MAX);
     assert_eq!(unfinished.pending_execution, 2);
     assert!(unfinished.requires_reconciliation() && unfinished.publication_pending());
-    assert!(unfinished.node_closed() && !unfinished.service_failed());
+    assert!(unfinished.node_closed() && unfinished.service_failed());
 
     let mut complete = earlier;
     complete.follow(&later, true);
     assert_eq!(complete.pending_execution, 1);
     assert!(!complete.requires_reconciliation() && !complete.publication_pending());
+    assert!(!complete.service_failed());
     // A result that was not green stays visible until the service ends.
     assert!(complete.non_green() && complete.node_closed());
 }
