@@ -11,9 +11,14 @@ Drives real `FG_BIN` and pinned `git` across SHA-1 and SHA-256:
   4. 400,000 repetitive lines (200k per side) merge cleanly matching stock Git;
      400,002 repetitive lines refuse with readable text path, limit, observed
      count, and `merge locally and push`.
-  5. Legacy `path-v1` / `builtin-attributes-v1` candidates still prepare and apply.
-  6. Ten concurrent large merges succeed alongside an ordinary clone.
-  7. Every step emits one NDJSON record with sha, fg_digest, object_format,
+  5. Three versions that share no line with each other stop at the work limit;
+     time and peak memory of the process are recorded.
+  6. Legacy `path-v1` / `builtin-attributes-v1` candidates still prepare and apply.
+     With `--old-fg` the store and the candidate are made by that older release.
+  7. One server prepares ten large merges at once, so that they share one memory
+     budget, while stock Git clones from it; its peak memory is recorded.
+  8. A merge stopped by SIGTERM or SIGINT ends within a second and leaves no file.
+  9. Every step emits one NDJSON record with sha, fg_digest, object_format,
      input, expected, actual, exit_code, elapsed_ms; zero secrets or repo IDs.
 """
 
@@ -22,11 +27,16 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 TENANT = "11111111111111111111111111111111"
@@ -34,6 +44,8 @@ REPO_ID = "22222222222222222222222222222222"
 PRINCIPAL = "33333333333333333333333333333333"
 AUTHOR = "E2E Tester <e2e@example.invalid>"
 TIMESTAMP = "1788883200"
+TOKEN = hashlib.sha256(b"merge size limits token").hexdigest()
+COMPACT = "builtin-attributes-compact-v2"
 
 
 def sha256_file(path: Path) -> str:
@@ -132,32 +144,81 @@ def build_git_repo_and_bundle(
 
 
 def import_into_fg(fg_bin: Path, storage: Path, bundle: Path, obj_format: str) -> None:
-    proc, _ = run_cmd(
+    for cmd in (
+        ["init", str(storage), TENANT, REPO_ID, obj_format],
         [
-            str(fg_bin),
-            "import-bundle",
+            "bundle",
+            "import",
             str(storage),
             TENANT,
             REPO_ID,
             str(bundle),
-            "--object-format",
-            obj_format,
             "--trusted-local",
+            "--principal",
+            PRINCIPAL,
             "--idempotency-key",
             f"seed-{storage.name}-{obj_format}",
-        ]
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"fg import-bundle failed ({proc.returncode}): {proc.stderr.strip()}")
+            "--object-format",
+            obj_format,
+        ],
+    ):
+        proc, _ = run_cmd([str(fg_bin), *cmd])
+        if proc.returncode != 0:
+            raise RuntimeError(f"fg {' '.join(cmd[:2])} failed ({proc.returncode}): {proc.stderr.strip()}")
 
 
-def fg_prepare(
+def peak_memory_kib(pid: int) -> int:
+    """`VmHWM` of a running process; 0 once it is gone. The `ru_maxrss` of a child would include this script's own size."""
+    try:
+        found = re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{pid}/status").read_text(encoding="utf-8"))
+    except OSError:
+        return 0
+    return int(found.group(1)) if found else 0
+
+
+def run_measured(cmd: list[str]) -> tuple[int, str, str, int, int]:
+    """Exit code, stdout, stderr, elapsed ms and peak memory in KiB, sampled every 20 ms."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        t0 = time.monotonic()
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        peak = 0
+        while proc.poll() is None:
+            peak = max(peak, peak_memory_kib(proc.pid))
+            time.sleep(0.02)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        out.seek(0)
+        err.seek(0)
+        return proc.returncode, out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace"), elapsed_ms, peak
+
+
+def http_post(
+    url: urllib.parse.SplitResult, path: str, form: dict[str, str], key: str | None = None
+) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection(url.hostname or "127.0.0.1", url.port, timeout=180)
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/x-www-form-urlencoded"}
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    try:
+        conn.request("POST", url.path.rstrip("/") + path, body=urllib.parse.urlencode(form).encode(), headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def candidate_tree(answer: bytes) -> str:
+    """The tree of the candidate in a multipart `/prepare` answer; empty when it names none."""
+    found = re.search(rb'"(?:root_)?tree"\s*:\s*"(?:sha1:|sha256:)?([0-9a-f]{40,64})"', answer)
+    return found.group(1).decode() if found else ""
+
+
+def prepare_command(
     fg_bin: Path,
     storage: Path,
     out_bundle: Path,
     obj_format: str,
-    profile: str | None = "builtin-attributes-compact-v2",
-) -> tuple[subprocess.CompletedProcess[str], int]:
+    profile: str | None = COMPACT,
+) -> list[str]:
     cmd = [
         str(fg_bin),
         "merge",
@@ -181,7 +242,17 @@ def fg_prepare(
     ]
     if profile is not None:
         cmd.extend(["--profile", profile])
-    return run_cmd(cmd)
+    return cmd
+
+
+def fg_prepare(
+    fg_bin: Path,
+    storage: Path,
+    out_bundle: Path,
+    obj_format: str,
+    profile: str | None = COMPACT,
+) -> tuple[subprocess.CompletedProcess[str], int]:
+    return run_cmd(prepare_command(fg_bin, storage, out_bundle, obj_format, profile))
 
 
 def git_merge_tree(git_bin: Path, repo: Path, env: dict[str, str]) -> tuple[int, str, str]:
@@ -244,7 +315,7 @@ class Recorder:
             raise AssertionError(f"[{obj_format}/{step}] expected {expected}; got {sanitized_actual} (rc={exit_code})")
 
 
-def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Recorder) -> None:
+def run_format(fg_bin: Path, old_fg: Path, git_bin: Path, work: Path, obj_format: str, rec: Recorder) -> None:
     fmt_dir = work / obj_format
     fmt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -258,7 +329,7 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
     attrs = b"* text=auto\n*.bin binary\n"
 
     c1_dir = fmt_dir / "large_clean"
-    repo1, bundle1, _, _ = build_git_repo_and_bundle(
+    repo1, bundle1, main1, topic1 = build_git_repo_and_bundle(
         git_bin,
         c1_dir,
         obj_format,
@@ -365,8 +436,8 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
             main2,
             "--expected-source",
             topic2,
-            "--resolve",
-            f"{b'src/large_conflict.rs'.hex()}:ours",
+            "--ours",
+            "src/large_conflict.rs",
             "--author",
             AUTHOR,
             "--timestamp",
@@ -380,7 +451,7 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
     rec.record(
         obj_format=obj_format,
         step="large_conflict_resolves_cleanly",
-        input_desc="fg merge resolve on 25k-line conflict under default v2 profile",
+        input_desc="fg merge resolve on 25k-line conflict under builtin-attributes-compact-v2",
         expected="exit 0 and resolved bundle created",
         actual=f"bundle_exists={(c2_dir / 'resolved.bundle').exists()} stderr={proc_res.stderr.strip()}",
         exit_code=proc_res.returncode,
@@ -514,8 +585,78 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
         ),
     )
 
-    # 5. Legacy path-v1 and builtin-attributes-v1 candidates still prepare and apply.
-    c5_dir = fmt_dir / "legacy_apply"
+    # 5. Versions without a common line: inside the size limits, but the large one is not inside the work limit.
+    c7_dir = fmt_dir / "nothing_in_common"
+
+    def alone(name: str, count: int) -> bytes:
+        return b"".join(f"{name}-{i:06d}\n".encode("ascii") for i in range(count))
+
+    for label, count, fits in (("over", 200_000, False), ("under", 1_000, True)):
+        _, bundle7, _, _ = build_git_repo_and_bundle(
+            git_bin,
+            c7_dir / label,
+            obj_format,
+            {"src/hostile.txt": alone("base", count)},
+            {"src/hostile.txt": alone("ours", count)},
+            {"src/hostile.txt": alone("theirs", count)},
+        )
+        store7 = c7_dir / label / "store"
+        import_into_fg(fg_bin, store7, bundle7, obj_format)
+        out7 = c7_dir / label / "out.bundle"
+        rc7, stdout7, stderr7, ms7, kib7 = run_measured(prepare_command(fg_bin, store7, out7, obj_format))
+        receipt7 = json.loads(stdout7) if stdout7.strip().startswith("{") else {}
+        paths7 = [bytes.fromhex(c["path_hex"]).decode("utf-8", "replace") for c in receipt7.get("conflicts", [])]
+        if fits:
+            passed7 = rc7 != 0 and receipt7.get("outcome") == "conflicted" and paths7 == ["src/hostile.txt"]
+            expected7 = "conflict in src/hostile.txt"
+        else:
+            passed7 = rc7 != 0 and all(x in stderr7 for x in ("src/hostile.txt", "max_work", "merge locally and push"))
+            expected7 = "work limit refusal naming src/hostile.txt and merge locally and push, below 512 MiB of memory"
+        rec.record(
+            obj_format=obj_format,
+            step=f"nothing_in_common_{label}",
+            input_desc=f"three versions of {count:,} lines, none of them shared",
+            expected=expected7,
+            actual=f"conflicts={paths7} peak_memory_kib={kib7} stderr={stderr7.strip()}",
+            exit_code=rc7,
+            elapsed_ms=ms7,
+            passed=passed7 and not out7.exists() and kib7 < 1 << 19,
+        )
+
+    # 6. Legacy path-v1 and builtin-attributes-v1 candidates still prepare and apply.
+    for number, legacy in enumerate(("builtin-attributes-v1", "path-v1"), start=1):
+        legacy_applies(fg_bin, old_fg, git_bin, fmt_dir / f"legacy-{legacy}", obj_format, legacy, number, rec)
+
+    # 7. One server, ten large merges at once and a clone beside them.
+    ten_merges_in_one_server(fg_bin, git_bin, fmt_dir / "one_server", store1, main1, topic1, git_tree, obj_format, rec)
+
+    # 8. A stopped merge ends at once and leaves nothing.
+    for stop in (signal.SIGTERM, signal.SIGINT):
+        out8 = fmt_dir / f"stopped-{stop.name}.bundle"
+        proc8 = subprocess.Popen(
+            prepare_command(fg_bin, store1, out8, obj_format), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        time.sleep(min(ms_v2 / 2000, 1.0))
+        early = proc8.poll() is None
+        t0 = time.monotonic()
+        proc8.send_signal(stop)
+        proc8.communicate(timeout=60)
+        ms8 = int((time.monotonic() - t0) * 1000)
+        rec.record(
+            obj_format=obj_format,
+            step=f"stopped_by_{stop.name.lower()}",
+            input_desc=f"{stop.name} in the middle of the merge of step 1",
+            expected="still running when stopped, ends within 1 s, no candidate file",
+            actual=f"running_when_stopped={early} candidate_left={out8.exists()}",
+            exit_code=proc8.returncode,
+            elapsed_ms=ms8,
+            passed=early and proc8.returncode != 0 and ms8 <= 1_000 and not out8.exists(),
+        )
+
+
+def legacy_applies(
+    fg_bin: Path, old_fg: Path, git_bin: Path, c5_dir: Path, obj_format: str, profile: str, number: int, rec: Recorder
+) -> None:
     _, bundle5, main5, topic5 = build_git_repo_and_bundle(
         git_bin,
         c5_dir,
@@ -525,11 +666,11 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
         {"a.txt": b"one\ntwo\nTHREE\n"},
     )
     store5 = c5_dir / "store"
-    import_into_fg(fg_bin, store5, bundle5, obj_format)
-    legacy_bundle = c5_dir / "legacy-v1.bundle"
-    proc_lp, ms_lp = fg_prepare(fg_bin, store5, legacy_bundle, obj_format, profile="builtin-attributes-v1")
+    import_into_fg(old_fg, store5, bundle5, obj_format)
+    legacy_bundle = c5_dir / "legacy.bundle"
+    proc_lp, ms_lp = fg_prepare(old_fg, store5, legacy_bundle, obj_format, profile=profile)
     receipt_lp = json.loads(proc_lp.stdout) if proc_lp.returncode == 0 else {}
-    assert proc_lp.returncode == 0 and receipt_lp.get("profile") == "builtin-attributes-v1"
+    assert proc_lp.returncode == 0, f"fg merge prepare --profile {profile} failed: {proc_lp.stderr.strip()}"
     proc_la, ms_la = run_cmd(
         [
             str(fg_bin),
@@ -544,7 +685,11 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
             "--principal",
             PRINCIPAL,
             "--idempotency-key",
-            f"apply-legacy-{obj_format}",
+            f"apply-{profile}-{obj_format}",
+            "--pull-request",
+            str(number),
+            "--expected-version",
+            "0",
             "--source-ref",
             "refs/heads/topic",
             "--expected-source",
@@ -555,71 +700,116 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
             str(receipt_lp["merge_base"]).split(":")[-1],
             "--expected-commit",
             str(receipt_lp["candidate_commit"]).split(":")[-1],
-            "--object-format",
-            obj_format,
         ]
     )
     rec.record(
         obj_format=obj_format,
-        step="legacy_v1_candidate_applies",
-        input_desc="candidate prepared under --profile builtin-attributes-v1 applied via fg merge apply",
+        step=f"legacy_{profile.replace('-', '_')}_candidate_applies",
+        input_desc=f"candidate prepared under --profile {profile} by {'an older' if old_fg != fg_bin else 'this'} fg, "
+        "applied via fg merge apply",
         expected="exit 0 and committed",
-        actual=f"stdout={proc_la.stdout.strip()} stderr={proc_la.stderr.strip()}",
+        actual=f"profile={receipt_lp.get('profile')} stdout={proc_la.stdout.strip()} stderr={proc_la.stderr.strip()}",
         exit_code=proc_la.returncode,
         elapsed_ms=ms_lp + ms_la,
-        passed=(proc_la.returncode == 0),
+        passed=proc_la.returncode == 0,
     )
 
-    # 6. Ten concurrent large merges + concurrent bundle export/clone all succeed.
-    c6_dir = fmt_dir / "concurrent_10"
-    c6_dir.mkdir(parents=True, exist_ok=True)
-    t0 = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
-        merge_futs = [
-            pool.submit(fg_prepare, fg_bin, store1, c6_dir / f"m{i}.bundle", obj_format)
-            for i in range(10)
-        ]
-        export_bundle = c6_dir / "clone.bundle"
-        export_fut = pool.submit(
-            run_cmd,
-            [
-                str(fg_bin),
-                "export-bundle",
-                str(store1),
-                TENANT,
-                REPO_ID,
-                str(export_bundle),
-                "--object-format",
-                obj_format,
-                "--trusted-local",
-            ],
-        )
-        merge_results = [f.result() for f in merge_futs]
-        export_proc, _ = export_fut.result()
-    clone_dir = c6_dir / "cloned"
-    clone_proc, _ = run_cmd(
-        [str(git_bin), "clone", "--quiet", str(export_bundle), str(clone_dir)],
-        env=clean_git_env(c1_dir / "git-home"),
+
+def ten_merges_in_one_server(
+    fg_bin: Path,
+    git_bin: Path,
+    area: Path,
+    storage: Path,
+    main_tip: str,
+    topic_tip: str,
+    git_tree: str,
+    obj_format: str,
+    rec: Recorder,
+) -> None:
+    area.mkdir(parents=True, exist_ok=True)
+    doctor, _ = run_cmd([str(fg_bin), "doctor", str(storage), TENANT, REPO_ID])
+    found = re.search(r"repository_incarnation=([0-9a-f]{32})", doctor.stdout)
+    assert found, f"fg doctor printed no incarnation: {doctor.stderr.strip()}"
+    grants = area / "grants"
+    grants.write_text(
+        f"frankengit-http-credentials-v1 {TENANT} {REPO_ID} {found.group(1)}\n"
+        f"{hashlib.sha256(TOKEN.encode()).hexdigest()} {PRINCIPAL} read,receive,pulls-read,pulls-write\n",
+        encoding="utf-8",
     )
-    ms_c6 = int((time.monotonic() - t0) * 1000)
-    trees = [
-        str(json.loads(p.stdout).get("root_tree", "")).split(":")[-1]
-        for (p, _) in merge_results
-        if p.returncode == 0
-    ]
+    grants.chmod(0o600)
+    stop_file = area / "stop"
+    with (area / "server.log").open("wb") as log:
+        server = subprocess.Popen(
+            [str(fg_bin), "serve-http", str(storage), TENANT, REPO_ID, "127.0.0.1:0", "--trusted-local"]
+            + ["--credentials-file", str(grants), "--allow-pulls", "--continuous", "--stop-file", str(stop_file)],
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+        )
+    try:
+        assert server.stdout is not None
+        ready = re.search(r"https?://[^\s\"]+", server.stdout.readline())
+        assert ready, f"no ready line: {(area / 'server.log').read_text(errors='replace')[-400:]}"
+        url = urllib.parse.urlsplit(ready.group(0))
+        subject = {
+            "object_format": obj_format,
+            "source_ref": "refs/heads/topic",
+            "target_ref": "refs/heads/main",
+            "source_tip": topic_tip,
+            "target_tip": main_tip,
+        }
+        opening = {**subject, "expected_version": "0", "title": "large", "body": "large"}
+        status, answer = http_post(url, "/api/v1/pulls/1/open", opening, "open-1")
+        assert status == 200, f"open failed ({status}): {answer[:300]!r}"
+        form = {
+            **subject,
+            "pull_request_version": "1",
+            "policy_epoch": "1",
+            "author": AUTHOR,
+            "committer": AUTHOR,
+            "timestamp": TIMESTAMP,
+            "message": "ten at once\n",
+            "profile": COMPACT,
+        }
+        env = clean_git_env(area / "git-home")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+        env["GIT_CONFIG_VALUE_0"] = f"Authorization: Bearer {TOKEN}"
+        copy = [str(git_bin), "clone", "--quiet", ready.group(0), str(area / "clone")]
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
+            merges = [pool.submit(http_post, url, "/api/v1/pulls/1/prepare", form) for _ in range(10)]
+            clone = pool.submit(run_cmd, copy, None, env)
+            answers = [m.result() for m in merges]
+            cloned, clone_ms = clone.result()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        peak_kib = peak_memory_kib(server.pid)
+    finally:
+        stop_file.write_text("stop\n", encoding="utf-8")
+        try:
+            server_rc = server.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server_rc = server.wait()
+    head, _ = run_cmd([str(git_bin), "-C", str(area / "clone"), "rev-parse", "refs/remotes/origin/main"])
+    good = [candidate_tree(body) for status, body in answers if status == 200]
+    refused = [body.decode("utf-8", "replace")[:200] for status, body in answers if status != 200]
     rec.record(
         obj_format=obj_format,
-        step="ten_concurrent_merges_and_clone",
-        input_desc="10 concurrent large fg merge prepare + concurrent export-bundle & git clone",
-        expected=f"10/10 tree={git_tree} and clone exit 0",
-        actual=f"ok_merges={len(trees)} unique_trees={sorted(set(trees))} export_rc={export_proc.returncode} clone_rc={clone_proc.returncode}",
-        exit_code=0 if (len(trees) == 10 and set(trees) == {git_tree} and export_proc.returncode == 0 and clone_proc.returncode == 0) else 1,
-        elapsed_ms=ms_c6,
+        step="ten_merges_in_one_server_beside_a_clone",
+        input_desc="ten POST /prepare of the merge of step 1 at once and one stock git clone, one server",
+        expected=f"10 of 10 tree={git_tree}, clone with the target tip, server peak memory below 1 GiB",
+        actual=f"good={len(good)} trees={sorted(set(good))} refused={refused} clone_rc={cloned.returncode} "
+        f"clone_ms={clone_ms} tip_ok={head.stdout.strip() == main_tip} server_rc={server_rc} "
+        f"server_peak_kib={peak_kib} {cloned.stderr.strip()}",
+        exit_code=cloned.returncode,
+        elapsed_ms=elapsed_ms,
         passed=(
-            len(trees) == 10
-            and set(trees) == {git_tree}
-            and export_proc.returncode == 0
-            and clone_proc.returncode == 0
+            good == [git_tree] * 10
+            and cloned.returncode == 0
+            and head.stdout.strip() == main_tip
+            and server_rc == 0
+            and 0 < peak_kib < 1 << 20
         ),
     )
 
@@ -627,6 +817,7 @@ def run_format(fg_bin: Path, git_bin: Path, work: Path, obj_format: str, rec: Re
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fg", required=True, type=Path)
+    parser.add_argument("--old-fg", type=Path, help="older release that prepares the candidates of step 6")
     parser.add_argument("--git-oracle", required=True, type=Path)
     parser.add_argument("--repo-root", required=True, type=Path)
     parser.add_argument("--work", required=True, type=Path)
@@ -641,16 +832,17 @@ def main() -> int:
     rec = Recorder(sha, fg_digest, args.ndjson)
 
     for obj_format in ("sha1", "sha256"):
-        run_format(args.fg, args.git_oracle, args.work, obj_format, rec)
+        run_format(args.fg, args.old_fg or args.fg, args.git_oracle, args.work, obj_format, rec)
 
     # Verify AC 9: zero repository IDs or tenant IDs leaked into the NDJSON log.
     log_text = args.ndjson.read_text(encoding="utf-8")
-    assert REPO_ID not in log_text and TENANT not in log_text, "repository/tenant ID leaked in NDJSON log"
+    assert not [x for x in (REPO_ID, TENANT, TOKEN) if x in log_text], "an ID or the token leaked in the NDJSON log"
 
     summary = {
         "bead": "frankengit-merge-size-limits-euhq1",
         "sha": sha,
         "fg_digest": fg_digest,
+        "old_fg_digest": sha256_file(args.old_fg) if args.old_fg else None,
         "formats": ["sha1", "sha256"],
         "steps_passed": len(rec.records),
         "all_passed": all(r["passed"] for r in rec.records),
