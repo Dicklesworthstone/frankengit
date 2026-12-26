@@ -28,7 +28,7 @@ use crate::releases_attachments::{
 #[cfg(unix)]
 use crate::releases_attachments::{ForgeCustodyStore, HARD_MAX_CUSTODY_BYTES};
 use crate::smart_http::server::archive_encoders;
-use crate::{NodeRequestContext, OneNode, StreamBundleExportQuery};
+use crate::{NodeRequestContext, OneNode, StreamBundleExportRefusal};
 
 use super::format::{
     archive_page_filename, build_archive_href, canonicalize_json_ecma262, create_private_subdir,
@@ -37,7 +37,7 @@ use super::format::{
 use super::{
     AccountExportBounds, AccountExportRefusal, DISCUSSION_ARCHIVE_SCHEMA, ExportBoundKind,
     ExportPartKind, ExportPartManifest, ExportedFileEntry, ISSUE_ARCHIVE_SCHEMA_V2,
-    PULL_ARCHIVE_SCHEMA,
+    PULL_ARCHIVE_SCHEMA, git_limits,
 };
 
 /// Running cumulative byte counter across all parts of an account export.
@@ -83,6 +83,7 @@ pub async fn export_git_part_in(
     repo_rel: &str,
     bounds: &AccountExportBounds,
     budget: &mut ExportByteBudget,
+    allowed: Duration,
 ) -> Result<ExportPartManifest, AccountExportRefusal> {
     let repo_id = node.repository_id;
     let visibility = RefVisibility::new();
@@ -127,25 +128,18 @@ pub async fn export_git_part_in(
             detail: err.to_string(),
         })?;
 
-    let remaining_total = budget.max_total_bytes.saturating_sub(budget.total_bytes);
-    let max_git_bytes = bounds.max_git_bundle_bytes;
     let mut writer = BoundedHashingWriter {
         file: stage_file,
         hasher: Sha256Hasher::new(),
         written: 0,
-        max_git_bytes,
-        remaining_total,
+        max_git_bytes: bounds.max_git_bundle_bytes,
+        already_exported: budget.total_bytes,
+        max_total_bytes: budget.max_total_bytes,
         exceeded: None,
     };
 
-    let mut query = StreamBundleExportQuery::default();
-    let max_git_usize = usize::try_from(max_git_bytes).unwrap_or(usize::MAX);
-    // Allow streaming above the 128 MiB default when caller raises bounds.
-    query.limits.pack.max_input_bytes = max_git_usize.max(query.limits.pack.max_input_bytes);
-    query.limits.envelope.max_bundle_bytes =
-        max_git_usize.max(query.limits.envelope.max_bundle_bytes);
-    query.limits.pack.max_index_entries = query.limits.pack.max_entries as usize;
-
+    let query = git_limits::query(bounds, allowed);
+    let longest = query.timeout;
     let exported = node
         .export_full_git_bundle_stream_in(request, &visibility, query, &mut writer)
         .await;
@@ -153,7 +147,9 @@ pub async fn export_git_part_in(
     let selected = match exported {
         Ok(selected) => selected,
         Err(err) => {
-            let exceeded = writer.exceeded;
+            let exceeded = writer
+                .exceeded
+                .or_else(|| git_limits::reached(&err, bounds));
             drop(writer);
             let _ = fs::remove_file(&stage_path);
             if let Some((bound, limit, observed)) = exceeded {
@@ -163,6 +159,13 @@ pub async fn export_git_part_in(
                     bound,
                     limit,
                     observed,
+                });
+            }
+            if matches!(err, StreamBundleExportRefusal::Deadline) {
+                return Err(AccountExportRefusal::TimeExpired {
+                    repository_id: repo_id,
+                    part: ExportPartKind::Git,
+                    allowed: longest,
                 });
             }
             return Err(AccountExportRefusal::Source {
@@ -290,8 +293,9 @@ struct BoundedHashingWriter {
     hasher: Sha256Hasher,
     written: u64,
     max_git_bytes: u64,
-    remaining_total: u64,
-    exceeded: Option<(ExportBoundKind, u64, u64)>,
+    already_exported: u64,
+    max_total_bytes: u64,
+    exceeded: Option<git_limits::Reached>,
 }
 
 impl Write for BoundedHashingWriter {
@@ -301,8 +305,9 @@ impl Write for BoundedHashingWriter {
             self.exceeded = Some((ExportBoundKind::MaxGitBundleBytes, self.max_git_bytes, next));
             return Err(io::Error::other("git bundle export byte bound exceeded"));
         }
-        if next > self.remaining_total {
-            self.exceeded = Some((ExportBoundKind::MaxTotalBytes, self.remaining_total, next));
+        let total = self.already_exported.saturating_add(next);
+        if total > self.max_total_bytes {
+            self.exceeded = Some((ExportBoundKind::MaxTotalBytes, self.max_total_bytes, total));
             return Err(io::Error::other("total account export byte bound exceeded"));
         }
         let n = self.file.write(buf)?;
@@ -1358,6 +1363,7 @@ pub async fn export_releases_attachments_part_in(
     repo_rel: &str,
     bounds: &AccountExportBounds,
     budget: &mut ExportByteBudget,
+    timeout: Duration,
 ) -> Result<ExportPartManifest, AccountExportRefusal> {
     let repo_id = node.repository_id;
     admits_read(node.cell_state(), ReadMode::Current).map_err(AccountExportRefusal::Cell)?;
@@ -1447,7 +1453,6 @@ pub async fn export_releases_attachments_part_in(
     create_private_subdir(&att_assets_dir)?;
     let part_rel = format!("{repo_rel}/releases_attachments");
 
-    let timeout = Duration::from_secs(300);
     let live_check = || request.is_live();
     let mut part_bytes: u64 = 0;
     let mut files: Vec<ExportedFileEntry> = Vec::new();

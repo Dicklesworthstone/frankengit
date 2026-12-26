@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
@@ -38,16 +39,16 @@ use fgit_wire::visibility::RefVisibility;
 
 use crate::releases_attachments::sidecar::parse_sidecar_json;
 use crate::{
-    AuthenticatedReceiveSession, LoopbackReceiveSession, NodeConfig, NodeRequestContext, OneNode,
-    StreamBundleImportQuery,
+    AuthenticatedReceiveSession, GitDaemonSessionTimeout, LoopbackReceiveSession, NodeConfig,
+    NodeRequestContext, OneNode, StreamBundleImportQuery,
 };
 
 use super::format::{
     JsonValue, archive_page_filename, hex_32, parse_json, verify_manifest_files_offline,
 };
 use super::{
-    AccountExportVerifyRefusal, DISCUSSION_ARCHIVE_SCHEMA, ExportRepositoryManifest,
-    ISSUE_ARCHIVE_SCHEMA_V2, PULL_ARCHIVE_SCHEMA,
+    AccountExportBounds, AccountExportVerifyRefusal, DISCUSSION_ARCHIVE_SCHEMA,
+    ExportRepositoryManifest, ISSUE_ARCHIVE_SCHEMA_V2, PULL_ARCHIVE_SCHEMA, git_limits,
 };
 
 /// Per-repository verification summary returned by [`verify_account_export_by_reimport_in`].
@@ -89,6 +90,7 @@ pub fn verify_account_export_by_reimport(
     import_principal: PrincipalId,
     idempotency_prefix: &str,
     limits: AdmissionLimits,
+    repository_timeout: Option<GitDaemonSessionTimeout>,
 ) -> Result<AccountExportVerificationReceipt, AccountExportVerifyRefusal> {
     if idempotency_prefix.is_empty() || idempotency_prefix.len() > 64 {
         return Err(AccountExportVerifyRefusal::InvalidManifest(
@@ -108,7 +110,10 @@ pub fn verify_account_export_by_reimport(
             });
         }
         let cfg = NodeConfig::new(repo_storage, manifest.tenant_id, repo.repository_id)
-            .with_object_format(repo.object_format);
+            .with_object_format(repo.object_format)
+            .with_bundle_import_blob_limit(git_limits::size(
+                AccountExportBounds::default().max_git_content_bytes,
+            ));
         let (mut fresh_node, _) =
             OneNode::init(cfg).map_err(|err| AccountExportVerifyRefusal::ImportFailed {
                 repository_id: repo.repository_id,
@@ -130,6 +135,7 @@ pub fn verify_account_export_by_reimport(
             import_principal,
             idempotency_prefix,
             limits,
+            repository_timeout,
         );
         let close_res = fresh_node.shutdown();
         let verified = result?;
@@ -157,9 +163,15 @@ fn verify_single_repository_in_node(
     principal: PrincipalId,
     idem_prefix: &str,
     limits: AdmissionLimits,
+    repository_timeout: Option<GitDaemonSessionTimeout>,
 ) -> Result<VerifiedRepositoryReimport, AccountExportVerifyRefusal> {
-    let request = node.request_context();
-    node.runtime().block_on(async {
+    // As in the export: one allowance for all parts of this repository.
+    let allowed = repository_timeout
+        .unwrap_or(node.git_daemon_session_timeout)
+        .duration();
+    let started = Instant::now();
+    let request = node.command_request_context(repository_timeout);
+    let verified = node.runtime().block_on(async {
         let refs_verified = verify_and_reimport_git(
             node,
             &request,
@@ -168,6 +180,7 @@ fn verify_single_repository_in_node(
             principal,
             idem_prefix,
             limits,
+            allowed,
         )
         .await?;
         let (milestones_verified, issues_verified, issue_comments_verified) =
@@ -230,6 +243,18 @@ fn verify_single_repository_in_node(
             release_assets_verified,
             attachments_verified,
         })
+    });
+    verified.map_err(|error| match error {
+        AccountExportVerifyRefusal::ImportFailed {
+            repository_id,
+            part,
+            ..
+        } if started.elapsed() >= allowed => AccountExportVerifyRefusal::TimeExpired {
+            repository_id,
+            part,
+            allowed,
+        },
+        other => other,
     })
 }
 
@@ -253,6 +278,7 @@ async fn verify_and_reimport_git(
     principal: PrincipalId,
     idem_prefix: &str,
     limits: AdmissionLimits,
+    allowed: Duration,
 ) -> Result<u64, AccountExportVerifyRefusal> {
     let visibility = RefVisibility::new();
     let Some(rel_bundle) = &repo.git.root_file else {
@@ -292,6 +318,9 @@ async fn verify_and_reimport_git(
         bundle_limits.max_bundle_bytes = bundle_limits
             .max_bundle_bytes
             .max(file_len.saturating_add(1));
+        // The manifest says how many refs there are; HEAD is one more record.
+        bundle_limits.max_references = git_limits::size(repo.git.records).saturating_add(1);
+        bundle_limits.max_header_bytes = git_limits::header_bytes(repo.git.records);
         let mut live = || request.is_live();
         let header =
             FullBundleHeader::read(&mut reader, bundle_limits, &mut live).map_err(|err| {
@@ -312,7 +341,22 @@ async fn verify_and_reimport_git(
             detail: err.to_string(),
         })?;
     let session = make_session(principal, &format!("{idem_prefix}:git-bundle"))?;
-    let mut query = StreamBundleImportQuery::default();
+    // What the export writes with its own default bounds can be imported here.
+    let bounds = AccountExportBounds::default();
+    let mut query = StreamBundleImportQuery {
+        timeout: allowed.min(git_limits::LONGEST_STREAM),
+        ..StreamBundleImportQuery::default()
+    };
+    query.limits.pack.max_total_expanded_bytes = git_limits::size(bounds.max_git_content_bytes);
+    query.limits.max_streamed_blob_bytes = git_limits::size(bounds.max_git_content_bytes);
+    query.limits.graph.max_payload_bytes = bounds.max_git_content_bytes;
+    query.limits.pack.max_index_entries = git_limits::size(bounds.max_git_objects);
+    query.limits.pack.max_entries = git_limits::count(bounds.max_git_objects);
+    query.limits.graph.max_objects = git_limits::size(bounds.max_git_objects);
+    query.limits.graph.max_edges = git_limits::size(bounds.max_git_links);
+    // The import itself refuses more refs than one transaction can create.
+    query.limits.envelope.max_references = git_limits::size(repo.git.records).saturating_add(1);
+    query.limits.envelope.max_header_bytes = git_limits::header_bytes(repo.git.records);
     let file_len = fs::metadata(&bundle_path)
         .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
         .unwrap_or(0);

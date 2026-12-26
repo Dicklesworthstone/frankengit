@@ -21,13 +21,14 @@
 //!   SHA-256 digest, and exact `RepositoryAuthorityHead` snapshot.
 
 pub mod format;
+mod git_limits;
 mod parts;
 pub mod verify;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fgit_crypto::{sha256_digest, verify_mac};
 use fgit_forge::aggregate::AccountNumber;
@@ -39,8 +40,8 @@ use fgit_types::{
 };
 
 use crate::{
-    BringIntoServiceRefusal, NodeConfig, NodeRequestContext, OneNode, valid_account_session_token,
-    valid_principal_token,
+    BringIntoServiceRefusal, GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode,
+    valid_account_session_token, valid_principal_token,
 };
 
 pub use format::{
@@ -103,6 +104,10 @@ pub enum ExportBoundKind {
     MaxPartBytes,
     MaxTotalBytes,
     MaxGitBundleBytes,
+    MaxGitContentBytes,
+    MaxGitObjects,
+    MaxGitLinks,
+    MaxGitRefs,
     MaxReleases,
     MaxAttachments,
 }
@@ -124,6 +129,10 @@ impl ExportBoundKind {
             Self::MaxPartBytes => "max_part_bytes",
             Self::MaxTotalBytes => "max_total_bytes",
             Self::MaxGitBundleBytes => "max_git_bundle_bytes",
+            Self::MaxGitContentBytes => "max_git_content_bytes",
+            Self::MaxGitObjects => "max_git_objects",
+            Self::MaxGitLinks => "max_git_links",
+            Self::MaxGitRefs => "max_git_refs",
             Self::MaxReleases => "max_releases",
             Self::MaxAttachments => "max_attachments",
         }
@@ -153,6 +162,18 @@ pub struct AccountExportBounds {
     pub max_part_bytes: u64,
     pub max_total_bytes: u64,
     pub max_git_bundle_bytes: u64,
+    /// Sum of the sizes of all exported Git objects, not compressed. Read and
+    /// written as a stream, so it bounds work and time, not memory. One file
+    /// has no smaller limit of its own.
+    pub max_git_content_bytes: u64,
+    /// Commits, trees, files and annotated tags. Their IDs stay in memory.
+    pub max_git_objects: u64,
+    /// Tree entries, parents, trees of commits and targets of tags. A history
+    /// has far more links than objects: 23 for each object in FrankenGit's own
+    /// repository, 67 in one with larger folders. Each takes about 16 bytes of memory.
+    pub max_git_links: u64,
+    /// Branches, tags and other visible refs. HEAD counts as one more.
+    pub max_git_refs: u64,
     pub max_releases: u64,
     pub max_attachments: u64,
 }
@@ -173,9 +194,41 @@ impl Default for AccountExportBounds {
             max_part_bytes: 512 * 1024 * 1024,
             max_total_bytes: 4 * 1024 * 1024 * 1024,
             max_git_bundle_bytes: 2 * 1024 * 1024 * 1024,
+            max_git_content_bytes: 16 * 1024 * 1024 * 1024,
+            max_git_objects: 1_000_000,
+            max_git_links: 16_000_000,
+            max_git_refs: 65_536,
             max_releases: 65_536,
             max_attachments: 262_144,
         }
+    }
+}
+
+impl AccountExportBounds {
+    /// The value of one bound. `None` for the page size, whose range is fixed.
+    #[must_use]
+    pub const fn value_of(&self, bound: ExportBoundKind) -> Option<u64> {
+        Some(match bound {
+            ExportBoundKind::InvalidPageSize => return None,
+            ExportBoundKind::MaxIssues => self.max_issues,
+            ExportBoundKind::MaxMilestones => self.max_milestones,
+            ExportBoundKind::MaxPulls => self.max_pulls,
+            ExportBoundKind::MaxReviews => self.max_reviews,
+            ExportBoundKind::MaxComments => self.max_comments,
+            ExportBoundKind::MaxDiscussions => self.max_discussions,
+            ExportBoundKind::MaxEvents => self.max_events,
+            ExportBoundKind::MaxPagesPerPart => self.max_pages_per_part,
+            ExportBoundKind::MaxPageBytes => self.max_page_bytes as u64,
+            ExportBoundKind::MaxPartBytes => self.max_part_bytes,
+            ExportBoundKind::MaxTotalBytes => self.max_total_bytes,
+            ExportBoundKind::MaxGitBundleBytes => self.max_git_bundle_bytes,
+            ExportBoundKind::MaxGitContentBytes => self.max_git_content_bytes,
+            ExportBoundKind::MaxGitObjects => self.max_git_objects,
+            ExportBoundKind::MaxGitLinks => self.max_git_links,
+            ExportBoundKind::MaxGitRefs => self.max_git_refs,
+            ExportBoundKind::MaxReleases => self.max_releases,
+            ExportBoundKind::MaxAttachments => self.max_attachments,
+        })
     }
 }
 
@@ -206,6 +259,10 @@ pub struct AccountExportOptions {
     pub only_repositories: Option<Vec<RepositoryId>>,
     /// Explicit resource ceilings.
     pub bounds: AccountExportBounds,
+    /// Time for each repository, all of its parts together. `None` gives the
+    /// time of any other command, [`GitDaemonSessionTimeout::DEFAULT`]. The Git
+    /// part takes one hour at most.
+    pub repository_timeout: Option<GitDaemonSessionTimeout>,
 }
 
 impl AccountExportOptions {
@@ -217,6 +274,7 @@ impl AccountExportOptions {
             now_secs,
             only_repositories: None,
             bounds: AccountExportBounds::default(),
+            repository_timeout: None,
         }
     }
 }
@@ -329,6 +387,12 @@ pub enum AccountExportRefusal {
         limit: u64,
         observed: u64,
     },
+    /// The time that one repository may take ran out during this part.
+    TimeExpired {
+        repository_id: RepositoryId,
+        part: ExportPartKind,
+        allowed: Duration,
+    },
     Source {
         repository_id: RepositoryId,
         part: ExportPartKind,
@@ -358,6 +422,7 @@ impl AccountExportRefusal {
             Self::Cell(_) => "cell_read_refused".to_owned(),
             Self::SnapshotMoved { .. } => "snapshot_moved".to_owned(),
             Self::BoundExceeded { bound, .. } => format!("bound_exceeded:{}", bound.as_str()),
+            Self::TimeExpired { .. } => "deadline_exceeded".to_owned(),
             Self::Source { .. } => "source_read_error".to_owned(),
             Self::Io { .. } => "io_error".to_owned(),
             Self::IdentityAuthority(_) => "identity_authority_error".to_owned(),
@@ -409,6 +474,15 @@ impl fmt::Display for AccountExportRefusal {
                 bound.as_str(),
                 part.as_str()
             ),
+            Self::TimeExpired {
+                repository_id,
+                part,
+                allowed,
+            } => write!(
+                f,
+                "the {allowed:?} that one repository may take ran out while exporting {} for repository {repository_id}",
+                part.as_str()
+            ),
             Self::Source {
                 repository_id,
                 part,
@@ -455,6 +529,12 @@ pub enum AccountExportVerifyRefusal {
         part: &'static str,
         detail: String,
     },
+    /// The time that one repository may take ran out during its test import.
+    TimeExpired {
+        repository_id: RepositoryId,
+        part: &'static str,
+        allowed: Duration,
+    },
     ComparisonMismatch {
         repository_id: RepositoryId,
         part: &'static str,
@@ -478,6 +558,7 @@ impl AccountExportVerifyRefusal {
             Self::FileDigestMismatch { .. } => "file_digest_mismatch",
             Self::InvalidManifest(_) => "invalid_manifest",
             Self::ImportFailed { .. } => "import_failed",
+            Self::TimeExpired { .. } => "deadline_exceeded",
             Self::ComparisonMismatch { .. } => "comparison_mismatch",
             Self::Io { .. } => "io_error",
         }
@@ -522,6 +603,14 @@ impl fmt::Display for AccountExportVerifyRefusal {
             } => write!(
                 f,
                 "re-import failed for repository {repository_id} part {part}: {detail}"
+            ),
+            Self::TimeExpired {
+                repository_id,
+                part,
+                allowed,
+            } => write!(
+                f,
+                "the {allowed:?} that one repository may take ran out while importing {part} for repository {repository_id}"
             ),
             Self::ComparisonMismatch {
                 repository_id,
@@ -976,7 +1065,26 @@ pub async fn export_account_with_nodes_in(
     for snap in &owned {
         let repo_id = snap.repository_id;
         let repo_node = repository_nodes[&repo_id];
-        let repo_req = repo_node.request_context();
+        // One allowance for all parts of this repository. The clock of the
+        // refusal starts first, so it never reads less than the request's own.
+        let allowed = options
+            .repository_timeout
+            .unwrap_or(repo_node.git_daemon_session_timeout)
+            .duration();
+        let repo_started = Instant::now();
+        let repo_req = repo_node.command_request_context(options.repository_timeout);
+        let timed = |error| match error {
+            AccountExportRefusal::Source {
+                repository_id,
+                part,
+                ..
+            } if repo_started.elapsed() >= allowed => AccountExportRefusal::TimeExpired {
+                repository_id,
+                part,
+                allowed,
+            },
+            other => other,
+        };
         let route = sanitize_export_route(&snap.route, repo_id);
         let repo_rel = format!("repositories/{repo_id}");
         let repo_dir = repos_root.join(repo_id.to_string());
@@ -990,8 +1098,10 @@ pub async fn export_account_with_nodes_in(
             &repo_rel,
             &options.bounds,
             &mut budget,
+            allowed,
         )
-        .await?;
+        .await
+        .map_err(timed)?;
         events.push(part_event(account_number.get(), repo_id, &git, t0));
 
         let t0 = Instant::now();
@@ -1006,7 +1116,8 @@ pub async fn export_account_with_nodes_in(
             &options.bounds,
             &mut budget,
         )
-        .await?;
+        .await
+        .map_err(timed)?;
         events.push(part_event(account_number.get(), repo_id, &issues, t0));
 
         let t0 = Instant::now();
@@ -1021,7 +1132,8 @@ pub async fn export_account_with_nodes_in(
             &options.bounds,
             &mut budget,
         )
-        .await?;
+        .await
+        .map_err(timed)?;
         events.push(part_event(account_number.get(), repo_id, &pulls, t0));
 
         let t0 = Instant::now();
@@ -1036,7 +1148,8 @@ pub async fn export_account_with_nodes_in(
             &options.bounds,
             &mut budget,
         )
-        .await?;
+        .await
+        .map_err(timed)?;
         events.push(part_event(account_number.get(), repo_id, &discussions, t0));
 
         let t0 = Instant::now();
@@ -1047,8 +1160,10 @@ pub async fn export_account_with_nodes_in(
             &repo_rel,
             &options.bounds,
             &mut budget,
+            allowed,
         )
-        .await?;
+        .await
+        .map_err(timed)?;
         events.push(part_event(
             account_number.get(),
             repo_id,
@@ -1150,17 +1265,20 @@ pub fn export_account_from_storage(
     export_dir: &Path,
     options: &AccountExportOptions,
 ) -> Result<AccountExportReceipt, AccountExportRefusal> {
-    let mut identity_node = OneNode::open_existing(NodeConfig::new(
-        identity_storage_root.to_path_buf(),
-        tenant_id,
-        identity_repository_id,
-    ))
-    .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
+    // Every node may serve a repository of the account, the identity node too.
+    // Without this a node reads no file over 32 MiB.
+    let source = |storage: &Path, repository_id| {
+        NodeConfig::new(storage.to_path_buf(), tenant_id, repository_id)
+            .with_selected_pack_blob_limit(git_limits::size(options.bounds.max_git_content_bytes))
+    };
+    let mut identity_node =
+        OneNode::open_existing(source(identity_storage_root, identity_repository_id))
+            .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
     identity_node
         .verify_read_only_at_current_head()
         .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
 
-    let identity_req = identity_node.request_context();
+    let identity_req = identity_node.command_request_context(options.repository_timeout);
     // Authenticate the caller credential FIRST before reading account existence
     // or repository ownership (closing pre-auth existence oracles).
     let caller = match identity_node
@@ -1272,11 +1390,7 @@ pub fn export_account_from_storage(
         if repo_id == identity_repository_id && storage == identity_storage_root {
             continue;
         }
-        let mut repo_node = match OneNode::open_existing(NodeConfig::new(
-            storage.to_path_buf(),
-            tenant_id,
-            repo_id,
-        )) {
+        let mut repo_node = match OneNode::open_existing(source(storage, repo_id)) {
             Ok(node) => node,
             Err(err) => {
                 for (_, n) in owned_nodes {
@@ -1314,6 +1428,9 @@ pub fn export_account_from_storage(
                 node_refs.insert(repo_id, &identity_node);
             }
         }
+        // Opening many repositories takes a while. The second check of the
+        // credential gets its own time.
+        let identity_req = identity_node.command_request_context(options.repository_timeout);
         identity_node
             .runtime()
             .block_on(export_account_with_nodes_in(

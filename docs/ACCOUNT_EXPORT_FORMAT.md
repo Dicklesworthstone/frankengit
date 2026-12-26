@@ -236,8 +236,50 @@ adjusted explicitly via CLI flags:
 | `max_part_bytes` | `512 MiB` | `--max-part-bytes` | `bound_exceeded:max_part_bytes` |
 | `max_total_bytes` | `4 GiB` | `--max-total-bytes` | `bound_exceeded:max_total_bytes` |
 | `max_git_bundle_bytes` | `2 GiB` | `--max-git-bundle-bytes` | `bound_exceeded:max_git_bundle_bytes` |
+| `max_git_content_bytes` | `16 GiB` | `--max-git-content-bytes` | `bound_exceeded:max_git_content_bytes` |
+| `max_git_objects` | `1,000,000` | `--max-git-objects` | `bound_exceeded:max_git_objects` |
+| `max_git_links` | `16,000,000` | `--max-git-links` | `bound_exceeded:max_git_links` |
+| `max_git_refs` | `65,536` | `--max-git-refs` | `bound_exceeded:max_git_refs` |
 | `max_releases` | `65,536` | `--max-releases` | `bound_exceeded:max_releases` |
 | `max_attachments` | `262,144` | `--max-attachments` | `bound_exceeded:max_attachments` |
+
+The bounds of the Git part:
+
+- `max_git_bundle_bytes` counts the finished file.
+- `max_git_content_bytes` counts all objects before compression. Each version of
+  a file counts in full, so a long history of one large file needs far more
+  than its last version. The content passes through as a stream: this bound
+  limits work and time, not memory. A single file has no smaller limit. The
+  bundle stores no differences between versions, so it can be much larger than
+  a stock Git clone.
+- `max_git_links` counts folder entries, parents, the trees of commits and the
+  targets of tags. A history has far more of them than objects, 23 to 67 for
+  each object in two repositories that were counted. Each takes about 16 bytes
+  of memory during the export.
+- `max_git_refs` counts `HEAD` as one ref.
+
+A single folder, commit or tag may have at most 32 MiB. No option changes that.
+
+A refusal names the bound, its value and the option that sets it.
+
+## Time
+
+Each repository may take 300 seconds, all of its parts together. The account as
+a whole has no time limit. `fg --timeout-secs <seconds> account export ...` sets
+another time per repository, and the same holds for `verify-export`. The Git
+part of one repository takes at most one hour.
+
+When the time runs out, the command ends with exit code 2 and the cause
+`deadline_exceeded`. It names the part it was working on. As with every refusal,
+no `manifest.json` is written, so nothing can mistake the folder for a complete
+export.
+
+## Limits of the Test Import
+
+`fg account verify-export --fresh-storage-root` imports with the default bounds
+above, whatever the export was made with. It accepts at most 4,096 refs for each
+repository. `--offline-only` has no such limits; it checks every file against
+the manifest.
 
 Note on Node oracle ceilings: `scripts/archive_native_issues.mjs`,
 `scripts/archive_native_pulls.mjs`, and `scripts/archive_native_discussions.mjs`

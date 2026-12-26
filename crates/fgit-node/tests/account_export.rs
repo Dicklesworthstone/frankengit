@@ -40,9 +40,10 @@ use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices}
 use fgit_node::{
     AccountExportBounds, AccountExportCredential, AccountExportOptions, AccountExportRefusal,
     AttachReleaseAssetInput, CreateAccountTokenRequest, CreateAttachmentInput, CreateReleaseInput,
-    ExportBoundKind, LoopbackReceiveSession, NodeConfig, OneNode, export_account_from_storage,
-    export_account_with_nodes_in, generate_account_session_token,
-    verify_account_export_by_reimport, verify_manifest_files_offline,
+    ExportBoundKind, ExportPartKind, GitDaemonSessionTimeout, LoopbackReceiveSession, NodeConfig,
+    OneNode, export_account_from_storage, export_account_with_nodes_in,
+    generate_account_session_token, verify_account_export_by_reimport,
+    verify_manifest_files_offline,
 };
 use fgit_types::cell::CellState;
 use fgit_types::{
@@ -1114,6 +1115,7 @@ fn full_repository_all_record_types_export_reimport_and_doc_coverage() {
         ALICE,
         "reimport-full-v1",
         AdmissionLimits::default(),
+        None,
     )
     .expect("re-import into fresh node must match byte-for-byte and field-by-field");
     assert_eq!(verified.repositories.len(), 1);
@@ -1248,6 +1250,7 @@ fn export_succeeds_against_verified_read_only_node_where_writes_refuse() {
         ALICE,
         "reimport-ro",
         AdmissionLimits::default(),
+        None,
     )
     .expect("export from read-only node must verify by fresh re-import");
     assert_eq!(verified.repositories[0].refs_verified, 3);
@@ -1666,6 +1669,173 @@ fn exceeding_bounds_refuses_with_named_bound_and_never_reports_partial_complete(
     )
     .expect("exact-fit bounds twin must succeed");
     verify_manifest_files_offline(&ok_dir, Some(receipt.manifest_sha256)).unwrap();
+}
+
+fn export_alice(
+    fixture: &PopulatedFixture,
+    dir: &Path,
+    options: &AccountExportOptions,
+) -> Result<fgit_node::AccountExportReceipt, AccountExportRefusal> {
+    export_account_from_storage(
+        &fixture.identity_storage,
+        TENANT,
+        IDENTITY_REPO,
+        &fixture.repo_storage,
+        &BTreeMap::new(),
+        AccountNumber::try_new(1).unwrap(),
+        &AccountExportCredential::PersonalAccessToken(fixture.alice_read_pat.clone()),
+        dir,
+        options,
+    )
+}
+
+#[test]
+fn each_git_limit_refuses_by_name_below_its_exact_need_and_admits_it_in_both_formats() {
+    type Set = fn(&mut AccountExportBounds, u64);
+    let limits: [(ExportBoundKind, Set); 4] = [
+        (ExportBoundKind::MaxGitContentBytes, |bounds, value| {
+            bounds.max_git_content_bytes = value;
+        }),
+        (ExportBoundKind::MaxGitObjects, |bounds, value| {
+            bounds.max_git_objects = value;
+        }),
+        (ExportBoundKind::MaxGitLinks, |bounds, value| {
+            bounds.max_git_links = value;
+        }),
+        (ExportBoundKind::MaxGitRefs, |bounds, value| {
+            bounds.max_git_refs = value;
+        }),
+    ];
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = build_populated_fixture(&format!("git-limits-{format:?}"), format);
+        let out = TempDir::new("git-limits-out");
+        let unlimited = export_alice(
+            &fixture,
+            &out.path().join("default"),
+            &AccountExportOptions::new(now_secs()),
+        )
+        .expect("the default limits admit the fixture");
+        let bundle = unlimited.manifest.repositories[0].git.root_sha256;
+
+        for (kind, set) in limits {
+            // Raise the limit to what each refusal asks for. The value that is
+            // admitted in the end is then the exact need.
+            let mut value = 1;
+            let exact = loop {
+                let dir = out.path().join(format!("{}-{value}", kind.as_str()));
+                let mut options = AccountExportOptions::new(now_secs());
+                set(&mut options.bounds, value);
+                match export_alice(&fixture, &dir, &options) {
+                    Ok(receipt) => {
+                        let git = &receipt.manifest.repositories[0].git;
+                        assert_eq!(
+                            git.root_sha256, bundle,
+                            "a limit must not change the bundle"
+                        );
+                        break value;
+                    }
+                    Err(AccountExportRefusal::BoundExceeded {
+                        bound,
+                        limit,
+                        observed,
+                        ..
+                    }) => {
+                        assert_eq!((bound, limit), (kind, value));
+                        assert!(observed > value, "{kind:?}: {observed} after {value}");
+                        assert!(!dir.join("manifest.json").exists());
+                        value = observed;
+                    }
+                    Err(other) => panic!("{kind:?} at {value}: {other}"),
+                }
+                assert!(value < 1 << 20, "{kind:?} does not converge");
+            };
+            assert!(exact > 1, "{kind:?} was never refused");
+        }
+    }
+}
+
+#[test]
+fn an_export_that_runs_out_of_time_says_so_and_the_default_time_admits_it() {
+    let fixture = build_populated_fixture("time", GitHashAlgorithm::Sha1);
+    let out = TempDir::new("time-out");
+    let mut options = AccountExportOptions::new(now_secs());
+    // Only the repository is timed: the identity request below has its own time.
+    let allowed = Duration::from_millis(1);
+    options.repository_timeout = Some(GitDaemonSessionTimeout::try_new(allowed).unwrap());
+
+    let mut identity = OneNode::open_existing(NodeConfig::new(
+        fixture.identity_storage.clone(),
+        TENANT,
+        IDENTITY_REPO,
+    ))
+    .unwrap();
+    identity.verify_read_only_at_current_head().unwrap();
+    let mut source = OneNode::open_existing(NodeConfig::new(
+        fixture.repo_storage.clone(),
+        TENANT,
+        REPO_A,
+    ))
+    .unwrap();
+    source.verify_read_only_at_current_head().unwrap();
+    let nodes = BTreeMap::from([(REPO_A, &source)]);
+    let credential = AccountExportCredential::PersonalAccessToken(fixture.alice_read_pat.clone());
+    let run = |dir: &Path, options: &AccountExportOptions| {
+        identity.runtime().block_on(export_account_with_nodes_in(
+            &identity,
+            &identity.command_request_context(None),
+            AccountNumber::try_new(1).unwrap(),
+            &credential,
+            &nodes,
+            dir,
+            options,
+        ))
+    };
+
+    let dir = out.path().join("short");
+    let refusal = run(&dir, &options).expect_err("one millisecond is not enough");
+    assert_eq!(refusal.cause_code(), "deadline_exceeded");
+    assert!(
+        matches!(
+            refusal,
+            AccountExportRefusal::TimeExpired { repository_id, part: ExportPartKind::Git, allowed: said }
+                if repository_id == REPO_A && said == allowed
+        ),
+        "{refusal:?}"
+    );
+    assert!(refusal.to_string().contains("1ms"), "{refusal}");
+    assert!(!dir.join("manifest.json").exists());
+
+    options.repository_timeout = None;
+    let dir = out.path().join("default");
+    run(&dir, &options).expect("the default time is enough");
+    assert!(dir.join("manifest.json").exists());
+
+    // The test import has the same time rule.
+    let fresh = TempDir::new("time-fresh");
+    let refusal = verify_account_export_by_reimport(
+        &dir,
+        None,
+        &fresh.path().join("short"),
+        ALICE,
+        "time-short",
+        AdmissionLimits::default(),
+        Some(GitDaemonSessionTimeout::try_new(allowed).unwrap()),
+    )
+    .expect_err("one millisecond is not enough");
+    assert_eq!(refusal.cause_code(), "deadline_exceeded", "{refusal}");
+    verify_account_export_by_reimport(
+        &dir,
+        None,
+        &fresh.path().join("default"),
+        ALICE,
+        "time-default",
+        AdmissionLimits::default(),
+        None,
+    )
+    .expect("the default time is enough");
+
+    source.shutdown().unwrap();
+    identity.shutdown().unwrap();
 }
 
 #[test]

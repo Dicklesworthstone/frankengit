@@ -67,6 +67,7 @@ suites-diff-merge_differential	frankengit-fg044c-merge-evidence-utkg	g3	scripts/
 suites-diff-merge_pinned_git_corpus	frankengit-merge-pinned-git-corpus-lzcdj	single-node	scripts/e2e/suites/diff/merge_pinned_git_corpus.sh	linux	optional	differential	pass
 suites-doc-doc_equivalence	frankengit-fg027b-doc-evidence-vsx	g2	scripts/e2e/suites/doc/doc_equivalence.sh	any	required	mechanism	pass
 suites-durability-power_cut_states	frankengit-power-cut-states-suite-i3dqf	single-node	scripts/e2e/suites/durability/power_cut_states.sh	linux	optional	fault	pass
+suites-forge-account_export_limits	frankengit-d2czm	single-node	scripts/e2e/suites/forge/account_export_limits.sh	linux	optional	mechanism	pass
 suites-forge-account_export_reimport	frankengit-epic-zy8q.41	single-node	scripts/e2e/suites/forge/account_export_reimport.sh	linux	optional	mechanism	pass
 suites-forge-bisection	frankengit-fg038b-bisect-evidence-vnr	single-node	scripts/e2e/suites/forge/bisection.sh	linux	optional	mechanism	pass
 suites-forge-browser_markdown_csp	frankengit-root-doctrine-x2mv.4.11	single-node	scripts/e2e/suites/forge/browser_markdown_csp.sh	linux	optional	mechanism	pass

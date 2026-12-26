@@ -13,8 +13,8 @@ use fgit_forge::aggregate::AccountNumber;
 use fgit_node::account_export::format::{hex_32, json_quote_ecma262, parse_hex_32};
 use fgit_node::{
     AccountExportBounds, AccountExportCredential, AccountExportOptions, AccountExportRefusal,
-    PartExportEvent, export_account_from_storage, verify_account_export_by_reimport,
-    verify_manifest_files_offline,
+    AccountExportVerifyRefusal, GitDaemonSessionTimeout, PartExportEvent,
+    export_account_from_storage, verify_account_export_by_reimport, verify_manifest_files_offline,
 };
 use fgit_types::{PrincipalId, RepositoryId, TenantId};
 
@@ -31,6 +31,8 @@ usage: fg account export <identity-storage-root> <tenant-id> <identity-repositor
   [--max-comments <N>] [--max-discussions <N>] [--max-events <N>]
   [--max-pages-per-part <N>] [--max-page-bytes <N>] [--max-part-bytes <N>]
   [--max-total-bytes <N>] [--max-git-bundle-bytes <N>]
+  [--max-git-content-bytes <N>] [--max-git-objects <N>]
+  [--max-git-links <N>] [--max-git-refs <N>]
   [--max-releases <N>] [--max-attachments <N>]
   [--now-secs <unix-secs>]
   [--ndjson-log <path>] [--sha <commit-sha>]
@@ -38,7 +40,10 @@ usage: fg account verify-export <export-dir>
   [--confirm <manifest-sha256>]
   [--offline-only]
   [--fresh-storage-root <dir> --principal <32hex> --idempotency-prefix <text>]
-  [--ndjson-log <path>] [--sha <commit-sha>]";
+  [--ndjson-log <path>] [--sha <commit-sha>]
+time: each repository may take 300 seconds, all of its parts together;
+  fg --timeout-secs <seconds> account export|verify-export ... changes that
+  (the Git part of one repository takes at most 3600 seconds)";
 
 pub fn run_export(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
@@ -131,6 +136,12 @@ pub fn run_export(args: &[String]) -> Result<u8, String> {
             "--max-git-bundle-bytes" => {
                 bounds.max_git_bundle_bytes = parse_u64(val, "--max-git-bundle-bytes")?;
             }
+            "--max-git-content-bytes" => {
+                bounds.max_git_content_bytes = parse_u64(val, "--max-git-content-bytes")?;
+            }
+            "--max-git-objects" => bounds.max_git_objects = parse_u64(val, "--max-git-objects")?,
+            "--max-git-links" => bounds.max_git_links = parse_u64(val, "--max-git-links")?,
+            "--max-git-refs" => bounds.max_git_refs = parse_u64(val, "--max-git-refs")?,
             "--max-releases" => bounds.max_releases = parse_u64(val, "--max-releases")?,
             "--max-attachments" => bounds.max_attachments = parse_u64(val, "--max-attachments")?,
             "--now-secs" => now_secs = Some(parse_u64(val, "--now-secs")?),
@@ -163,6 +174,7 @@ pub fn run_export(args: &[String]) -> Result<u8, String> {
     };
     options.now_secs = now;
     options.bounds = bounds;
+    options.repository_timeout = repository_timeout()?;
     if !only_repos.is_empty() {
         options.only_repositories = Some(only_repos);
     }
@@ -254,7 +266,7 @@ pub fn run_export(args: &[String]) -> Result<u8, String> {
                     "\"refusal_cause\":{},\"message\":{}}}"
                 ),
                 json_quote_ecma262(&cause),
-                json_quote_ecma262(&refusal.to_string()),
+                json_quote_ecma262(&format!("{refusal}{}", advice(&refusal, &options.bounds))),
             );
             Ok(2)
         }
@@ -343,6 +355,7 @@ pub fn run_verify_export(args: &[String]) -> Result<u8, String> {
         principal,
         &idempotency_prefix,
         AdmissionLimits::default(),
+        repository_timeout()?,
     ) {
         Ok(receipt) => {
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -434,10 +447,37 @@ pub fn run_verify_export(args: &[String]) -> Result<u8, String> {
             eprintln!(
                 "{{\"type\":\"account_export_verify_refused\",\"verified\":false,\"refusal_cause\":{},\"message\":{}}}",
                 json_quote_ecma262(err.cause_code()),
-                json_quote_ecma262(&err.to_string()),
+                json_quote_ecma262(&match &err {
+                    AccountExportVerifyRefusal::TimeExpired { .. } => format!("{err}{MORE_TIME}"),
+                    _ => err.to_string(),
+                }),
             );
             Ok(2)
         }
+    }
+}
+
+const MORE_TIME: &str = "; fg --timeout-secs <seconds> account ... sets the time per repository";
+
+/// The global `--timeout-secs`, if the user gave one.
+fn repository_timeout() -> Result<Option<GitDaemonSessionTimeout>, String> {
+    fgit_cli::command_timeout_override_duration()
+        .map(GitDaemonSessionTimeout::try_new)
+        .transpose()
+        .map_err(|error| error.to_string())
+}
+
+/// The option of this command that moves the limit which ended it. A limit
+/// that no option can move gets no advice.
+fn advice(refusal: &AccountExportRefusal, bounds: &AccountExportBounds) -> String {
+    match refusal {
+        AccountExportRefusal::BoundExceeded { bound, limit, .. }
+            if bounds.value_of(*bound) == Some(*limit) =>
+        {
+            format!("; --{} sets this limit", bound.as_str().replace('_', "-"))
+        }
+        AccountExportRefusal::TimeExpired { .. } => MORE_TIME.to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -516,6 +556,11 @@ const fn refusal_target(
             part,
             ..
         }
+        | AccountExportRefusal::TimeExpired {
+            repository_id,
+            part,
+            ..
+        }
         | AccountExportRefusal::Source {
             repository_id,
             part,
@@ -538,11 +583,55 @@ fn parse_usize(raw: &str, flag: &str) -> Result<usize, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use fgit_node::{ExportBoundKind, ExportPartKind};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_refusal_names_the_option_only_if_that_option_set_the_limit() {
+        let bounds = AccountExportBounds::default();
+        let repository_id = RepositoryId::from_bytes([7; 16]);
+        let over = |bound, limit| AccountExportRefusal::BoundExceeded {
+            repository_id,
+            part: ExportPartKind::Git,
+            bound,
+            limit,
+            observed: limit + 1,
+        };
+        for (bound, option) in [
+            (ExportBoundKind::MaxIssues, "--max-issues"),
+            (ExportBoundKind::MaxPageBytes, "--max-page-bytes"),
+            (ExportBoundKind::MaxTotalBytes, "--max-total-bytes"),
+            (ExportBoundKind::MaxGitBundleBytes, "--max-git-bundle-bytes"),
+            (
+                ExportBoundKind::MaxGitContentBytes,
+                "--max-git-content-bytes",
+            ),
+            (ExportBoundKind::MaxGitObjects, "--max-git-objects"),
+            (ExportBoundKind::MaxGitLinks, "--max-git-links"),
+            (ExportBoundKind::MaxGitRefs, "--max-git-refs"),
+        ] {
+            let value = bounds.value_of(bound).unwrap();
+            let said = advice(&over(bound, value), &bounds);
+            assert_eq!(said, format!("; {option} sets this limit"));
+            assert!(EXPORT_USAGE.contains(&format!("[{option} <N>]")));
+            // The same bound with a fixed value of its own: no option helps.
+            assert_eq!(advice(&over(bound, value - 1), &bounds), "");
+        }
+        assert_eq!(
+            advice(&over(ExportBoundKind::InvalidPageSize, 100), &bounds),
+            ""
+        );
+        let late = AccountExportRefusal::TimeExpired {
+            repository_id,
+            part: ExportPartKind::Git,
+            allowed: std::time::Duration::from_secs(2),
+        };
+        assert!(advice(&late, &bounds).contains("fg --timeout-secs"));
+    }
 
     #[test]
     fn read_private_secret_enforces_mode_symlink_and_size_bounds() {
