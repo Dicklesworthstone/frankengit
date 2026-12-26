@@ -4,7 +4,9 @@ mod options;
 mod tests;
 
 use crate::commit_replay::hex;
-use crate::publication_support::{describe, quote, read_bundle, write_terminal_receipt};
+use crate::publication_support::{
+    describe, quote, read_bundle, refusal_text, undecided, write_terminal_receipt,
+};
 use fgit_authority::{MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, TxId};
@@ -61,7 +63,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 options.candidate,
                 &bundle,
             ))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| refusal_text(&error, error.is_overtaken()))?;
         let Some(first) = admitted.commands.first() else {
             return Err("admission returned no terminal rebase command".to_owned());
         };
@@ -89,9 +91,11 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             let cleanup = cleanup.map_or_else(String::new, |error| {
                 format!("; node shutdown also failed: {error}")
             });
-            Err(format!(
-                "rebase application did not return a complete receipt: {error}{cleanup}; an error is not evidence of non-commit. Use fg outcome with the original principal/key or retry identical source/onto/candidate inputs; do not change the key"
-            ))
+            Err(undecided("rebase application", &error, &cleanup).unwrap_or_else(|| {
+                format!(
+                    "rebase application did not return a complete receipt: {error}{cleanup}; an error is not evidence of non-commit. Use fg outcome with the original principal/key or retry identical source/onto/candidate inputs; do not change the key"
+                )
+            }))
         }
     }
 }

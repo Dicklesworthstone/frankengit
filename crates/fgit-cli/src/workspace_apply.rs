@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::{fs, io::Write};
 
 use super::publication_support::{
-    describe, parse_oid, quote, read_bundle, set_once, write_terminal_receipt,
+    describe, parse_oid, quote, read_bundle, refusal_text, set_once, undecided,
+    write_terminal_receipt,
 };
 
 const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
@@ -55,7 +56,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
                 options.candidate,
                 &input,
             ))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| refusal_text(&error, error.is_overtaken()))?;
         match result.commands.as_slice() {
             [command] => Ok((command.tx_id, command.terminal)),
             _ => Err(
@@ -71,9 +72,11 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             let cleanup = cleanup.as_ref().map_or_else(String::new, |error| {
                 format!("; node shutdown also failed: {error}")
             });
-            return Err(format!(
-                "no terminal outcome returned: {error}{cleanup}; this is not evidence of non-commit. Reconcile by retrying the identical bundle, expectations, principal and idempotency key; do not rerun the tool or change the key to recover this attempt"
-            ));
+            return Err(undecided("workspace update", &error, &cleanup).unwrap_or_else(|| {
+                format!(
+                    "no terminal outcome returned: {error}{cleanup}; this is not evidence of non-commit. Reconcile by retrying the identical bundle, expectations, principal and idempotency key; do not rerun the tool or change the key to recover this attempt"
+                )
+            }));
         }
     };
     let receipt = render_receipt(&options, tx_id, &terminal, cleanup.as_deref());

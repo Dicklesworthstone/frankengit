@@ -4,7 +4,7 @@ use super::GitHashAlgorithm;
 use super::{
     IdempotencyKey, LoopbackReceiveSession, MAX_BUNDLE_BYTES, NodeConfig, OneNode, Options,
     TerminalOutcome, TxId, Write, describe, finish_import, key_bytes, publish_new_bundle, quote,
-    read_bundle, require_absent,
+    read_bundle, refusal_text, require_absent, undecided,
 };
 
 mod file_backed;
@@ -217,7 +217,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                     &options.expected,
                     Default::default(),
                 ))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| refusal_text(&e, e.is_overtaken()))?;
             let first = result
                 .commands
                 .first()
@@ -291,9 +291,11 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
             let cleanup =
                 cleanup.map_or_else(String::new, |e| format!("; shutdown also failed: {e}"));
             Err(if common.import {
-                format!(
-                    "incremental import returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry identical inputs/key or use fg outcome"
-                )
+                undecided("incremental import", &error, &cleanup).unwrap_or_else(|| {
+                    format!(
+                        "incremental import returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry identical inputs/key or use fg outcome"
+                    )
+                })
             } else {
                 format!("incremental export failed: {error}{cleanup}; no bundle published")
             })

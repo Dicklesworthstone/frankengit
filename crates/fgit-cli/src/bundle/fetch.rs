@@ -2,8 +2,8 @@
 mod file_backed;
 
 use super::{
-    Key, MAX_BUNDLE_BYTES, describe, key_bytes, quote, read_bundle, set_once,
-    write_terminal_receipt,
+    Key, MAX_BUNDLE_BYTES, describe, key_bytes, quote, read_bundle, refusal_text, set_once,
+    undecided, write_terminal_receipt,
 };
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{BundleRefMapping, LoopbackReceiveSession, NodeConfig, OneNode};
@@ -221,7 +221,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                 &options.mappings,
                 Default::default(),
             ))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| refusal_text(&e, e.is_overtaken()))?;
         let first = result
             .commands
             .first()
@@ -247,10 +247,15 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
             &terminal,
             cleanup.as_deref(),
         ),
-        Err(error) => Err(format!(
-            "bundle fetch returned no terminal outcome: {error}{}; this is not evidence of non-commit. Retry the same canonical updates and key, or use fg outcome",
-            cleanup.map_or_else(String::new, |e| format!("; node shutdown also failed: {e}"))
-        )),
+        Err(error) => {
+            let cleanup =
+                cleanup.map_or_else(String::new, |e| format!("; node shutdown also failed: {e}"));
+            Err(undecided("bundle fetch", &error, &cleanup).unwrap_or_else(|| {
+                format!(
+                    "bundle fetch returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry the same canonical updates and key, or use fg outcome"
+                )
+            }))
+        }
     }
 }
 fn hex(bytes: &[u8]) -> String {

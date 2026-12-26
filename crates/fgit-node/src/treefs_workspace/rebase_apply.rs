@@ -5,14 +5,9 @@
 use super::{CandidateEnvelope, MAX_BUNDLE_BYTES, MAX_CANDIDATE_BYTES, invalid, receive_error};
 use crate::receive_staging::ReceiveStaging;
 use crate::{NodeRequestContext, NodeWorkspaceRefusal, OneNode, VerifiedFabricPackSource};
+use fgit_admission::AdmissionResult;
 use fgit_admission::evidence::AdmissionAuthentication;
-use fgit_admission::{
-    AdmissionContext, AdmissionLimits, AdmissionResult, CommandOutcome, SessionMapping,
-};
-use fgit_authority::{
-    ExpectedOld, IdempotencyKey, OutcomeLookup, ProposedNew, RECEIVE_ADMISSION_SCHEMA, RefCommand,
-    SealAttempt, SemanticRequest,
-};
+use fgit_authority::IdempotencyKey;
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParsedObject, parse_object_body};
 use fgit_types::{GitOid, PrincipalId, RefName};
 use std::cell::Cell;
@@ -45,6 +40,8 @@ impl OneNode {
     /// recovers that request before current serving, quota or object checks.
     /// An uncertain return never establishes non-commit: use the original
     /// principal/key with `recover_transaction_in`, or retry identical inputs.
+    /// A rebase that another transaction overtakes is checked again at the newer
+    /// head and never refused for having lost.
     pub async fn apply_rebase_bundle_durable_in(
         &self,
         request: &NodeRequestContext,
@@ -91,50 +88,18 @@ impl OneNode {
         }
         let key = IdempotencyKey::new(idempotency_key.to_vec())
             .map_err(|_| invalid("invalid bounded rebase idempotency key"))?;
-        let semantic = SemanticRequest::build(
-            RECEIVE_ADMISSION_SCHEMA,
-            self.object_format,
-            true,
-            vec![RefCommand {
-                name: reference.clone(),
-                expected_old: ExpectedOld::Exactly(expected_source),
-                proposed_new: ProposedNew::Update(expected_candidate),
-                force: false,
-            }],
-            vec![],
-            vec![],
-        )
-        .map_err(|_| invalid("invalid rebase ref transaction"))?;
-        let attempt = SealAttempt {
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            authenticated_principal_id: principal_id,
-            idempotency_key: key.clone(),
-            request: semantic,
-        };
-        let admission_error = |error| {
-            receive_error(crate::NodeReceiveTransportRefusal::Admission(Box::new(
-                error,
-            )))
-        };
-        let (tx_id, _) = attempt
-            .derive()
-            .map_err(|error| admission_error(error.into()))?;
-        if let OutcomeLookup::Decided(terminal) = self
-            .resolve_outcome_checkpointed_in(request, tx_id)
-            .await
-            .map_err(|error| admission_error(error.into()))?
+        if let Some(result) = self
+            .recover_source_publication_in(
+                request,
+                principal_id,
+                &key,
+                reference,
+                expected_source,
+                expected_candidate,
+            )
+            .await?
         {
-            fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
-                .await
-                .map_err(|error| admission_error(error.into()))?;
-            return Ok(AdmissionResult {
-                session: SessionMapping {
-                    atomic: true,
-                    tx_ids: vec![tx_id],
-                },
-                commands: vec![CommandOutcome { tx_id, terminal }],
-            });
+            return Ok(result);
         }
         self.receive_publication_admitted().map_err(receive_error)?;
         self.push_quota
@@ -241,47 +206,27 @@ impl OneNode {
                 .map_err(Self::map_capacity_error)
                 .map_err(receive_error)?;
         }
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id,
-            idempotency_key: key,
-            object_format: self.object_format,
-        };
-        let cost = crate::joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
-        let joint_permit = self
-            .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Foreground, cost)
-            .await
-            .map_err(|err| receive_error(crate::NodeReceiveTransportRefusal::JointBudget(err)))?;
-        let outcome = self
-            .admit_basis_bound_validated_receive_with_authentication_in(
+        let result = self
+            .publish_reviewed_candidate_in(
                 request,
-                &context,
-                &validated,
-                AdmissionLimits::default(),
-                Some(&staging),
-                authentication,
+                crate::AuthenticatedReceiveSession::new(principal_id, key)
+                    .with_authentication(authentication),
+                None,
+                reference,
+                expected_source,
+                &envelope,
+                &staging,
+                validated,
             )
-            .await
-            .map_err(admission_error);
-        match &outcome {
-            Ok(result) => {
-                joint_permit.complete_full();
-                self.settle_object_and_forge_capacity_guard_in(
-                    request,
-                    capacity_guard,
-                    Self::first_committed_rcr_id(result),
-                    staged_delta_bytes,
-                    0,
-                )
-                .await;
-            }
-            Err(_) if !request.is_live() => {
-                joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
-            }
-            Err(_) => joint_permit.fail(fgit_resource::ResourceVector::ZERO),
-        }
-        outcome
+            .await?;
+        self.settle_object_and_forge_capacity_guard_in(
+            request,
+            capacity_guard,
+            Self::first_committed_rcr_id(&result),
+            staged_delta_bytes,
+            0,
+        )
+        .await;
+        Ok(result)
     }
 }

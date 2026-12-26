@@ -14,13 +14,14 @@ pub use bundle_review::BundleInspectionRefusal;
 
 use super::{NodeWorkspaceRefusal, workspace_request_live};
 use crate::VerifiedFabricPackSource;
-use crate::agent_credentials::SourcePublicationRequest;
+use crate::agent_credentials::{SourcePublicationProof, SourcePublicationRequest};
 use crate::quarantine_validator::ProductionReceiveQuarantineHandoff;
 use crate::receive_staging::ReceiveStaging;
 use crate::{LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode};
 use fgit_admission::evidence::AdmissionAuthentication;
 use fgit_admission::{
-    AdmissionLimits, AdmissionResult, BasisBoundValidatedReceive, CommandOutcome, SessionMapping,
+    AdmissionContext, AdmissionLimits, AdmissionResult, BasisBoundValidatedReceive, CommandOutcome,
+    SessionMapping,
 };
 use fgit_authority::{
     ExpectedOld, IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, OutcomeLookup, ProposedNew,
@@ -412,7 +413,7 @@ impl OneNode {
                 .map_err(Self::map_capacity_error)
                 .map_err(receive_error)?;
         }
-        if let Some(publication) = publication {
+        let scoped = if let Some(publication) = publication {
             publication.check_context(self, request)?;
             // The verifier reads actual canonical and privately staged Git
             // bytes. Neither a patch summary nor a caller path list can select
@@ -457,52 +458,23 @@ impl OneNode {
                     )))
                 })?
             };
-            let proof = publication.bind_paths(reference, paths);
-            let context = fgit_admission::AdmissionContext {
-                head_key: self.head_key.clone(),
-                tenant_id: self.tenant_id,
-                repository_id: self.repository_id,
-                principal_id,
-                idempotency_key: key,
-                object_format: self.object_format,
-            };
-            let result = self
-                .admit_basis_bound_scoped_source_receive_in(
-                    request,
-                    &context,
-                    &validated,
-                    Some(&staging),
-                    &proof,
-                    AdmissionLimits::default(),
-                )
-                .await
-                .map_err(|error| {
-                    receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)))
-                })?;
-            self.settle_object_and_forge_capacity_guard_in(
-                request,
-                capacity_guard,
-                Self::first_committed_rcr_id(&result),
-                staged_delta_bytes,
-                0,
-            )
-            .await;
-            return Ok(result);
-        }
-        let session = LoopbackReceiveSession::Authenticated(
-            crate::AuthenticatedReceiveSession::new(principal_id, key)
-                .with_authentication(authentication),
-        );
+            Some(publication.bind_paths(reference, paths))
+        } else {
+            None
+        };
         let result = self
-            .admit_basis_bound_loopback_receive_publishing_in(
+            .publish_reviewed_candidate_in(
                 request,
-                &session,
-                &validated,
-                AdmissionLimits::default(),
-                Some(&staging),
+                crate::AuthenticatedReceiveSession::new(principal_id, key)
+                    .with_authentication(authentication),
+                scoped.as_ref(),
+                reference,
+                expected_base,
+                &envelope,
+                &staging,
+                validated,
             )
-            .await
-            .map_err(receive_error)?;
+            .await?;
         self.settle_object_and_forge_capacity_guard_in(
             request,
             capacity_guard,
@@ -512,6 +484,111 @@ impl OneNode {
         )
         .await;
         Ok(result)
+    }
+
+    /// Publish a reviewed candidate that is `validated` and held in `staging`.
+    ///
+    /// Another transaction may be published first. The same envelope is then
+    /// checked again at the newer head, destination and prerequisites included,
+    /// and is never refused for having lost (section 5.2 of the normative
+    /// contract, frankengit-dbez4). What the caller read from the candidate's
+    /// own commits still holds, because their names commit to their bytes. That
+    /// includes the changed paths of an agent's `scoped` publication; admission
+    /// checks the agent's grant against them at every head. If every round is
+    /// lost, nothing is decided and [`NodeWorkspaceRefusal::is_overtaken`]
+    /// tells the caller so.
+    async fn publish_reviewed_candidate_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: crate::AuthenticatedReceiveSession,
+        scoped: Option<&SourcePublicationProof>,
+        reference: &RefName,
+        expected_old: GitOid,
+        envelope: &CandidateEnvelope<'_>,
+        staging: &ReceiveStaging,
+        mut validated: BasisBoundValidatedReceive,
+    ) -> Result<AdmissionResult, NodeWorkspaceRefusal> {
+        let principal_id = authenticated.principal_id();
+        let key = authenticated.client_idempotency_key().clone();
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id,
+            idempotency_key: key.clone(),
+            object_format: self.object_format,
+        };
+        let session = LoopbackReceiveSession::Authenticated(authenticated);
+        let limits = AdmissionLimits::default();
+        let mut rounds = 1..limits.max_cas_replans;
+        let error = loop {
+            validated = validated.returning_a_moved_basis();
+            #[cfg(test)]
+            crate::tests::rival_publication::publish_next(self).await;
+            let admitted = if let Some(proof) = scoped {
+                Box::pin(self.admit_basis_bound_scoped_source_receive_in(
+                    request,
+                    &context,
+                    &validated,
+                    Some(staging),
+                    proof,
+                    limits,
+                ))
+                .await
+                .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+            } else {
+                Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
+                    request,
+                    &session,
+                    &validated,
+                    limits,
+                    Some(staging),
+                ))
+                .await
+            };
+            let error = match admitted.map_err(receive_error) {
+                Ok(result) => return Ok(result),
+                Err(error) => error,
+            };
+            if !error.is_overtaken() || rounds.next().is_none() {
+                break error;
+            }
+            #[cfg(test)]
+            crate::tests::rival_publication::publish_before_checks(self).await;
+            validated = match self
+                .quarantine_bound_envelope_in(
+                    request,
+                    reference,
+                    expected_old,
+                    envelope,
+                    &[],
+                    Some(staging),
+                )
+                .await
+            {
+                Ok((newer, _)) => newer,
+                // Without the newer head the last answer stands.
+                Err(NodeWorkspaceRefusal::Authority(_)) => break error,
+                Err(refused) => break refused,
+            };
+        };
+        // The same request, sent twice, may have been decided during these
+        // checks. That decision is the answer, not what they found since.
+        if workspace_request_live(request)
+            && let Ok(Some(result)) = self
+                .recover_source_publication_in(
+                    request,
+                    principal_id,
+                    &key,
+                    reference,
+                    expected_old,
+                    envelope.candidate,
+                )
+                .await
+        {
+            return Ok(result);
+        }
+        Err(error)
     }
 
     /// Observe the original terminal outcome of one reviewed workspace update.

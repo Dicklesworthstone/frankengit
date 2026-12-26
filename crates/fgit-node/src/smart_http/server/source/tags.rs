@@ -130,10 +130,6 @@ fn read_error(error: NodeWorkspaceRefusal) -> ApiError {
     }
 }
 fn publication_error(error: NodeWorkspaceRefusal) -> ApiError {
-    if error.is_overtaken() {
-        // Nothing was decided, so the identical request may be sent again.
-        return ApiError::new(Status::Unavailable, "overtaken_retry_same_key");
-    }
     match error {
         NodeWorkspaceRefusal::WorkspacePublication(source) => admission_error(*source),
         NodeWorkspaceRefusal::RefUnavailable => ApiError::not_found(),

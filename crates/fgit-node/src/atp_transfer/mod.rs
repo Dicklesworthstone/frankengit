@@ -515,6 +515,27 @@ impl std::fmt::Display for AtpTransferRefusal {
 
 impl std::error::Error for AtpTransferRefusal {}
 
+impl AtpTransferRefusal {
+    /// Other transactions were published during every check of this import.
+    /// Nothing was decided: the same command with the same key can be sent
+    /// again.
+    #[must_use]
+    pub fn is_overtaken(&self) -> bool {
+        matches!(
+            self,
+            Self::Receive(refusal)
+                if matches!(
+                    &**refusal,
+                    NodeReceiveTransportRefusal::Admission(error)
+                        if matches!(
+                            **error,
+                            fgit_admission::AdmissionError::ValidationBasisMoved
+                        )
+                )
+        )
+    }
+}
+
 impl From<AtpWireError> for AtpTransferRefusal {
     fn from(error: AtpWireError) -> Self {
         Self::Wire(error)
@@ -2573,14 +2594,17 @@ impl OneNode {
             .materialize_admission_in(request)
             .await
             .map_err(|e| AtpTransferRefusal::Authority(Box::new(e)))?;
-        if commands.iter().any(|command| {
-            materialized
-                .snapshot()
-                .hidden_refs
-                .hides(command.name.as_bytes())
-        }) {
-            return Err(AtpTransferRefusal::RefUnavailable);
-        }
+        let destinations_visible = |selected: &crate::MaterializedAdmission| {
+            let hidden = &selected.snapshot().hidden_refs;
+            if commands
+                .iter()
+                .any(|command| hidden.hides(command.name.as_bytes()))
+            {
+                return Err(AtpTransferRefusal::RefUnavailable);
+            }
+            Ok(())
+        };
+        destinations_visible(&materialized)?;
 
         let input_root_bytes: [u8; 32] = *materialized
             .basis()
@@ -2623,20 +2647,24 @@ impl OneNode {
         let pack_limits = self.effective_atp_pack_limits();
         let exhaustion = Cell::new(None);
         let source = self.atp_fabric_source(request, &pack_limits, &exhaustion);
-        let visible = crate::upload_visibility::bundle_visible_closure(
-            &source,
-            materialized.selected_closure().closure(),
-            materialized
-                .snapshot()
-                .refs
-                .iter()
-                .filter(|(name, _)| !materialized.snapshot().hidden_refs.hides(name.as_bytes()))
-                .map(|(_, id)| *id),
-            &pack_limits,
-        )
-        .map_err(|e| AtpTransferRefusal::BundleGraph(Box::new(e)))?;
-        let reused_closure_root = permitted_object_closure_root(&visible)
-            .map_err(|_| AtpTransferRefusal::InvalidQuery("receiver visible closure root"))?;
+        let visible_at = |selected: &crate::MaterializedAdmission| {
+            let visible = crate::upload_visibility::bundle_visible_closure(
+                &source,
+                selected.selected_closure().closure(),
+                selected
+                    .snapshot()
+                    .refs
+                    .iter()
+                    .filter(|(name, _)| !selected.snapshot().hidden_refs.hides(name.as_bytes()))
+                    .map(|(_, id)| *id),
+                &pack_limits,
+            )
+            .map_err(|e| AtpTransferRefusal::BundleGraph(Box::new(e)))?;
+            let root = permitted_object_closure_root(&visible)
+                .map_err(|_| AtpTransferRefusal::InvalidQuery("receiver visible closure root"))?;
+            Ok::<_, AtpTransferRefusal>((visible, root))
+        };
+        let (visible, reused_closure_root) = visible_at(&materialized)?;
 
         let cache_grant = repository_cache_grant(
             self.tenant_id,
@@ -3232,35 +3260,12 @@ impl OneNode {
                 })
                 .collect::<Result<Vec<_>, AtpTransferRefusal>>()?;
 
-            let source_receipt = SourceImportReceipt {
-                object_format: self.object_format,
-                object_count: u32::try_from(closure.objects().len())
-                    .map_err(|_| AtpTransferRefusal::InvalidQuery("object count overflow"))?,
-                delete_only: false,
-                origin: SourceImportOrigin::AtpGitTransfer {
-                    manifest_digest: m_digest,
-                    reused_objects: u32::try_from(reused_oids.len())
-                        .map_err(|_| AtpTransferRefusal::InvalidQuery("reused count overflow"))?,
-                    staged_objects: u32::try_from(staged_oids.len())
-                        .map_err(|_| AtpTransferRefusal::InvalidQuery("staged count overflow"))?,
-                    reused_closure_root,
-                },
-            };
-            let validated = validate_source_import_at_basis(
-                &updates,
-                &source_receipt,
-                ValidatedClosure {
-                    object_closure_root,
-                    objects: closure.objects().clone(),
-                },
-                materialized.basis(),
-            )
-            .map_err(|_| AtpTransferRefusal::InvalidQuery("basis-bound ATP closure"))?;
-
-            if !live() {
-                drop(staging);
-                return Err(StepOutcomeError::Cancelled);
-            }
+            let object_count = u32::try_from(closure.objects().len())
+                .map_err(|_| AtpTransferRefusal::InvalidQuery("object count overflow"))?;
+            let reused_objects = u32::try_from(reused_oids.len())
+                .map_err(|_| AtpTransferRefusal::InvalidQuery("reused count overflow"))?;
+            let staged_objects = u32::try_from(staged_oids.len())
+                .map_err(|_| AtpTransferRefusal::InvalidQuery("staged count overflow"))?;
 
             let context = AdmissionContext {
                 head_key: self.head_key.clone(),
@@ -3275,16 +3280,73 @@ impl OneNode {
                 .map_err(admission_err)?
                 .with_authentication(authenticated.authentication());
 
-            let admission = Box::pin(admit_basis_bound_source_import_async(
-                &self.authority,
-                request.authority(),
-                &context,
-                &validated,
-                limits,
-                &projection,
-            ))
-            .await
-            .map_err(admission_err)?;
+            // Section 5.2 of the normative contract: an import that lost the
+            // race for the head is checked again at the newer one, and never
+            // refused for having lost (frankengit-dbez4).
+            let mut basis = materialized.basis().clone();
+            let mut reused_closure_root = reused_closure_root;
+            let mut rounds = 1..limits.max_cas_replans;
+            let admission = loop {
+                let source_receipt = SourceImportReceipt {
+                    object_format: self.object_format,
+                    object_count,
+                    delete_only: false,
+                    origin: SourceImportOrigin::AtpGitTransfer {
+                        manifest_digest: m_digest,
+                        reused_objects,
+                        staged_objects,
+                        reused_closure_root,
+                    },
+                };
+                let validated = validate_source_import_at_basis(
+                    &updates,
+                    &source_receipt,
+                    ValidatedClosure {
+                        object_closure_root,
+                        objects: closure.objects().clone(),
+                    },
+                    &basis,
+                )
+                .map_err(|_| AtpTransferRefusal::InvalidQuery("basis-bound ATP closure"))?
+                .returning_a_moved_basis();
+                if !live() {
+                    return Err(StepOutcomeError::Cancelled);
+                }
+                #[cfg(test)]
+                crate::tests::rival_publication::publish_next(self).await;
+                let overtaken = match Box::pin(admit_basis_bound_source_import_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    &validated,
+                    limits,
+                    &projection,
+                ))
+                .await
+                .map_err(admission_err)
+                {
+                    Err(error) if error.is_overtaken() => error,
+                    settled => break settled?,
+                };
+                if rounds.next().is_none() {
+                    return Err(overtaken.into());
+                }
+                // Without the newer head the last answer stands: nothing was
+                // decided, and sending the same package again is safe.
+                let Ok(newer) = self.materialize_admission_in(request).await else {
+                    return Err(overtaken.into());
+                };
+                destinations_visible(&newer)?;
+                // The import may borrow what the receiver showed at the first
+                // head. If some of that is no longer visible, only a new
+                // reconstruction can say whether it was needed.
+                let (still_visible, root) = visible_at(&newer)?;
+                if !visible.objects().is_subset(still_visible.objects()) {
+                    return Err(overtaken.into());
+                }
+                basis = newer.basis().clone();
+                reused_closure_root = root;
+            };
             Ok((admission, staged_delta_bytes))
         }
         .await;

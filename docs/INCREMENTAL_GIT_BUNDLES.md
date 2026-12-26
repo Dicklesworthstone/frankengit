@@ -177,10 +177,16 @@ and cannot borrow from destination storage.
 
 Admission consumes a basis-bound source-import proof. Its receipt records the
 actual native pack checksum, strong pack digest, pack length, and prerequisite
-closure commitment. Both initial planning and authority-CAS replanning reject a
-changed selecting head; stale borrowed evidence cannot silently move onto a new
-snapshot. The existing canonical driver still owns authentication, current
-policy, exact old-tip leases, atomic refusal, and terminal publication.
+closure commitment. Neither initial planning nor authority-CAS replanning accepts
+a changed selecting head, so borrowed evidence cannot silently move onto a new
+snapshot. The import then selects the newer head, establishes there again that
+every declared prerequisite is visible and every destination available, and
+admits the same request with a new proof. A prerequisite that disappeared in
+between is refused exactly as if it had been missing from the start. The existing
+canonical driver still owns authentication, current policy, exact old-tip leases,
+atomic refusal, and terminal publication. See
+[When another transaction is published first](NATIVE_GIT_BUNDLES.md#when-another-transaction-is-published-first)
+for the bound on these rounds and the answer when it is reached.
 
 Verification scratch is owned under the node and removed before admission.
 Selected uploads use the existing synced private staging until normal admission
@@ -282,9 +288,10 @@ Embedding callers use `OneNode::fetch_incremental_git_bundle_reader_durable_in`
 or `fetch_incremental_git_bundle_reader_controlled_in` with `BundleRefMapping`
 values and `StreamIncrementalBundleImportQuery`. The selecting authority basis
 is part of the admission evidence, including for ancestry inside prerequisite
-history. Initial admission and a later CAS replan both reject stale borrowed
-evidence. A fresh attempt can revalidate the same semantic request at the new
-basis; it must preserve its exact key and old/new commands.
+history. Evidence for a displaced head is never admitted: the call checks the same
+semantic request again at the newer head, under its original key and old/new
+commands. `StreamBundleImportRefusal::is_overtaken` tells a caller that every
+round was overtaken and nothing was decided.
 
 The output remains `git_bundle_fetch`. Transaction identity binds the canonical
 destination/old/new commands, principal, and exact key. It does not bind mapping
@@ -309,7 +316,8 @@ bash scripts/verify_incremental_bundle.sh
 
 It checks the real CLI, bounded parser cases, native file-backed transfer,
 empty packs, thin REF_DELTA input, missing/wrong/undeclared/disconnected originals,
-atomic stale-lease refusal, restart recovery, quota-independent replay, mandatory
+atomic stale-lease refusal, a competing publication between check and admission,
+restart recovery, quota-independent replay, mandatory
 protection, and the original full/mapped bundle regressions. The fresh-process
 campaign independently decodes the exact emitted native objects for both hash
 domains and both buffered and streaming export profiles. Its native commands run

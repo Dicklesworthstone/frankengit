@@ -768,6 +768,7 @@ impl ValidatedSourceImport {
 pub struct BasisBoundValidatedSourceImport {
     validated: ValidatedSourceImport,
     validation_basis: RepositoryAuthorityHeadId,
+    on_moved_basis: OnMovedBasis,
 }
 
 impl BasisBoundValidatedSourceImport {
@@ -787,6 +788,16 @@ impl BasisBoundValidatedSourceImport {
     #[must_use]
     pub const fn validation_basis(&self) -> RepositoryAuthorityHeadId {
         self.validation_basis
+    }
+
+    /// Hands a moved basis back to the importer instead of deciding it, as
+    /// [`BasisBoundValidatedReceive::returning_a_moved_basis`] does for a
+    /// receive. The importer establishes the visibility of every borrowed
+    /// object again at the new head; it must bound its own rounds.
+    #[must_use]
+    pub const fn returning_a_moved_basis(mut self) -> Self {
+        self.on_moved_basis = OnMovedBasis::Return;
+        self
     }
 }
 
@@ -840,6 +851,7 @@ pub fn validate_source_import_at_basis(
     Ok(BasisBoundValidatedSourceImport {
         validated: validate_source_import_closure(updates, receipt, closure)?,
         validation_basis: basis.id(),
+        on_moved_basis: OnMovedBasis::Refuse,
     })
 }
 
@@ -1032,7 +1044,7 @@ fn basis_bound_source_import_input(
         // No receive-validator commitment is synthesized for source custody.
         // A different head requires fresh prerequisite verification.
         authority: None,
-        on_moved: OnMovedBasis::Refuse,
+        on_moved: validated.on_moved_basis,
     });
     input
 }

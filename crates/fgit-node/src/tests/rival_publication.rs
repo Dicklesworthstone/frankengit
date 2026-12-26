@@ -22,8 +22,8 @@ pub fn meet(rivals: Vec<Rival>) {
     WAITING.set(rivals.into());
 }
 
-/// Lets the next branch command meet a rival after it has looked for an
-/// earlier decision and before it checks anything.
+/// Lets a command meet a rival after it has looked for an earlier decision and
+/// before its next checks.
 pub fn meet_before_checks(rival: Rival) {
     BEFORE_CHECKS.set(Some(rival));
 }
@@ -33,7 +33,7 @@ pub fn waiting() -> usize {
     WAITING.with_borrow(VecDeque::len)
 }
 
-/// Called once by a branch command before its first round.
+/// Called by a publishing command before it checks anything at a head.
 pub async fn publish_before_checks(node: &OneNode) {
     if let Some(rival) = BEFORE_CHECKS.take() {
         rival(node).await;

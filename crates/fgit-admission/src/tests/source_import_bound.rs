@@ -473,6 +473,58 @@ impl AdmissionProjection for RacingProjection<'_> {
 }
 
 #[test]
+fn an_importer_that_asks_for_it_gets_a_moved_basis_back_undecided() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        let (store, backing, projection, context) = fixture(format);
+        let proof = bound(&store, &context).returning_a_moved_basis();
+        advance(&store, &context, &projection);
+        let (moved, _, _) = read_basis(&store, &context.head_key).unwrap();
+        for returned in [
+            admit_basis_bound_source_import(
+                &store,
+                &context,
+                &proof,
+                AdmissionLimits::default(),
+                &projection,
+            ),
+            poll_ready(admit_basis_bound_source_import_async(
+                &AsyncView(&store),
+                &(),
+                &context,
+                &proof,
+                AdmissionLimits::default(),
+                &projection,
+            )),
+        ] {
+            assert!(
+                matches!(returned, Err(AdmissionError::ValidationBasisMoved)),
+                "{returned:?}"
+            );
+        }
+        let (current, _, _) = read_basis(&store, &context.head_key).unwrap();
+        assert_eq!(current, moved, "no decision and no new head");
+
+        // The same request under the same key, checked at the newer head.
+        let again = bound(&store, &context).returning_a_moved_basis();
+        let result = committed(admit_basis_bound_source_import(
+            &store,
+            &context,
+            &again,
+            AdmissionLimits::default(),
+            &projection,
+        ));
+        assert_eq!(result.session.tx_ids.len(), 1);
+        let refs = selected_refs(&store, &context, &backing);
+        for name in [IMPORTED, COPY] {
+            assert_eq!(
+                refs.refs().get(&RefName::try_new(name).unwrap()),
+                Some(&native_oid(format, CANDIDATE))
+            );
+        }
+    }
+}
+
+#[test]
 fn a_cas_loser_cannot_reuse_prerequisite_authority_from_the_displaced_head() {
     for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
         let (store, backing, projection, context) = fixture(format);

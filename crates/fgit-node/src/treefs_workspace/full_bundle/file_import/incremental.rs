@@ -7,9 +7,9 @@ use std::io::{BufReader, Read, Seek};
 use std::time::{Duration, Instant};
 
 use fgit_admission::{
-    AdmissionContext, AdmissionLimits, AdmissionResult, BasisBoundValidatedSourceImport,
-    CanonicalRefState, CommandOutcome, PermittedObjectClosure, SessionMapping, SourceImportOrigin,
-    SourceImportReceipt, SourceRefUpdate, ValidatedClosure, admit_basis_bound_source_import_async,
+    AdmissionContext, AdmissionLimits, AdmissionResult, CanonicalRefState, CommandOutcome,
+    PermittedObjectClosure, SessionMapping, SourceImportOrigin, SourceImportReceipt,
+    SourceRefUpdate, ValidatedClosure, admit_basis_bound_source_import_async,
     permitted_object_closure_root, validate_source_import_at_basis,
 };
 use fgit_authority::{
@@ -25,7 +25,7 @@ use crate::received_pack::placement::PlacementBoundPack;
 use crate::source_retrieval::integrity::bundle_verify::{
     BundleOriginalSource, BundleVerifyError, prepare_incremental_bundle_reader_capturing,
 };
-use crate::{LoopbackReceiveSession, NodeRequestContext, OneNode};
+use crate::{LoopbackReceiveSession, MaterializedAdmission, NodeRequestContext, OneNode};
 
 use super::originals::SelectedBundleOriginals;
 use super::{
@@ -328,21 +328,27 @@ impl OneNode {
         let (tx_id, _) = attempt
             .derive()
             .map_err(|error| admission_error(error.into()))?;
-        if let OutcomeLookup::Decided(terminal) = self
-            .resolve_outcome_checkpointed_in(request, tx_id)
-            .await
-            .map_err(|error| admission_error(error.into()))?
-        {
+        let decided = async || -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+            let OutcomeLookup::Decided(terminal) = self
+                .resolve_outcome_checkpointed_in(request, tx_id)
+                .await
+                .map_err(|error| admission_error(error.into()))?
+            else {
+                return Ok(None);
+            };
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|error| admission_error(error.into()))?;
-            return Ok(AdmissionResult {
+            Ok(Some(AdmissionResult {
                 session: SessionMapping {
                     atomic: true,
                     tx_ids: vec![tx_id],
                 },
                 commands: vec![CommandOutcome { tx_id, terminal }; commands.len()],
-            });
+            }))
+        };
+        if let Some(result) = decided().await? {
+            return Ok(result);
         }
         checkpoint(live)?;
         self.receive_publication_admitted().map_err(receive_error)?;
@@ -357,28 +363,41 @@ impl OneNode {
             )
             .await
             .map_err(receive_error)?;
+        #[cfg(test)]
+        crate::tests::rival_publication::publish_before_checks(self).await;
         let materialized = self
             .materialize_admission_in(request)
             .await
             .map_err(|error| NodeWorkspaceRefusal::Authority(Box::new(error)))?;
-        if commands.iter().any(|command| {
-            materialized
-                .snapshot()
-                .hidden_refs
-                .hides(command.name.as_bytes())
-        }) {
-            return Err(NodeWorkspaceRefusal::RefUnavailable.into());
-        }
+        let destinations_visible = |selected: &MaterializedAdmission| {
+            let hidden = &selected.snapshot().hidden_refs;
+            if commands
+                .iter()
+                .any(|command| hidden.hides(command.name.as_bytes()))
+            {
+                return Err(NodeWorkspaceRefusal::RefUnavailable);
+            }
+            Ok(())
+        };
         checkpoint(live)?;
-        let mut originals = SelectedBundleOriginals::new(
-            self,
-            request,
-            &materialized,
-            header.prerequisites(),
-            &query.limits,
-            maximum_original_bytes,
-            live,
-        )?;
+        let checked = destinations_visible(&materialized)
+            .map_err(StreamBundleImportRefusal::from)
+            .and_then(|()| {
+                SelectedBundleOriginals::new(
+                    self,
+                    request,
+                    &materialized,
+                    header.prerequisites(),
+                    &query.limits,
+                    maximum_original_bytes,
+                    live,
+                )
+            });
+        let mut originals = match checked {
+            Ok(originals) => originals,
+            // Sent twice, the request may have been decided since the look-up.
+            Err(refused) => return decided().await.ok().flatten().ok_or(refused),
+        };
         let original_closure =
             PermittedObjectClosure::new(originals.objects().keys().copied().collect());
         let prerequisite_closure_root = permitted_object_closure_root(&original_closure)
@@ -517,21 +536,15 @@ impl OneNode {
                     prerequisite_closure_root,
                 },
             };
-            let validated = validate_source_import_at_basis(
-                &updates,
-                &receipt,
-                ValidatedClosure {
-                    object_closure_root,
-                    objects: closure.objects().clone(),
-                },
-                materialized.basis(),
-            )
-            .map_err(|_| StreamBundleImportRefusal::InvalidQuery("basis-bound native closure"))?;
-            Ok::<BasisBoundValidatedSourceImport, StreamBundleImportRefusal>(validated)
+            let closure = ValidatedClosure {
+                object_closure_root,
+                objects: closure.objects().clone(),
+            };
+            Ok::<_, StreamBundleImportRefusal>((updates, receipt, closure))
         })();
         let cleanup = plan.finish();
-        let validated = match (prepared, cleanup) {
-            (Ok(validated), Ok(())) => validated,
+        let (updates, receipt, closure) = match (prepared, cleanup) {
+            (Ok(prepared), Ok(())) => prepared,
             (Err(cause), Ok(())) => return Err(cause),
             (Ok(_), Err(error)) => return Err(error.into()),
             (Err(cause), Err(cleanup)) => {
@@ -568,16 +581,72 @@ impl OneNode {
             .durable_admission_projection_publishing(&context, Some(&staging))
             .map_err(admission_error)?
             .with_authentication(authenticated.authentication());
-        let result = Box::pin(admit_basis_bound_source_import_async(
-            &self.authority,
-            request.authority(),
-            &context,
-            &validated,
-            limits,
-            &projection,
-        ))
-        .await
-        .map_err(admission_error)?;
+        // Section 5.2 of the normative contract: an import that lost the race for
+        // the head is checked again at the newer one, and never refused for
+        // having lost (frankengit-dbez4).
+        let checked_and_published = async {
+            let mut selected = materialized;
+            let mut rounds = 1..limits.max_cas_replans;
+            loop {
+                let validated = validate_source_import_at_basis(
+                    &updates,
+                    &receipt,
+                    closure.clone(),
+                    selected.basis(),
+                )
+                .map_err(|_| StreamBundleImportRefusal::InvalidQuery("basis-bound native closure"))?
+                .returning_a_moved_basis();
+                #[cfg(test)]
+                crate::tests::rival_publication::publish_next(self).await;
+                let overtaken = match Box::pin(admit_basis_bound_source_import_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    &validated,
+                    limits,
+                    &projection,
+                ))
+                .await
+                .map_err(admission_error)
+                {
+                    Err(error) if error.is_overtaken() => error,
+                    settled => return Ok(settled?),
+                };
+                if rounds.next().is_none() {
+                    return Err(overtaken.into());
+                }
+                #[cfg(test)]
+                crate::tests::rival_publication::publish_before_checks(self).await;
+                // Without the newer head the last answer stands: nothing was
+                // decided, and sending the same bundle again is safe.
+                let Ok(newer) = self.materialize_admission_in(request).await else {
+                    return Err(overtaken.into());
+                };
+                destinations_visible(&newer)?;
+                // The names of the prerequisites commit to every object that was
+                // borrowed through them. What has to hold again is that the
+                // prerequisites themselves are visible.
+                SelectedBundleOriginals::new(
+                    self,
+                    request,
+                    &newer,
+                    header.prerequisites(),
+                    &query.limits,
+                    maximum_original_bytes,
+                    live,
+                )?;
+                selected = newer;
+            }
+        };
+        let result = match Box::pin(checked_and_published).await {
+            Ok(result) => result,
+            // The same request, sent twice, may have been decided during these
+            // checks. That decision is the answer, not what they found since.
+            Err(error) if workspace_request_live(request) => {
+                decided().await.ok().flatten().ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        };
         self.settle_object_and_forge_capacity_guard_in(
             request,
             capacity_guard,

@@ -52,7 +52,10 @@ renames, directory replacement and gitlinks participate in this comparison.
 Caller path lists and rendered patch summaries do not authorize writes.
 
 The ordinary admission projection checks the current canonical credential at
-each exact publication basis, including after a lost CAS. It verifies the same
+each exact publication basis, including after a lost CAS and when another
+transaction was published during the checks. The candidate is then checked again
+at the newer head, at most 16 times, instead of being refused for a lost race. The
+projection verifies the same
 scoped grant root, revocation, incarnation, requested ref and every changed path.
 The same decision then evaluates normal branch protection and principal-kind
 policy. Required review, checks and queue policy remain mandatory. A policy or

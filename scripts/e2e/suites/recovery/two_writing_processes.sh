@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Live dual-hash E2E suite for frankengit-fmpze: two processes that write to one
 # store at the same time must not damage the authority database, and none of them
-# may be refused for having lost the race for the head (frankengit-2i710).
+# may be refused for having lost the race for the head (frankengit-2i710,
+# frankengit-dbez4).
 #   - Two `fg serve-http` processes on one store, both taking pushes.
 #   - One `fg serve-http` taking pushes beside `fg branch create` and
 #     `fg tag create` commands.
+#   - One `fg serve-http` taking pushes beside prepared changes: `fg bundle fetch`
+#     (whole, and file-backed and incremental), `fg bundle sync-import`,
+#     `fg patch apply` and `fg rebase apply`.
 #   - Stock SQLite's integrity check on a copy of the closed database, a strict
-#     fsck of a fresh mirror clone, and every acknowledged push, branch and tag
-#     in it.
+#     fsck of a fresh mirror clone, and every acknowledged push, branch, tag and
+#     change in it.
 #   - Every writer gets something through, and the database holds no refusal for
 #     a stale head. The receipts list every push and command with its exit code.
 # FG_WRITERS_ROUNDS (default 3) repeats every shape in both object formats. The

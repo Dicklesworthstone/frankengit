@@ -58,6 +58,11 @@ terminal decision stays in the receipt when shutdown fails. A lost response or
 infrastructure failure is not evidence of non-commit: retry identical bundle,
 principal, key, branch and expectations, or use existing outcome recovery.
 
+A push that is published while the bundle is being checked does not refuse the
+patch. Apply checks the same bundle again at the newer head, at most 16 times. If
+others win every check, it exits 2 with `patch application not decided: ...; no
+refs were changed`, and the identical command may be sent again.
+
 The output writer creates a complete new artifact without replacing a file,
 directory or symlink. It reports visibility/finalization uncertainty separately
 from repository publication. No bundle is created after preparation or node

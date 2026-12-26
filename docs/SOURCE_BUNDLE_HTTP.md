@@ -153,6 +153,11 @@ Do not substitute a new key after an ambiguous response. A canonical outcome
 that was returned by the node wins over a subsequent transport timeout, and
 receipt-delivery failure retains the transaction for recovery.
 
+503 `overtaken_retry_same_key` with `outcome_unknown: false` is not ambiguous.
+Other transactions were published during each of the native checks, which are
+repeated at the newer head, and nothing was decided. Send the identical upload
+again under its original key.
+
 ## Verification boundary
 
 `source_bundle_http` exercises real imported SHA-1/SHA-256 repositories, byte

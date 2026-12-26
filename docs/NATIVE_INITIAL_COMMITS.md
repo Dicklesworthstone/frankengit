@@ -101,7 +101,10 @@ reviewed native commit, and cleanup state. Receipt/output or shutdown failure
 cannot erase a known commit. An infrastructure error without a terminal outcome
 is not evidence of non-commit. Reuse identical inputs/key or resolve with
 `fg outcome`. Exit 0 means prepared/committed, exit 3 is canonical refusal, and
-exit 2 covers input, infrastructure, cleanup or output failure.
+exit 2 covers input, infrastructure, cleanup or output failure. Exit 2 with
+`initial publication not decided: ...; no refs were changed` means that other
+transactions were published during each of at most 16 checks; send the identical
+command again.
 
 ## Scope and bounds
 

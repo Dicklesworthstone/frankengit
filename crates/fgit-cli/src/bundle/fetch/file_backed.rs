@@ -311,7 +311,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
                     ))
             }
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| super::refusal_text(&error, error.is_overtaken()))?;
         let first = result
             .commands
             .first()
@@ -337,9 +337,11 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
             let cleanup = cleanup.map_or_else(String::new, |error| {
                 format!("; node shutdown also failed: {error}")
             });
-            Err(format!(
-                "file-backed bundle fetch returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry the same canonical updates and key, or use fg outcome"
-            ))
+            Err(super::undecided("file-backed bundle fetch", &error, &cleanup).unwrap_or_else(|| {
+                format!(
+                    "file-backed bundle fetch returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry the same canonical updates and key, or use fg outcome"
+                )
+            }))
         }
     }
 }

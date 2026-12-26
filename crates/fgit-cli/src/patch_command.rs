@@ -4,7 +4,9 @@ mod initial;
 mod options;
 
 use crate::merge_apply::preparation::{publish_new_bundle, require_absent};
-use crate::publication_support::{describe, quote, read_bundle, write_terminal_receipt};
+use crate::publication_support::{
+    describe, quote, read_bundle, refusal_text, undecided, write_terminal_receipt,
+};
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{NodeConfig, OneNode, WorkspacePatchCandidate};
 use fgit_types::{DecisionOutcome, TxId};
@@ -196,7 +198,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                         *candidate,
                         &input,
                     ))
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| refusal_text(&error, error.is_overtaken()))?;
                 let [command] = admitted.commands.as_slice() else {
                     return Err(
                         "unexpected publication outcome count; do not infer non-commit".into(),
@@ -245,9 +247,11 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 Operation::Prepare { .. } => Err(format!(
                     "patch preparation failed: {error}{cleanup}; no bundle was published"
                 )),
-                Operation::Apply { .. } => Err(format!(
-                    "no terminal patch outcome returned: {error}{cleanup}; this is not evidence of non-commit. Retry the identical saved bundle, principal, key and expected IDs, or use fg outcome; do not regenerate the patch or change the key"
-                )),
+                Operation::Apply { .. } => Err(undecided("patch application", &error, &cleanup).unwrap_or_else(|| {
+                    format!(
+                        "no terminal patch outcome returned: {error}{cleanup}; this is not evidence of non-commit. Retry the identical saved bundle, principal, key and expected IDs, or use fg outcome; do not regenerate the patch or change the key"
+                    )
+                })),
             }
         }
     }

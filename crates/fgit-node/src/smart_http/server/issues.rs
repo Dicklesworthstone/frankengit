@@ -574,6 +574,13 @@ pub(super) fn admission_error(error: NodeReceiveTransportRefusal) -> ApiError {
     {
         return ApiError::new(Status::Conflict, "idempotency_key_reuse");
     }
+    // Other transactions were published during every check of this request.
+    // Nothing was decided, so the identical request may be sent again.
+    if let NodeReceiveTransportRefusal::Admission(error) = &error
+        && matches!(error.as_ref(), AdmissionError::ValidationBasisMoved)
+    {
+        return ApiError::new(Status::Unavailable, "overtaken_retry_same_key");
+    }
     // The client only learns that the outcome is unknown; the operator gets
     // the typed cause, which is what separates contention from a fault.
     eprintln!(

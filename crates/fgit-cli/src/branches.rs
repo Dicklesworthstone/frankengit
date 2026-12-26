@@ -6,7 +6,9 @@ mod transaction;
 pub fn run_inventory(args: &[String]) -> Result<u8, String> {
     inventory::run(args)
 }
-use super::publication_support::{describe, quote, write_terminal_receipt};
+use super::publication_support::{
+    describe, quote, refusal_text, undecided, write_terminal_receipt,
+};
 use fgit_authority::{
     ExpectedOld, IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, ProposedNew, RefCommand,
     TerminalOutcome,
@@ -133,8 +135,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                         | NodeWorkspaceRefusal::RefUnavailable => {
                             format!("{PRE_ADMISSION_REFUSAL}{error}")
                         }
-                        other if other.is_overtaken() => format!("{OVERTAKEN}{other}"),
-                        other => other.to_string(),
+                        other => refusal_text(&other, other.is_overtaken()),
                     })?;
                 let Some(first) = result.commands.first() else {
                     return Err("admission returned no terminal command".into());
@@ -199,10 +200,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                             "branch request refused before admission: {reason}{cleanup}; this attempt decided nothing and changed no refs. Correct the request; an earlier attempt with the same key, if any, is resolved with fg outcome"
                         ));
                     }
-                    if let Some(reason) = error.strip_prefix(OVERTAKEN) {
-                        return Err(format!(
-                            "branch request not decided: {reason}{cleanup}; no refs were changed"
-                        ));
+                    if let Some(reply) = undecided("branch request", &error, &cleanup) {
+                        return Err(reply);
                     }
                     Err(format!(
                         "no terminal branch outcome returned: {error}{cleanup}; this is not evidence of non-commit. Use fg outcome with the original scoped key or retry the identical command; do not change the key, branch names or expected tips"
@@ -218,8 +217,6 @@ pub fn run(args: &[String]) -> Result<u8, String> {
 /// Marks a node refusal raised by local validation before a decision, so the
 /// reply can say exactly what did not happen instead of claiming ambiguity.
 const PRE_ADMISSION_REFUSAL: &str = "pre-admission refusal: ";
-/// Marks a request that other transactions overtook in every round of checks.
-const OVERTAKEN: &str = "overtaken: ";
 
 enum Completed {
     Mutation(TxId, TerminalOutcome),

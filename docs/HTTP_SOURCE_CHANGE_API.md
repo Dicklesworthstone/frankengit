@@ -252,7 +252,12 @@ reservation returns HTTP 413. Expired request custody cannot be renewed by
 creating a new parsing or publication phase.
 
 After native publication entry, infrastructure/cancellation failure remains
-outcome_unknown rather than proof of rollback. Staged candidate objects on a
+outcome_unknown rather than proof of rollback. A candidate that other transactions
+overtake is checked again at the newer head. If they win every check, the answer
+is 503 `overtaken_retry_same_key` with `outcome_unknown: false`: nothing was
+decided, and the identical request may be sent again under its original key. For
+an agent, every one of these checks includes the current grant: a credential that
+was revoked meanwhile refuses the publication. Staged candidate objects on a
 failed or refused attempt are not canonical ref publication. Once a final HTTP
 response starts, socket or shutdown failure cannot append a second response.
 

@@ -513,7 +513,7 @@ fn cancellation_after_incremental_staging_drains_and_preserves_same_key_retry() 
 }
 
 #[test]
-fn changed_authority_after_original_capture_cannot_rebase_mapped_incremental_evidence() {
+fn a_mapped_incremental_fetch_that_lost_the_head_is_checked_again_and_replays() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();
         let source = graph_fixture(&root, format);
@@ -565,12 +565,12 @@ fn changed_authority_after_original_capture_cannot_rebase_mapped_incremental_evi
         };
         let request = destination.import_request_context(None);
         let mut input = fs::File::open(&path).unwrap();
-        let refused = destination
+        let result = destination
             .runtime()
             .block_on(
                 destination.fetch_incremental_git_bundle_reader_controlled_in(
                     &request,
-                    &session("incremental-stale-basis"),
+                    &session("incremental-overtaken"),
                     &mut input,
                     &mappings,
                     Default::default(),
@@ -583,29 +583,18 @@ fn changed_authority_after_original_capture_cannot_rebase_mapped_incremental_evi
             changed.get(),
             "competing head must publish after real private staging"
         );
-        assert!(refused.session.atomic);
-        assert_eq!(refused.commands.len(), 2);
-        assert!(refused.commands.iter().all(|command| matches!(
-            command.terminal.outcome,
-            DecisionOutcome::Refused {
-                code: RefusalCode::AuthorityReceiptStale,
-                ..
-            },
-        )));
-        assert_eq!(
-            tip(&destination, "refs/remotes/upstream/main"),
-            Some(source.base)
-        );
+        let result = committed::<StreamBundleImportRefusal>(Ok(result));
+        assert_eq!(result.commands.len(), 2);
+        for name in ["refs/remotes/upstream/main", "refs/heads/no-partial"] {
+            assert_eq!(tip(&destination, name), Some(source.child));
+        }
         assert_eq!(
             tip(&destination, "refs/heads/concurrent"),
             Some(source.base)
         );
-        assert!(tip(&destination, "refs/heads/no-partial").is_none());
-        assert_not_placed(
-            &destination,
-            &[source.child, source.merge, source.private_tip],
-        );
-        let after_refusal = snapshot(&destination);
+        assert_native_transfer(&source.node, &destination, source.child);
+        assert_not_placed(&destination, &[source.merge, source.private_tip]);
+        let decided = snapshot(&destination);
         let header_end = bytes.windows(2).position(|pair| pair == b"\n\n").unwrap() + 2;
         fs::write(&path, &bytes[..header_end]).unwrap();
         let mut replay_only = StreamIncrementalBundleImportQuery::default();
@@ -617,29 +606,14 @@ fn changed_authority_after_original_capture_cannot_rebase_mapped_incremental_evi
                 &destination,
                 &path,
                 &mappings,
-                "incremental-stale-basis",
+                "incremental-overtaken",
                 replay_only,
                 Default::default()
             )
             .unwrap(),
-            refused,
+            result,
         );
-        assert_eq!(snapshot(&destination).basis(), after_refusal.basis());
-        assert_staging_empty(&destination);
-        fs::write(&path, bytes).unwrap();
-        committed(incremental_fetch(
-            &destination,
-            &path,
-            &mappings,
-            "incremental-fresh-basis",
-            Default::default(),
-            Default::default(),
-        ));
-        assert_eq!(
-            tip(&destination, "refs/heads/no-partial"),
-            Some(source.child)
-        );
-        assert_native_transfer(&source.node, &destination, source.child);
+        assert_eq!(snapshot(&destination).basis(), decided.basis());
         assert_staging_empty(&destination);
         concurrent.shutdown().unwrap();
         destination.shutdown().unwrap();

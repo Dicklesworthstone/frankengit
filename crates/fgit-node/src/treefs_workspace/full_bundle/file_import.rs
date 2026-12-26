@@ -87,6 +87,16 @@ pub enum StreamBundleImportRefusal {
     },
 }
 
+impl StreamBundleImportRefusal {
+    /// Other transactions were published during every check of this bundle.
+    /// Nothing was decided: the same command with the same key can be sent
+    /// again.
+    #[must_use]
+    pub fn is_overtaken(&self) -> bool {
+        matches!(self, Self::Node(error) if error.is_overtaken())
+    }
+}
+
 impl fmt::Display for StreamBundleImportRefusal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -3,12 +3,12 @@ use super::*;
 use crate::{MaterializedAdmission, NodeWorkspaceRefusal};
 use fgit_admission::AdmissionResult;
 
-fn snapshot(node: &OneNode) -> MaterializedAdmission {
+pub(super) fn snapshot(node: &OneNode) -> MaterializedAdmission {
     node.runtime()
         .block_on(node.materialize_admission_in(&node.request_context()))
         .unwrap()
 }
-fn prepared(node: &OneNode, f: &Fixture, empty: bool) -> (GitOid, Vec<u8>) {
+pub(super) fn prepared(node: &OneNode, f: &Fixture, empty: bool) -> (GitOid, Vec<u8>) {
     let mut inputs = rebase_inputs(f);
     if empty {
         inputs.upstream = f.source;
@@ -133,7 +133,11 @@ fn assert_discarded(node: &OneNode, objects: &[GitOid]) {
     );
 }
 
-fn one_commit_bundle(format: GitHashAlgorithm, onto: GitOid, body: Vec<u8>) -> (GitOid, Vec<u8>) {
+pub(super) fn one_commit_bundle(
+    format: GitHashAlgorithm,
+    onto: GitOid,
+    body: Vec<u8>,
+) -> (GitOid, Vec<u8>) {
     use fgit_pack::{CanonicalObjectSource, CanonicalPackObject, PackWriteError};
     struct Source(CanonicalPackObject);
     impl CanonicalObjectSource for Source {

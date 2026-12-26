@@ -116,8 +116,10 @@ For an incremental artifact, add `--incremental` and its independent
 `--max-original-mib` allowance. The [incremental mapped-fetch profile](INCREMENTAL_GIT_BUNDLES.md#fetch-selected-refs-from-an-incremental-bundle)
 uses the same mappings, receipt, fast-forward rules and tag protections, while
 borrowing only physically verified declared prerequisite history. Its evidence
-is bound to the selecting authority head and refuses a stale basis. The ordinary
-profile above continues to refuse prerequisites and external delta bases.
+is bound to the selecting authority head. When another transaction is published
+first, the declared prerequisites, destinations and leases are checked again at
+the newer head. The ordinary profile above continues to refuse prerequisites and
+external delta bases.
 
 ## Independent limits
 
@@ -178,7 +180,9 @@ committed terminal decision, 3 means a canonical refusal, and 2 means an input,
 infrastructure, output or cleanup failure. A returned terminal decision remains
 authoritative if later shutdown or receipt output fails. When no terminal outcome
 is available, retry the original semantic commands and exact key or use
-`fg outcome`; an error does not prove non-commit.
+`fg outcome`; an error does not prove non-commit. The one exception says so
+itself: `not decided: ...; no refs were changed` means that
+[other transactions were published during every check](NATIVE_GIT_BUNDLES.md#when-another-transaction-is-published-first).
 
 Buffered and file-backed imports share semantic transaction identity. The same
 principal, exact key and advertised command set recover the same terminal result

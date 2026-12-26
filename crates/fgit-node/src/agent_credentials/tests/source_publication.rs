@@ -1,7 +1,9 @@
 //! Real scoped publication through quarantine, native delta proof and authority.
 use super::*;
+use crate::tests::rival_publication::{meet, waiting};
 use crate::{NodeWorkspaceRefusal, WorkspacePatchCandidate};
 use fgit_admission::AdmissionResult;
+use fgit_authority::{ExpectedOld, ProposedNew, RefCommand};
 use fgit_forge::event::protection::ProtectedBranch;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_identity::agent::{SOURCE_PUBLISH, SourcePublicationScope};
@@ -369,6 +371,91 @@ fn source_publication_reloads_inflight_revocation_and_preserves_normal_protectio
         );
         assert_eq!(tip(&node), base);
         node.shutdown().unwrap();
+    }
+}
+
+/// frankengit-dbez4: a new round of checks repeats the revocation check too.
+#[test]
+fn a_source_change_that_lost_the_head_is_refused_only_if_its_credential_was_revoked() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for revoked in [false, true] {
+            let scratch = Scratch::new();
+            let node = scratch.node(format);
+            let base = seed(&node);
+            let candidate = candidate(&node, base, PATCH);
+            let token = bearer('a');
+            let issued = issue_source(
+                &node,
+                &token,
+                "racing-issue",
+                scope(&reference(), &[b"src"]),
+            );
+            let run = authentication(&node, &token, "racing-source", SOURCE_PUBLISH);
+            // While the change is checked, someone creates another branch, and
+            // in one case the credential is revoked as well.
+            meet(vec![Box::new(move |node| {
+                Box::pin(async move {
+                    if revoked {
+                        let current = node
+                            .read_agent_credential_in(&node.request_context(), issued.id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let revocation = AgentCredentialCommand {
+                            id: issued.id,
+                            expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                            action: AgentCredentialAction::revocation(
+                                current.grant,
+                                current.source_scope,
+                            ),
+                        };
+                        committed(
+                            &node
+                                .admit_agent_credential_durable_in(
+                                    &node.request_context(),
+                                    &operator(actor(1), "racing-revocation"),
+                                    &revocation,
+                                    Default::default(),
+                                )
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                    assert_committed(
+                        &node
+                            .admit_branch_updates_durable_in(
+                                &node.command_request_context(None),
+                                &operator(actor(1), "racing-branch"),
+                                &[RefCommand {
+                                    name: RefName::try_new(b"refs/heads/other").unwrap(),
+                                    expected_old: ExpectedOld::Absent,
+                                    proposed_new: ProposedNew::Update(base),
+                                    force: false,
+                                }],
+                                Default::default(),
+                            )
+                            .await
+                            .unwrap(),
+                    );
+                })
+            })]);
+            let result = apply(&node, &run, &candidate, candidate.bundle_bytes()).unwrap();
+            assert_eq!(waiting(), 0);
+            if revoked {
+                assert_refused(&result, RefusalCode::CapabilityScopeViolation);
+                assert_eq!(tip(&node), base);
+            } else {
+                assert_committed(&result);
+                assert_eq!(tip(&node), candidate.candidate_commit);
+            }
+            assert_eq!(
+                apply(&node, &run, &candidate, candidate.bundle_bytes())
+                    .unwrap()
+                    .commands,
+                result.commands
+            );
+            node.shutdown().unwrap();
+        }
     }
 }
 

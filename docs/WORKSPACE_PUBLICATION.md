@@ -96,6 +96,14 @@ If no terminal decision is returned, diagnostics preserve that uncertainty.
 They do not infer non-commit from missing output, staged objects, cancellation
 or an infrastructure error. There is no automatic retry loop in this command.
 
+A push or another command that is published during the checks is a different
+case. The command checks the same bundle again at the newer head, at most 16
+times, and the reviewed branch, base and commit stay exactly as given. A branch
+that moved meanwhile is refused as `ExpectedOldRefMismatch`. Only when another
+transaction wins every check does the command exit 2 with `workspace update not
+decided: ...; no refs were changed`; the identical command may then be sent again
+under its key.
+
 ## Input and support bounds
 
 The command consumes a stable operator-owned regular bundle file, at most

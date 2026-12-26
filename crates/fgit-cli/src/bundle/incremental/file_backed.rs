@@ -258,7 +258,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
                 Default::default(),
                 &mut allow_work,
             ))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| super::super::refusal_text(&error, error.is_overtaken()))?;
         let first = result
             .commands
             .first()
@@ -289,9 +289,11 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
             let cleanup = cleanup.map_or_else(String::new, |error| {
                 format!("; node shutdown also failed: {error}")
             });
-            Err(format!(
-                "file-backed incremental bundle import returned no terminal outcome: {error}{cleanup}; canonical outcome is not established; retry the identical inputs/key or use fg outcome with the original key"
-            ))
+            Err(super::super::undecided("file-backed incremental bundle import", &error, &cleanup).unwrap_or_else(|| {
+                format!(
+                    "file-backed incremental bundle import returned no terminal outcome: {error}{cleanup}; canonical outcome is not established; retry the identical inputs/key or use fg outcome with the original key"
+                )
+            }))
         }
     }
 }

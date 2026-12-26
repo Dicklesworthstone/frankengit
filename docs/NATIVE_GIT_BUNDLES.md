@@ -37,6 +37,27 @@ files must be bounded regular files in the same trusted-local filesystem
 profile used by reviewed merge/rebase artifact intake. Stdin keys retain exact
 bytes, including newlines, and are not printed in receipts.
 
+### When another transaction is published first
+
+A server or another command may publish while a bundle is being checked. That is
+not a reason to refuse it: the same request is checked again at the newer head,
+with its original key and leases. The bundle is not read or transferred again.
+Whatever changed is judged as it now stands, so a destination that moved is a
+canonical `ExpectedOldRefMismatch` refusal, and a destination that was hidden or a
+prerequisite that disappeared is reported like one that was never there.
+
+There are at most 16 checks. If another transaction wins every one of them, the
+command exits 2 and says so:
+
+```text
+bundle fetch not decided: other transactions were published while this one was being checked, and nothing was decided; send the same request with the same key again; no refs were changed
+```
+
+No decision is stored, so the identical command with the same key is a normal
+retry. This applies to `fg bundle import`, `fetch` and `sync-import`, buffered and
+`--file-backed`, and equally to `fg patch apply`, `fg patch apply-initial`,
+`fg workspace apply` and `fg rebase apply`.
+
 ## Semantics and support
 
 Export selects one authenticated current authority head and applies both the
@@ -177,8 +198,9 @@ principal, native format, canonical transaction/decision identity, sorted
 requested mappings, reference count, outcome and cleanup state. Exit 0 means
 committed, 3 means a canonical refusal, and 2 means input, quarantine,
 infrastructure, output or cleanup failure. A typed pre-admission refusal is
-not a recorded canonical decision. A transport error is not proof of
-non-commit; use the original scoped key for recovery.
+not a recorded canonical decision, and neither is `bundle fetch not decided`
+([above](#when-another-transaction-is-published-first)). A transport error is not
+proof of non-commit; use the original scoped key for recovery.
 
 The sealed operation is the canonical destination/expected-old/new command
 set. Reordering mappings does not change that identity, and alternate source

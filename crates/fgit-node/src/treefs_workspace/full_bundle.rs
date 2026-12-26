@@ -6,8 +6,8 @@ use super::{NodeWorkspaceRefusal, workspace_request_live};
 use crate::quarantine_validator::ProductionQuarantineValidator;
 use crate::receive_staging::ReceiveStaging;
 use crate::{
-    LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode,
-    VerifiedFabricPackSource, selected_pack_ids,
+    LoopbackReceiveSession, MaterializedAdmission, NodeReceiveTransportRefusal, NodeRequestContext,
+    OneNode, VerifiedFabricPackSource, selected_pack_ids,
 };
 use fgit_admission::{
     AdmissionContext, AdmissionLimits, AdmissionResult, BasisBoundValidatedReceive, CommandOutcome,
@@ -172,6 +172,11 @@ impl OneNode {
     /// expected-absent admission. Refusals abandon new objects; a planned commit
     /// publishes their durable names before the authoritative head can name them.
     /// A staging/transport error is not evidence of a terminal non-commit.
+    ///
+    /// A bundle that another transaction overtakes is checked again at the newer
+    /// head and never refused for having lost; the same holds for fetch and
+    /// synchronization. If every round is lost, nothing is decided and
+    /// [`NodeWorkspaceRefusal::is_overtaken`] tells the caller so.
     pub async fn import_full_git_bundle_durable_in(
         &self,
         request: &NodeRequestContext,
@@ -234,7 +239,8 @@ impl OneNode {
 
     /// Native callers may bind publication to the same authenticated PR/ref
     /// selection that produced their candidate. Original terminal recovery
-    /// still precedes current-basis checks; no new intake uses a refreshed head.
+    /// still precedes current-basis checks; no new intake uses a refreshed head,
+    /// so a bundle that is overtaken here is refused instead of checked again.
     pub(in crate::treefs_workspace) async fn import_incremental_git_bundle_at_head_durable_in(
         &self,
         request: &NodeRequestContext,
@@ -373,21 +379,27 @@ impl OneNode {
         let (tx_id, _) = attempt
             .derive()
             .map_err(|error| admission_error(error.into()))?;
-        if let OutcomeLookup::Decided(terminal) = self
-            .resolve_outcome_checkpointed_in(request, tx_id)
-            .await
-            .map_err(|error| admission_error(error.into()))?
-        {
+        let decided = async || -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+            let OutcomeLookup::Decided(terminal) = self
+                .resolve_outcome_checkpointed_in(request, tx_id)
+                .await
+                .map_err(|error| admission_error(error.into()))?
+            else {
+                return Ok(None);
+            };
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|error| admission_error(error.into()))?;
-            return Ok(AdmissionResult {
+            Ok(Some(AdmissionResult {
                 session: SessionMapping {
                     atomic: true,
                     tx_ids: vec![tx_id],
                 },
                 commands: vec![CommandOutcome { tx_id, terminal }; commands.len()],
-            });
+            }))
+        };
+        if let Some(result) = decided().await? {
+            return Ok(result);
         }
         self.receive_publication_admitted().map_err(receive_error)?;
         self.push_quota
@@ -401,6 +413,8 @@ impl OneNode {
             )
             .await
             .map_err(receive_error)?;
+        #[cfg(test)]
+        crate::tests::rival_publication::publish_before_checks(self).await;
         let materialized = self
             .materialize_admission_in(request)
             .await
@@ -408,15 +422,20 @@ impl OneNode {
         if expected_head.is_some_and(|head| head != materialized.basis().id()) {
             return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
         }
-        if (mappings.is_some() || expectations.is_some())
-            && commands.iter().any(|command| {
-                materialized
-                    .snapshot()
-                    .hidden_refs
-                    .hides(command.name.as_bytes())
-            })
-        {
-            return Err(NodeWorkspaceRefusal::RefUnavailable);
+        let destinations_visible = |selected: &MaterializedAdmission| {
+            let hidden = &selected.snapshot().hidden_refs;
+            if (mappings.is_some() || expectations.is_some())
+                && commands
+                    .iter()
+                    .any(|command| hidden.hides(command.name.as_bytes()))
+            {
+                return Err(NodeWorkspaceRefusal::RefUnavailable);
+            }
+            Ok(())
+        };
+        if let Err(refused) = destinations_visible(&materialized) {
+            // Sent twice, the request may have been decided since the look-up.
+            return decided().await.ok().flatten().ok_or(refused);
         }
         receive_limits.pack.max_object_bytes = receive_limits
             .pack
@@ -428,14 +447,27 @@ impl OneNode {
             ..ParseLimits::default()
         };
         let staging = ReceiveStaging::default();
-        let validator = self
-            .production_quarantine_validator(
-                &materialized,
-                receive_limits.pack.clone(),
-                parse_limits,
-            )
-            .map_err(|code| receive_error(ReceiveError::AuthoritativeRefusal(code)))?
-            .with_receive_staging(&staging);
+        let pack_limits = receive_limits.pack.clone();
+        // A proof holds only at the head it was made for.
+        let handoff_at = |selected: &MaterializedAdmission| {
+            let inner = self
+                .production_quarantine_validator(
+                    selected,
+                    pack_limits.clone(),
+                    parse_limits.clone(),
+                )
+                .map_err(|code| receive_error(ReceiveError::AuthoritativeRefusal(code)))?
+                .with_receive_staging(&staging);
+            Ok::<_, NodeWorkspaceRefusal>(FullHandoff {
+                validator: FullValidator {
+                    inner,
+                    fetch: mappings.is_some(),
+                    prerequisites: expectations.map(|_| bundle.prerequisites().to_vec()),
+                },
+                basis: selected.basis().clone(),
+                validated: None,
+            })
+        };
         let capability_bytes = format!(
             "report-status atomic object-format={}",
             self.object_format.as_str()
@@ -491,28 +523,7 @@ impl OneNode {
             &mut live,
         )
         .map_err(receive_error)?;
-        let mut handoff = FullHandoff {
-            validator: FullValidator {
-                inner: validator,
-                fetch: mappings.is_some(),
-                prerequisites: expectations.map(|_| bundle.prerequisites().to_vec()),
-            },
-            basis: materialized.basis().clone(),
-            validated: None,
-        };
-        receive
-            .finish_with_handoff(&mut handoff, &mut live)
-            .map_err(receive_error)?;
-        let validated = handoff
-            .validated
-            .ok_or_else(|| receive_error(ReceiveError::HandoffProofMissing))?;
-        let staged_delta_bytes = staging.staged_physical_bytes();
-        if let Some(guard) = capacity_guard.as_mut() {
-            guard
-                .refine_after_quarantine(staged_delta_bytes)
-                .map_err(Self::map_capacity_error)
-                .map_err(receive_error)?;
-        }
+        let quarantine = receive.into_quarantine(&mut live).map_err(receive_error)?;
         let context = AdmissionContext {
             head_key: self.head_key.clone(),
             tenant_id: self.tenant_id,
@@ -521,40 +532,118 @@ impl OneNode {
             idempotency_key: authenticated.client_idempotency_key().clone(),
             object_format: self.object_format,
         };
-        let cost = crate::joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
-        let joint_permit = self
-            .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Foreground, cost)
-            .await
-            .map_err(|err| receive_error(crate::NodeReceiveTransportRefusal::JointBudget(err)))?;
-        let outcome = self
-            .admit_basis_bound_validated_receive_with_authentication_in(
-                request,
-                &context,
-                &validated,
-                limits,
-                Some(&staging),
-                authenticated.authentication(),
-            )
-            .await
-            .map_err(admission_error);
+        let mut joint_permit = None;
+        let mut staged_delta_bytes = None;
+        // Section 5.2 of the normative contract: a bundle that lost the race for
+        // the head is checked again at the newer one, and never refused for
+        // having lost (frankengit-dbez4).
+        let checked_and_published = async {
+            let mut selected = materialized;
+            let mut rounds = 1..limits.max_cas_replans;
+            loop {
+                let mut handoff = handoff_at(&selected)?;
+                quarantine
+                    .offer(&mut handoff, &mut live)
+                    .map_err(receive_error)?;
+                let mut validated = handoff
+                    .validated
+                    .ok_or_else(|| receive_error(ReceiveError::HandoffProofMissing))?;
+                if expected_head.is_none() {
+                    validated = validated.returning_a_moved_basis();
+                }
+                // A later round finds the objects that an earlier one staged.
+                let staged = staging.staged_physical_bytes();
+                if staged_delta_bytes.is_none_or(|counted| staged > counted) {
+                    if let Some(guard) = capacity_guard.as_mut() {
+                        guard
+                            .refine_after_quarantine(staged)
+                            .map_err(Self::map_capacity_error)
+                            .map_err(receive_error)?;
+                    }
+                    staged_delta_bytes = Some(staged);
+                }
+                if joint_permit.is_none() {
+                    let cost = crate::joint_budget::foreground_branch_cost(
+                        1,
+                        &self.joint_budget_profile(),
+                    );
+                    joint_permit = Some(
+                        self.acquire_joint_budget_permit_in(
+                            request,
+                            fgit_resource::ServiceClass::Foreground,
+                            cost,
+                        )
+                        .await
+                        .map_err(|err| {
+                            receive_error(NodeReceiveTransportRefusal::JointBudget(err))
+                        })?,
+                    );
+                }
+                #[cfg(test)]
+                crate::tests::rival_publication::publish_next(self).await;
+                let overtaken = match self
+                    .admit_basis_bound_validated_receive_with_authentication_in(
+                        request,
+                        &context,
+                        &validated,
+                        limits,
+                        Some(&staging),
+                        authenticated.authentication(),
+                    )
+                    .await
+                    .map_err(admission_error)
+                {
+                    Err(error) if error.is_overtaken() => error,
+                    settled => return settled,
+                };
+                if rounds.next().is_none() {
+                    return Err(overtaken);
+                }
+                #[cfg(test)]
+                crate::tests::rival_publication::publish_before_checks(self).await;
+                // Without the newer head the last answer stands: nothing was
+                // decided, and sending the same bundle again is safe.
+                let Ok(newer) = self.materialize_admission_in(request).await else {
+                    return Err(overtaken);
+                };
+                destinations_visible(&newer)?;
+                selected = newer;
+            }
+        };
+        let outcome = Box::pin(checked_and_published).await;
         match &outcome {
             Ok(result) => {
-                joint_permit.complete_full();
+                if let Some(permit) = joint_permit {
+                    permit.complete_full();
+                }
                 self.settle_object_and_forge_capacity_guard_in(
                     request,
                     capacity_guard,
                     Self::first_committed_rcr_id(result),
-                    staged_delta_bytes,
+                    staged_delta_bytes.unwrap_or(0),
                     0,
                 )
                 .await;
             }
-            Err(_) if !request.is_live() => {
-                joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
+            Err(_) => {
+                if let Some(permit) = joint_permit {
+                    if request.is_live() {
+                        permit.fail(fgit_resource::ResourceVector::ZERO);
+                    } else {
+                        permit.cancel(fgit_resource::ResourceVector::ZERO);
+                    }
+                }
             }
-            Err(_) => joint_permit.fail(fgit_resource::ResourceVector::ZERO),
         }
-        outcome
+        match outcome {
+            // The same request, sent twice, may have been decided during these
+            // checks. That decision is the answer, not what they found since.
+            Err(error) if workspace_request_live(request) => match decided().await {
+                Ok(Some(result)) => Ok(result),
+                Ok(None) | Err(_) => Err(error),
+            },
+            settled => settled,
+        }
     }
 }
 

@@ -2,7 +2,9 @@
 mod options;
 use super::options::hex;
 use crate::merge_apply::preparation::{publish_new_bundle, require_absent};
-use crate::publication_support::{describe, quote, read_bundle, write_terminal_receipt};
+use crate::publication_support::{
+    describe, quote, read_bundle, refusal_text, undecided, write_terminal_receipt,
+};
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_forge::initial_commit::InitialCommitPlan;
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
@@ -122,7 +124,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                         &input,
                         Default::default(),
                     ))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| refusal_text(&e, e.is_overtaken()))?;
                 let [command] = result.commands.as_slice() else {
                     return Err("initial publication returned no single terminal result; do not infer non-commit".into());
                 };
@@ -167,9 +169,12 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                 Operation::Prepare { .. } => Err(format!(
                     "initial preparation failed: {error}{cleanup}; no bundle file published"
                 )),
-                Operation::Apply { .. } => Err(format!(
-                    "initial publication returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry identical inputs/key or use fg outcome; do not change the scoped retry key"
-                )),
+                Operation::Apply { .. } => Err(undecided("initial publication", &error, &cleanup)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "initial publication returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry identical inputs/key or use fg outcome; do not change the scoped retry key"
+                        )
+                    })),
             }
         }
     }

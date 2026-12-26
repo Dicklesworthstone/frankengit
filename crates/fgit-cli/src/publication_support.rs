@@ -3,9 +3,30 @@
 
 use fgit_authority::TerminalOutcome;
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, TxId};
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+
+/// Marks a request that other transactions overtook in every round of checks.
+const OVERTAKEN: &str = "overtaken: ";
+
+/// The text of a node refusal, marked when it says that nothing was decided.
+pub fn refusal_text(error: &impl Display, overtaken: bool) -> String {
+    if overtaken {
+        format!("{OVERTAKEN}{error}")
+    } else {
+        error.to_string()
+    }
+}
+
+/// The reply for a marked refusal. Every other failure of a publishing command
+/// leaves the outcome open and must say so; this one does not.
+pub fn undecided(what: &str, error: &str, cleanup: &str) -> Option<String> {
+    error
+        .strip_prefix(OVERTAKEN)
+        .map(|reason| format!("{what} not decided: {reason}{cleanup}; no refs were changed"))
+}
 
 pub fn set_once<T>(slot: &mut Option<T>, value: T, field: &str) -> Result<(), String> {
     if slot.is_some() {
@@ -121,6 +142,21 @@ pub fn quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_marked_refusal_says_that_no_ref_was_changed() {
+        let overtaken = refusal_text(&"others were first", true);
+        assert_eq!(
+            undecided("bundle fetch", &overtaken, "; node closed").unwrap(),
+            "bundle fetch not decided: others were first; node closed; no refs were changed"
+        );
+        // Every other failure leaves the outcome open, whatever its text says.
+        for text in ["store unavailable", "the push was overtaken: twice"] {
+            let error = refusal_text(&text, false);
+            assert_eq!(error, text);
+            assert_eq!(undecided("bundle fetch", &error, ""), None);
+        }
+    }
 
     #[test]
     fn json_strings_preserve_unicode_and_escape_controls() {

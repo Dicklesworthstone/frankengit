@@ -130,6 +130,11 @@ so the old source identity is explicit rather than inferred from a potentially
 stale tracking ref. A saved preparation neither requires the onto branch to
 remain stationary afterward nor grants permanent approval to publish.
 
+`fg rebase apply` tolerates unrelated publications while it runs: it checks the
+same bundle again at the newer head, at most 16 times, against the same source
+lease. `rebase application not decided: ...; no refs were changed` (exit 2) means
+that other transactions won every check; send the identical command again.
+
 The native integration regressions use the actual production pack parser,
 quarantine handoff, expected-old canonical admission, shutdown/reopen and
 historical retry. They leave the single-parent workspace validator unchanged.

@@ -115,7 +115,11 @@ retries bind the original semantic request and recover before mutable source
 checks. They confirm that ref transaction, not a new attestation to repackaged
 transport bytes. Lost responses use the same principal/key and the existing
 `/api/v1/outcomes` endpoint. Cancellation or store failure after admission may
-return `outcome_unknown`; it never proves that the branch did not move.
+return `outcome_unknown`; it never proves that the branch did not move. A rebase
+that other transactions overtake is checked again at the newer head; if they win
+every check, the answer is 503 `overtaken_retry_same_key` with
+`outcome_unknown: false`: nothing was decided, and the identical request may be
+sent again under its key.
 
 ## Validation status
 

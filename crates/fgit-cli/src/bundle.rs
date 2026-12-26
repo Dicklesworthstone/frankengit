@@ -7,7 +7,9 @@ mod stream_export;
 mod stream_import;
 mod verify;
 use super::merge_apply::preparation::{publish_new_bundle, require_absent};
-use super::publication_support::{describe, quote, read_bundle, set_once, write_terminal_receipt};
+use super::publication_support::{
+    describe, quote, read_bundle, refusal_text, set_once, undecided, write_terminal_receipt,
+};
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId};
@@ -294,7 +296,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                     bytes,
                     Default::default(),
                 ))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| refusal_text(&e, e.is_overtaken()))?;
             let first = result
                 .commands
                 .first()
@@ -366,6 +368,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             let cleanup =
                 cleanup.map_or_else(String::new, |e| format!("; node shutdown also failed: {e}"));
             if options.import {
+                if let Some(reply) = undecided("bundle import", &error, &cleanup) {
+                    return Err(reply);
+                }
                 Err(format!(
                     "bundle import returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Retry the identical inputs/key or use fg outcome"
                 ))
