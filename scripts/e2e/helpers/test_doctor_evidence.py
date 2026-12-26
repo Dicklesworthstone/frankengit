@@ -214,6 +214,45 @@ class TestDoctorEvidence(unittest.TestCase):
             sample.write_bytes(payload)
             self.assertEqual(de.sha256_file(sample), de.sha256_bytes(payload))
 
+    def test_storage_features_encoding_finding_codes_and_declared_inventory(self) -> None:
+        encoded = de.encode_storage_features_v1([("future-tier-v99", "9.9.0")])
+        self.assertTrue(encoded.startswith(b"FGSF\x00\x01\x00\x00\x00\x00\x00\x01"))
+        self.assertGreaterEqual(len(encoded), 44)
+
+        codes = de.extract_finding_codes(
+            {
+                "code": "FG_DOCTOR_DB_INTEGRITY_FAILED",
+                "findings": [
+                    {"code": "FG_DOCTOR_DB_INTEGRITY_FAILED"},
+                    {"code": "FG_DOCTOR_REF_STATE_UNREADABLE"},
+                ],
+            }
+        )
+        self.assertEqual(codes, ["FG_DOCTOR_DB_INTEGRITY_FAILED", "FG_DOCTOR_REF_STATE_UNREADABLE"])
+
+        # Every declared doctor finding code must carry a valid coverage bucket & non-empty reason.
+        self.assertGreaterEqual(len(de.DECLARED_DOCTOR_FINDING_INVENTORY), 37)
+        live_codes = {
+            k
+            for k, v in de.DECLARED_DOCTOR_FINDING_INVENTORY.items()
+            if v.get("coverage") == "live_e2e_planted"
+        }
+        for required_live in (
+            "FG_DOCTOR_INCARNATION_MISMATCH",
+            "FG_DOCTOR_OBJECT_CORRUPT_OR_MISSING",
+            "FG_DOCTOR_AUTHORITY_UNAVAILABLE_OR_CORRUPT",
+            "FG_DOCTOR_DB_INTEGRITY_FAILED",
+            "FG_DOCTOR_DERIVED_PROJECTION_MISSING",
+            "FG_DOCTOR_STORAGE_FEATURES_CORRUPT",
+            "FG_DOCTOR_UNSUPPORTED_STORAGE_FEATURE",
+            "FG_DOCTOR_OUTCOME_CHECKPOINT_CORRUPT",
+            "FG_DOCTOR_OBJECT_CLOSURE_UNREADABLE",
+        ):
+            self.assertIn(required_live, live_codes)
+        for code, meta in de.DECLARED_DOCTOR_FINDING_INVENTORY.items():
+            self.assertTrue(code.startswith("FG_DOCTOR_"), code)
+            self.assertTrue(meta.get("reason"), code)
+
 
 if __name__ == "__main__":
     unittest.main()

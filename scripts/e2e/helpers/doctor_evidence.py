@@ -27,8 +27,11 @@ import hashlib
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -165,13 +168,178 @@ EXPECTED_REPO_CHECK_KEYS: frozenset[str] = frozenset(
         "corrupt_object_detected",
         "corrupt_object_not_auto_repaired",
         "restored_object_clean",
+        "projection_real_index_built_and_queried",
         "projection_wipe_canonical_healthy",
+        "projection_wipe_reported_missing_not_auto_repaired",
+        "projection_rebuilt_and_queried",
         "authority_db_located",
         "corrupt_authority_detected",
         "corrupt_authority_not_auto_repaired",
         "restored_authority_clean",
+        "mid_page_db_integrity_detected",
+        "mid_page_db_not_auto_repaired",
+        "storage_features_corrupt_detected",
+        "unsupported_storage_feature_detected",
+        "outcome_checkpoint_corrupt_detected",
+        "object_closure_unreadable_detected",
+        "ref_state_unreadable_detected",
+        "latest_outcomes_unreadable_detected",
+        "pre_migration_backup_reported",
     }
 )
+
+# Complete inventory of all 37 declared `FG_DOCTOR_*` codes in
+# `crates/fgit-cli/src/doctor_json.rs` and `crates/fgit-node/src/doctor_authority.rs`.
+DECLARED_DOCTOR_FINDING_INVENTORY: dict[str, dict[str, str]] = {
+    "FG_DOCTOR_REPO_HEALTHY": {
+        "coverage": "live_e2e_planted",
+        "reason": "Clean SHA-1 and SHA-256 baseline controls and post-restore checks.",
+    },
+    "FG_DOCTOR_ROOT_LAYOUT": {
+        "coverage": "live_e2e_planted",
+        "reason": "Emitted on healthy repository doctor runs across SHA-1 and SHA-256.",
+    },
+    "FG_DOCTOR_STORAGE_FEATURES": {
+        "coverage": "live_e2e_planted",
+        "reason": "Emitted on healthy repository doctor runs across SHA-1 and SHA-256.",
+    },
+    "FG_DOCTOR_USAGE_ERROR": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via malformed `fg doctor --json` CLI refusal control.",
+    },
+    "FG_DOCTOR_INVALID_IDENTITY": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via non-hex tenant argument in `fg doctor <dir> not-a-tenant <repo> --json`.",
+    },
+    "FG_DOCTOR_SAMPLE_FORMAT_MISMATCH": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via SHA-256 sample OID on SHA-1 repo and SHA-1 sample OID on SHA-256 repo.",
+    },
+    "FG_DOCTOR_INVALID_OBJECT_ID": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via non-canonical `not-an-oid` sample OID.",
+    },
+    "FG_DOCTOR_INCARNATION_MISMATCH": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via mismatched `--expected-incarnation` on both SHA-1 and SHA-256.",
+    },
+    "FG_DOCTOR_OBJECT_CORRUPT_OR_MISSING": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via on-disk bit-flip of the sampled commit object.",
+    },
+    "FG_DOCTOR_AUTHORITY_UNAVAILABLE_OR_CORRUPT": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via overwriting `authority.fsqlite` header with corrupt bytes.",
+    },
+    "FG_DOCTOR_DB_INTEGRITY_FAILED": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted via overwriting a mid-file page on a WAL-checkpointed copy of `authority.fsqlite`.",
+    },
+    "FG_DOCTOR_DERIVED_PROJECTION_MISSING": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by building real lexical + symbol indexes (`fg index`/`fg symbol-index`), wiping `derived-index-store`, verifying doctor detects missing projection while canonical stays healthy, then rebuilding.",
+    },
+    "FG_DOCTOR_STORAGE_FEATURES_CORRUPT": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by writing corrupt bytes to `storage-features.v1`.",
+    },
+    "FG_DOCTOR_UNSUPPORTED_STORAGE_FEATURE": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by writing a SHA-256-authenticated `FGSF` v1 `storage-features.v1` naming unknown feature `future-tier-v99`.",
+    },
+    "FG_DOCTOR_OUTCOME_CHECKPOINT_CORRUPT": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by running `fg checkpoint outcomes --trusted-local` then corrupting the written checkpoint custody file.",
+    },
+    "FG_DOCTOR_OBJECT_CLOSURE_UNREADABLE": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by corrupting `frankengit/admission/object-closure/v1/` BLOB rows in a WAL-checkpointed copy of `authority.fsqlite`.",
+    },
+    "FG_DOCTOR_REF_STATE_UNREADABLE": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by corrupting `frankengit/admission/ref-state/v1/` BLOB rows in a WAL-checkpointed copy of `authority.fsqlite`.",
+    },
+    "FG_DOCTOR_LATEST_OUTCOMES_UNREADABLE": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by corrupting `fg/body/v1/frankengit/decision-batch/v1/` BLOB rows in a WAL-checkpointed copy of `authority.fsqlite`.",
+    },
+    "FG_DOCTOR_PRE_MIGRATION_BACKUP_PRESENT": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by placing `authority.fsqlite.pre-migration-bak` alongside `authority.fsqlite`.",
+    },
+    "FG_DOCTOR_JOINT_BUDGET_HEALTHY": {
+        "coverage": "live_e2e_planted",
+        "reason": "Observed on clean `--joint-budget --json` inspection.",
+    },
+    "FG_DOCTOR_JOINT_BUDGET_UNHEALTHY": {
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by corrupting `maintenance/joint-budget.v1` and inspecting with `--joint-budget --json`.",
+    },
+    "FG_DOCTOR_JOINT_BUDGET_REPAIRED": {
+        "coverage": "live_e2e_planted",
+        "reason": "Observed on explicit opt-in `--repair-joint-budget --json` quarantine-and-rebuild recovery.",
+    },
+    "FG_DOCTOR_HIGHER_UNRESOLVED_ROOT": {
+        "coverage": "unplantable_single_node_cli_alone",
+        "reason": "Requires an external higher acknowledged root witness/registry discontinuity that single-node local `fg` commands alone cannot forge without bypassing canonical authority; verified at library/unit level in `fgit-authority` and `doctor_json::tests`.",
+    },
+    "FG_DOCTOR_CONFIG_UNREADABLE": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Corrupting the repository configuration body prevents `OneNode::open_existing` from binding the repository format before `inspect_doctor_authority_in` runs, surfacing as `FG_DOCTOR_NODE_REFUSAL` at CLI open time; the authority-level code is covered in `doctor_authority` / `doctor_json` unit tests.",
+    },
+    "FG_DOCTOR_HIDDEN_REF_POLICY_UNREADABLE": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Requires a configured hidden-ref policy root whose immutable body is damaged after open; covered by `doctor_authority` / `doctor_damaged_store` Rust tests.",
+    },
+    "FG_DOCTOR_NODE_REFUSAL": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Catch-all refusal mapping for other typed `NodeRefusal` variants (such as open-time configuration decode failure); covered in `doctor_json::tests`.",
+    },
+    "FG_DOCTOR_UNEXPECTED_OUTCOME": {
+        "coverage": "unreachable_defensive_fallback",
+        "reason": "Defensive fallback branch if `fg doctor` ever returned a non-Doctor `CliOutcome`; unreachable through normal CLI dispatch.",
+    },
+    "FG_DOCTOR_OPEN_MIGRATION_REPAIRED": {
+        "coverage": "unplantable_single_node_cli_alone",
+        "reason": "Requires an older pre-migration `fsqlite` database image opened with `--allow-open-repair` that triggers `fsqlite` migration repairs; covered in `doctor_authority` and `doctor_damaged_store` tests.",
+    },
+    "FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Emitted when a non-empty rollback journal (`-journal`) or legacy unclean WAL marker is present; covered in `doctor_damaged_store` and `doctor_json` tests.",
+    },
+    "FG_DOCTOR_WAL_COMPANION_PRESENT": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Emitted on stores with a non-empty `authority.fsqlite-wal` companion after `00ziy`; covered in `doctor_damaged_store` tests.",
+    },
+    "FG_DOCTOR_READ_ONLY_WAL_RECOVERY_REQUIRED": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Emitted when a read-only open encounters WAL-index recovery requirements that require explicit `--allow-open-repair`; covered in `doctor_json::tests` and `doctor_damaged_store`.",
+    },
+    "FG_DOCTOR_DIRECTORY_SYNC_UNAVAILABLE": {
+        "coverage": "unplantable_single_node_cli_alone",
+        "reason": "Requires a filesystem or mount that refuses `fsync(dirfd)` on `storage_root`; cannot be provoked portably on local ext4/xfs without mount/fault injection.",
+    },
+    "FG_DOCTOR_COLD_INDEX_SKIPPED_PATHS": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Emitted when sharded cold-index manifests (`derived-index-store/cold_manifest_*.json`) record oversized or declaration-limit skipped blobs; covered in sharded cold-index tests.",
+    },
+    "FG_DOCTOR_JOINT_BUDGET_RECOVERY_REFUSED": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Requires read-only/unwritable maintenance directory permissions during `--repair-joint-budget`; covered in `doctor_json` / joint-budget tests.",
+    },
+    "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED": {
+        "coverage": "rust_unit_or_integration",
+        "reason": "Specific to `--diagnose-latency` invalid/missing `--evidence-ledger` inputs; covered in causal SCM diagnosis tests.",
+    },
+    "FG_DOCTOR_OUTCOME_CHECKPOINT_BACKOFF": {
+        "coverage": "unplantable_single_node_cli_alone",
+        "reason": "Requires in-memory auto-checkpoint scheduler backoff state recorded by a running daemon after a transient checkpoint refusal; covered in `outcome_checkpoint` Rust tests.",
+    },
+    "FG_DOCTOR_OUTCOME_CHECKPOINT_HEADROOM_LOW": {
+        "coverage": "unplantable_single_node_cli_alone",
+        "reason": "Requires approaching the 65,536 uncheckpointed decision depth threshold; covered in `outcome_checkpoint` Rust tests.",
+    },
+}
 
 SECRET_PATTERNS = (
     re.compile(r"fg_pat_[A-Za-z0-9._-]+"),
@@ -372,9 +540,16 @@ def init_git_repo(
         r = run_cmd(cmd, cwd=repo_dir, env=env)
         if r["exit_code"] != 0:
             raise RuntimeError(f"git init failed: {r['stderr']}")
-    (repo_dir / "README.md").write_text(f"fg051b {object_format} seed\n", encoding="utf-8")
+    (repo_dir / "README.md").write_text(
+        f"fg051b {object_format} seed fg051b_doctor_probe_word\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "lib.rs").write_text(
+        "pub fn fg051b_doctor_probe_symbol() -> u64 {\n    42\n}\n",
+        encoding="utf-8",
+    )
     for cmd in (
-        [git_bin, "add", "README.md"],
+        [git_bin, "add", "README.md", "lib.rs"],
         [git_bin, "commit", "-qm", "initial fg051b commit"],
     ):
         r = run_cmd(cmd, cwd=repo_dir, env=env)
@@ -395,6 +570,54 @@ def find_physical_object_file(storage_root: pathlib.Path, oid_hex: str) -> pathl
         ):
             return path
     return None
+
+
+def encode_storage_features_v1(entries: list[tuple[str, str]]) -> bytes:
+    """Encode an authenticated `FGSF` v1 `storage-features.v1` record."""
+    sorted_entries = sorted(entries, key=lambda item: item[0])
+    body = bytearray(b"FGSF")
+    body.extend(struct.pack(">HHI", 1, 0, len(sorted_entries)))
+    for name, oldest_release in sorted_entries:
+        name_b = name.encode("ascii")
+        rel_b = oldest_release.encode("ascii")
+        body.extend(struct.pack(">H", len(name_b)))
+        body.extend(name_b)
+        body.extend(struct.pack(">H", len(rel_b)))
+        body.extend(rel_b)
+    tag = hashlib.sha256(b"frankengit.storage-features.v1\0" + bytes(body)).digest()
+    return bytes(body) + tag
+
+
+def extract_finding_codes(doc: dict[str, Any] | None) -> list[str]:
+    """Return deduplicated `FG_DOCTOR_*` codes from top-level and nested findings."""
+    if not isinstance(doc, dict):
+        return []
+    seen: list[str] = []
+    top = doc.get("code")
+    if isinstance(top, str) and top:
+        seen.append(top)
+    findings = doc.get("findings")
+    if isinstance(findings, list):
+        for item in findings:
+            if isinstance(item, dict):
+                code = item.get("code")
+                if isinstance(code, str) and code and code not in seen:
+                    seen.append(code)
+    return seen
+
+
+def checkpoint_wal_copy(src_storage: pathlib.Path, dst_storage: pathlib.Path) -> pathlib.Path:
+    """Copy a store and flush its WAL into the main DB so page/row damage hits live pages."""
+    shutil.copytree(src_storage, dst_storage)
+    db_path = find_authority_db_file(dst_storage)
+    if db_path is None:
+        raise RuntimeError(f"authority.fsqlite missing in copied store {dst_storage}")
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        conn.close()
+    return db_path
 
 
 def find_authority_db_file(storage_root: pathlib.Path) -> pathlib.Path | None:
@@ -623,11 +846,12 @@ def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict
             }
         )
 
-    # 3. Typed refusal controls (including native `fg doctor --json` usage/missing-dir errors).
+    # 3. Typed refusal controls (including native `fg doctor --json` usage/identity/missing-dir errors).
     refusal_cases = [
         (["unknown-fg051b-verb"], "unknown_verb"),
         (["doctor"], "missing_doctor_args"),
         (["doctor", "--json"], "missing_doctor_args_json"),
+        (["doctor", str(workdir), "not-a-tenant", REPO_HEX, "--json"], "invalid_identity_json"),
         (["doctor", "--installation", str(workdir / "no-such-dir"), "--json"], "missing_install_dir"),
         (["checkpoint", "unknown-scope"], "unknown_checkpoint_scope"),
         (["graph", "unknown-subcmd"], "unknown_graph_subcmd"),
@@ -636,10 +860,19 @@ def run_cli_contract_checks(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict
     for args, label in refusal_cases:
         res = run_cmd([str(fg_bin), *args])
         ok = res["exit_code"] != 0
-        if label == "missing_doctor_args_json":
+        if label in ("missing_doctor_args_json", "invalid_identity_json"):
+            expected_code = (
+                "FG_DOCTOR_USAGE_ERROR"
+                if label == "missing_doctor_args_json"
+                else "FG_DOCTOR_INVALID_IDENTITY"
+            )
             try:
                 parsed = json.loads(res["stdout"])
-                ok = ok and len(validate_native_doctor_json(parsed, expect_ok=False)) == 0
+                ok = (
+                    ok
+                    and len(validate_native_doctor_json(parsed, expect_ok=False)) == 0
+                    and parsed.get("code") == expected_code
+                )
             except json.JSONDecodeError:
                 ok = False
         if not ok:
@@ -757,7 +990,9 @@ def run_repo_doctor_checks(
         native_errors.extend(bad_inc_errs)
         checks["matching_incarnation_ok"] = ok_inc_res["exit_code"] == 0
         checks["wrong_incarnation_refused"] = (
-            bad_inc_res["exit_code"] != 0 and bad_inc_doc is not None
+            bad_inc_res["exit_code"] != 0
+            and bad_inc_doc is not None
+            and bad_inc_doc.get("code") == "FG_DOCTOR_INCARNATION_MISMATCH"
         )
     else:
         checks["matching_incarnation_ok"] = False
@@ -775,7 +1010,9 @@ def run_repo_doctor_checks(
         )
         native_errors.extend(corrupt_errs)
         checks["corrupt_object_detected"] = (
-            corrupt_res["exit_code"] != 0 and corrupt_doc is not None
+            corrupt_res["exit_code"] != 0
+            and corrupt_doc is not None
+            and corrupt_doc.get("code") == "FG_DOCTOR_OBJECT_CORRUPT_OR_MISSING"
         )
         checks["corrupt_object_not_auto_repaired"] = obj_file.read_bytes() == bytes(damaged)
         obj_file.write_bytes(orig_bytes)
@@ -789,18 +1026,107 @@ def run_repo_doctor_checks(
         checks["corrupt_object_not_auto_repaired"] = False
         checks["restored_object_clean"] = False
 
-    # Projection-only wipe leaves canonical doctor cleanly healthy.
+    # Real derived lexical + symbol projection build -> query -> wipe -> doctor classification ->
+    # real rebuild -> query recovery (replaces dummy marker file per audit 7257).
+    lex_build = run_cmd(
+        [str(fg_bin), "index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "build", "genesis"]
+    )
+    sym_build = run_cmd(
+        [str(fg_bin), "symbol-index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "build", "genesis"]
+    )
+    lex_query_1 = run_cmd(
+        [str(fg_bin), "index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "query", "content", "fg051b_doctor_probe_word"]
+    )
+    sym_query_1 = run_cmd(
+        [str(fg_bin), "symbol-index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "query", "exact", "fg051b_doctor_probe_symbol"]
+    )
     derived_dir = storage / "derived-index-store"
-    derived_dir.mkdir(parents=True, exist_ok=True)
-    (derived_dir / "marker").write_text("derived\n", encoding="utf-8")
-    shutil.rmtree(derived_dir)
-    after_proj_res, _, proj_errs = run_native_doctor_json(
+    bodies_dir = derived_dir / "bodies"
+    real_payload_files = (
+        [p for p in bodies_dir.rglob("*.fgitidx") if p.is_file() and p.stat().st_size > 0]
+        if bodies_dir.is_dir()
+        else []
+    )
+    lex_token = ""
+    sym_token = ""
+    pre_lex_hits = 0
+    pre_sym_matches = 0
+    try:
+        if lex_build["exit_code"] == 0:
+            lex_token = str(json.loads(lex_build["stdout"]).get("index_token") or "")
+        if sym_build["exit_code"] == 0:
+            sym_token = str(json.loads(sym_build["stdout"]).get("index_token") or "")
+        if lex_query_1["exit_code"] == 0:
+            lq1 = json.loads(lex_query_1["stdout"])
+            pre_lex_hits = len(lq1.get("hits") or lq1.get("results") or [])
+        if sym_query_1["exit_code"] == 0:
+            sq1 = json.loads(sym_query_1["stdout"])
+            pre_sym_matches = len(sq1.get("matches") or sq1.get("hits") or [])
+    except json.JSONDecodeError:
+        pass
+
+    checks["projection_real_index_built_and_queried"] = (
+        bool(lex_token)
+        and bool(sym_token)
+        and pre_lex_hits >= 1
+        and pre_sym_matches >= 1
+        and len(real_payload_files) >= 2
+    )
+
+    if derived_dir.exists():
+        shutil.rmtree(derived_dir)
+    after_proj_res, after_proj_doc, proj_errs = run_native_doctor_json(
         fg_bin, [str(storage), TENANT_HEX, REPO_HEX], expect_ok=True
     )
     native_errors.extend(proj_errs)
-    checks["projection_wipe_canonical_healthy"] = after_proj_res["exit_code"] == 0
+    wipe_codes = extract_finding_codes(after_proj_doc)
+    checks["projection_wipe_canonical_healthy"] = (
+        after_proj_res["exit_code"] == 0
+        and after_proj_doc is not None
+        and after_proj_doc.get("code") == "FG_DOCTOR_REPO_HEALTHY"
+    )
+    checks["projection_wipe_reported_missing_not_auto_repaired"] = (
+        "FG_DOCTOR_DERIVED_PROJECTION_MISSING" in wipe_codes
+        and not bodies_dir.exists()
+    )
 
-    # Canonical authority.fsqlite corruption: HARD FAIL if authority.fsqlite is absent!
+    rebuilt_ok = False
+    if lex_token and sym_token:
+        lex_rebuild = run_cmd(
+            [str(fg_bin), "index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "build", lex_token]
+        )
+        sym_rebuild = run_cmd(
+            [str(fg_bin), "symbol-index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "build", sym_token]
+        )
+        lex_query_2 = run_cmd(
+            [str(fg_bin), "index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "query", "content", "fg051b_doctor_probe_word"]
+        )
+        sym_query_2 = run_cmd(
+            [str(fg_bin), "symbol-index", str(storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main", "query", "exact", "fg051b_doctor_probe_symbol"]
+        )
+        post_rb_res, post_rb_doc, post_rb_errs = run_native_doctor_json(
+            fg_bin, [str(storage), TENANT_HEX, REPO_HEX], expect_ok=True
+        )
+        native_errors.extend(post_rb_errs)
+        try:
+            lq2 = json.loads(lex_query_2["stdout"]) if lex_query_2["exit_code"] == 0 else {}
+            sq2 = json.loads(sym_query_2["stdout"]) if sym_query_2["exit_code"] == 0 else {}
+            post_lex_hits = len(lq2.get("hits") or lq2.get("results") or [])
+            post_sym_matches = len(sq2.get("matches") or sq2.get("hits") or [])
+        except json.JSONDecodeError:
+            post_lex_hits = 0
+            post_sym_matches = 0
+        rebuilt_ok = (
+            lex_rebuild["exit_code"] == 0
+            and sym_rebuild["exit_code"] == 0
+            and post_lex_hits >= 1
+            and post_sym_matches >= 1
+            and post_rb_res["exit_code"] == 0
+            and "FG_DOCTOR_DERIVED_PROJECTION_MISSING" not in extract_finding_codes(post_rb_doc)
+        )
+    checks["projection_rebuilt_and_queried"] = rebuilt_ok
+
+    # Canonical authority.fsqlite header corruption: HARD FAIL if authority.fsqlite is absent!
     authority_file = find_authority_db_file(storage)
     checks["authority_db_located"] = authority_file is not None
     if authority_file is not None:
@@ -812,7 +1138,9 @@ def run_repo_doctor_checks(
         )
         native_errors.extend(bad_db_errs)
         checks["corrupt_authority_detected"] = (
-            bad_db_res["exit_code"] != 0 and bad_db_doc is not None
+            bad_db_res["exit_code"] != 0
+            and bad_db_doc is not None
+            and bad_db_doc.get("code") == "FG_DOCTOR_AUTHORITY_UNAVAILABLE_OR_CORRUPT"
         )
         checks["corrupt_authority_not_auto_repaired"] = (
             authority_file.read_bytes() == corrupt_db_bytes
@@ -827,6 +1155,170 @@ def run_repo_doctor_checks(
         checks["corrupt_authority_detected"] = False
         checks["corrupt_authority_not_auto_repaired"] = False
         checks["restored_authority_clean"] = False
+
+    # Mid-file database-page damage on a WAL-checkpointed copy (`FG_DOCTOR_DB_INTEGRITY_FAILED`).
+    # Flushing the WAL into the main DB ensures the corrupted page is actually read instead of
+    # being shadowed by WAL frames.
+    wal_ckpt_base = fmt_dir / "wal_ckpt_base"
+    base_db = checkpoint_wal_copy(storage, wal_ckpt_base)
+    pages = base_db.stat().st_size // 4096
+    mid_page_detected = False
+    mid_page_unmutated = False
+    if pages >= 3:
+        candidate_pages = sorted(
+            {p for p in (pages // 2, pages - 2, max(1, pages // 3)) if 1 <= p < pages}
+        )
+        for pnum in candidate_pages:
+            page_copy = fmt_dir / f"mid_page_copy_{pnum}"
+            shutil.copytree(wal_ckpt_base, page_copy)
+            copy_db = find_authority_db_file(page_copy)
+            assert copy_db is not None
+            raw = bytearray(copy_db.read_bytes())
+            raw[4096 * pnum : 4096 * (pnum + 1)] = random.Random(pnum).randbytes(4096)
+            damaged_bytes = bytes(raw)
+            copy_db.write_bytes(damaged_bytes)
+            pg_res, pg_doc, pg_errs = run_native_doctor_json(
+                fg_bin, [str(page_copy), TENANT_HEX, REPO_HEX], expect_ok=False
+            )
+            native_errors.extend(pg_errs)
+            if (
+                pg_res["exit_code"] != 0
+                and pg_doc is not None
+                and "FG_DOCTOR_DB_INTEGRITY_FAILED" in extract_finding_codes(pg_doc)
+            ):
+                mid_page_detected = True
+                mid_page_unmutated = copy_db.read_bytes() == damaged_bytes
+                break
+    checks["mid_page_db_integrity_detected"] = mid_page_detected
+    checks["mid_page_db_not_auto_repaired"] = mid_page_unmutated
+
+    # Additional shippable doctor finding-code causal checks on isolated copies:
+    # 1. Corrupt `storage-features.v1` -> `FG_DOCTOR_STORAGE_FEATURES_CORRUPT`
+    sf_corrupt_copy = fmt_dir / "sf_corrupt"
+    shutil.copytree(wal_ckpt_base, sf_corrupt_copy)
+    sf_corrupt_path = sf_corrupt_copy / "storage-features.v1"
+    sf_bad_bytes = b"CORRUPT_STORAGE_FEATURES_FG051B"
+    sf_corrupt_path.write_bytes(sf_bad_bytes)
+    sfc_res, sfc_doc, sfc_errs = run_native_doctor_json(
+        fg_bin, [str(sf_corrupt_copy), TENANT_HEX, REPO_HEX], expect_ok=False
+    )
+    native_errors.extend(sfc_errs)
+    checks["storage_features_corrupt_detected"] = (
+        sfc_res["exit_code"] != 0
+        and sfc_doc is not None
+        and sfc_doc.get("code") == "FG_DOCTOR_STORAGE_FEATURES_CORRUPT"
+        and sf_corrupt_path.read_bytes() == sf_bad_bytes
+    )
+
+    # 2. Valid authenticated `storage-features.v1` with unknown future feature -> `FG_DOCTOR_UNSUPPORTED_STORAGE_FEATURE`
+    sf_unsup_copy = fmt_dir / "sf_unsupported"
+    shutil.copytree(wal_ckpt_base, sf_unsup_copy)
+    sf_unsup_path = sf_unsup_copy / "storage-features.v1"
+    sf_unsup_bytes = encode_storage_features_v1([("future-tier-v99", "9.9.0")])
+    sf_unsup_path.write_bytes(sf_unsup_bytes)
+    sfu_res, sfu_doc, sfu_errs = run_native_doctor_json(
+        fg_bin, [str(sf_unsup_copy), TENANT_HEX, REPO_HEX], expect_ok=False
+    )
+    native_errors.extend(sfu_errs)
+    checks["unsupported_storage_feature_detected"] = (
+        sfu_res["exit_code"] != 0
+        and sfu_doc is not None
+        and sfu_doc.get("code") == "FG_DOCTOR_UNSUPPORTED_STORAGE_FEATURE"
+        and sf_unsup_path.read_bytes() == sf_unsup_bytes
+    )
+
+    # 3. `fg checkpoint outcomes --trusted-local` + corrupt checkpoint custody -> `FG_DOCTOR_OUTCOME_CHECKPOINT_CORRUPT`
+    oc_copy = fmt_dir / "outcome_checkpoint_corrupt"
+    shutil.copytree(storage, oc_copy)
+    before_oc_files = {p.relative_to(oc_copy) for p in oc_copy.rglob("*") if p.is_file()}
+    cp_res = run_cmd(
+        [str(fg_bin), "checkpoint", "outcomes", str(oc_copy), TENANT_HEX, REPO_HEX, "--trusted-local"]
+    )
+    after_oc_files = {p.relative_to(oc_copy) for p in oc_copy.rglob("*") if p.is_file()}
+    new_oc_files = sorted(
+        p
+        for p in (after_oc_files - before_oc_files)
+        if p.parts and p.parts[0] in ("objects", "manifests")
+    )
+    oc_detected = False
+    if cp_res["exit_code"] == 0 and new_oc_files:
+        for rel_p in new_oc_files:
+            (oc_copy / rel_p).write_bytes(b"CORRUPT_OUTCOME_CHECKPOINT_FG051B")
+        occ_res, occ_doc, occ_errs = run_native_doctor_json(
+            fg_bin, [str(oc_copy), TENANT_HEX, REPO_HEX], expect_ok=False
+        )
+        native_errors.extend(occ_errs)
+        oc_detected = (
+            occ_res["exit_code"] != 0
+            and occ_doc is not None
+            and "FG_DOCTOR_OUTCOME_CHECKPOINT_CORRUPT" in extract_finding_codes(occ_doc)
+        )
+    checks["outcome_checkpoint_corrupt_detected"] = oc_detected
+
+    # 4. Canonical immutable-body corruption on WAL-checkpointed copies:
+    #    - `FG_DOCTOR_OBJECT_CLOSURE_UNREADABLE`
+    #    - `FG_DOCTOR_REF_STATE_UNREADABLE`
+    #    - `FG_DOCTOR_LATEST_OUTCOMES_UNREADABLE`
+    def check_immutable_body_corruption(copy_name: str, key_prefix: bytes, expected_code: str) -> bool:
+        copy_dir = fmt_dir / copy_name
+        shutil.copytree(wal_ckpt_base, copy_dir)
+        copy_db = find_authority_db_file(copy_dir)
+        if copy_db is None:
+            return False
+        conn = sqlite3.connect(str(copy_db))
+        try:
+            conn.execute(
+                "UPDATE fgit_immutable_body SET body_bytes = X'DEADBEEF' WHERE substr(body_key, 1, ?) = ?",
+                (len(key_prefix), key_prefix),
+            )
+            updated = conn.total_changes
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        finally:
+            conn.close()
+        if updated < 1:
+            return False
+        before_sha = sha256_file(copy_db)
+        res, doc, errs = run_native_doctor_json(
+            fg_bin, [str(copy_dir), TENANT_HEX, REPO_HEX], expect_ok=False
+        )
+        native_errors.extend(errs)
+        return (
+            res["exit_code"] != 0
+            and doc is not None
+            and expected_code in extract_finding_codes(doc)
+            and sha256_file(copy_db) == before_sha
+        )
+
+    checks["object_closure_unreadable_detected"] = check_immutable_body_corruption(
+        "corrupt_object_closure",
+        b"frankengit/admission/object-closure/v1/",
+        "FG_DOCTOR_OBJECT_CLOSURE_UNREADABLE",
+    )
+    checks["ref_state_unreadable_detected"] = check_immutable_body_corruption(
+        "corrupt_ref_state",
+        b"frankengit/admission/ref-state/v1/",
+        "FG_DOCTOR_REF_STATE_UNREADABLE",
+    )
+    checks["latest_outcomes_unreadable_detected"] = check_immutable_body_corruption(
+        "corrupt_latest_outcomes",
+        b"fg/body/v1/frankengit/decision-batch/v1/",
+        "FG_DOCTOR_LATEST_OUTCOMES_UNREADABLE",
+    )
+
+    # 5. Pre-migration backup marker surfaced on healthy store (`FG_DOCTOR_PRE_MIGRATION_BACKUP_PRESENT`).
+    bak_copy = fmt_dir / "pre_migration_bak_copy"
+    shutil.copytree(wal_ckpt_base, bak_copy)
+    (bak_copy / "authority.fsqlite.pre-migration-bak").write_bytes(b"pre-migration-backup-marker")
+    bak_res, bak_doc, bak_errs = run_native_doctor_json(
+        fg_bin, [str(bak_copy), TENANT_HEX, REPO_HEX], expect_ok=True
+    )
+    native_errors.extend(bak_errs)
+    checks["pre_migration_backup_reported"] = (
+        bak_res["exit_code"] == 0
+        and bak_doc is not None
+        and "FG_DOCTOR_PRE_MIGRATION_BACKUP_PRESENT" in extract_finding_codes(bak_doc)
+    )
 
     checks["native_json_schema_verified"] = len(native_errors) == 0
     key_errors = validate_repo_check_keys(checks)
@@ -1526,6 +2018,7 @@ def run_campaign(fg_bin: pathlib.Path, workdir: pathlib.Path) -> dict[str, Any]:
         "finding_count": len(findings),
         "passed_count": sum(1 for f in findings if f["passed"]),
         "failed_count": sum(1 for f in findings if not f["passed"]),
+        "declared_doctor_finding_inventory": DECLARED_DOCTOR_FINDING_INVENTORY,
         "findings": findings,
         "all_passed": all(f["passed"] for f in findings),
     }
