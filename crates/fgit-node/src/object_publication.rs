@@ -21,23 +21,102 @@ mod fence;
 mod tests;
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use asupersync::runtime::yield_now;
 #[cfg(test)]
 use fgit_admission::AdmissionError;
-use fgit_admission::PermittedObjectClosure;
+use fgit_admission::{AsyncProjectionFailure, PermittedObjectClosure};
 use fgit_authority::{AsyncAuthorityStore, AuthenticatedHead, ImmutableRead};
 use fgit_chronicle::VerifiedPublication;
 use fgit_object_fabric::fabric::{StorageOperation, StoreRefusal};
-use fgit_types::{GitHashAlgorithm, GitOid, RefusalCode};
+use fgit_types::{GitOid, RefusalCode};
 
 use crate::{
-    ADMISSION_CLOSURE_KEY_PREFIX, AdmissionMaterializationRefusal, NodeRefusal, NodeRequestContext,
-    OneNode, admission_immutable_key, decode_body,
+    ADMISSION_CLOSURE_KEY_PREFIX, AdmissionMaterializationRefusal, DurableAsyncAdmissionProjection,
+    NodeRefusal, NodeRequestContext, OneNode, admission_immutable_key, decode_body,
+    publication_refusal,
 };
 
 pub use fence::{ObjectPublicationFenceRefusal, ObjectPublicationLease};
+
+/// Longest run of placement work between two polls of its owner. Linking and
+/// rechecking objects is synchronous and takes about half a millisecond for
+/// each object, while a caller's stop signal, a peer's reset and every other
+/// request of the same server are only looked at between polls. Unit tests give
+/// control back after every single step, so each of them covers the pauses.
+const PLACEMENT_SLICE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(50)
+};
+
+fn slice_over() -> impl FnMut() -> bool {
+    let begun = Instant::now();
+    move || begun.elapsed() >= PLACEMENT_SLICE
+}
+
+impl DurableAsyncAdmissionProjection<'_> {
+    /// Link the receive's staged objects, if this projection owns any.
+    pub(crate) async fn publish_staged_in(
+        &self,
+        is_cancelled: &impl Fn() -> bool,
+    ) -> Result<(), AsyncProjectionFailure> {
+        let Some(publication) = self.publication else {
+            return Ok(());
+        };
+        while !publication
+            .staging
+            .publish_until(
+                publication.fabric,
+                &mut || !is_cancelled(),
+                &mut slice_over(),
+            )
+            .map_err(|error| AsyncProjectionFailure::Unavailable(publication_refusal(error)))?
+        {
+            yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// [`PublicationCustody::verify_additions`] under this projection's lease,
+    /// which it keeps across every pause.
+    pub(crate) async fn recheck_additions_in(
+        &self,
+        offered: &BTreeSet<GitOid>,
+        inherited: Option<&PermittedObjectClosure>,
+        is_cancelled: &impl Fn() -> bool,
+    ) -> Result<(), AsyncProjectionFailure> {
+        let mut after = None;
+        loop {
+            {
+                let custody = self.object_publication.lock().map_err(|_| {
+                    AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+                })?;
+                let Some(custody) = custody.as_ref() else {
+                    return Ok(());
+                };
+                after = custody
+                    .verify_additions_until(
+                        offered,
+                        inherited,
+                        after,
+                        &mut || !is_cancelled(),
+                        &mut slice_over(),
+                    )
+                    .map_err(|error| {
+                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                    })?;
+            }
+            if after.is_none() {
+                return Ok(());
+            }
+            yield_now().await;
+        }
+    }
+}
 
 /// One projection's lease and the exact node-owned physical storage it protects.
 #[derive(Debug)]
@@ -122,52 +201,59 @@ impl PublicationCustody<'_> {
         inherited: Option<&PermittedObjectClosure>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), StoreRefusal> {
+        self.verify_additions_until(offered, inherited, None, live, &mut || false)
+            .map(drop)
+    }
+
+    /// [`Self::verify_additions`] in steps. After each object it had to read it
+    /// asks `pause`; if that says so, it returns the last object it finished,
+    /// from which the next call goes on. `None`: every object is checked.
+    pub(crate) fn verify_additions_until(
+        &self,
+        offered: &BTreeSet<GitOid>,
+        inherited: Option<&PermittedObjectClosure>,
+        after: Option<GitOid>,
+        live: &mut impl FnMut() -> bool,
+        pause: &mut impl FnMut() -> bool,
+    ) -> Result<Option<GitOid>, StoreRefusal> {
         let mut verified = self
             .verified_additions
             .lock()
             .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
-        verify_additions(
-            &self.node.fabric,
-            self.node.object_format,
-            self.node.service_config.fabric_stored_object_limit(),
-            offered,
-            inherited.map(PermittedObjectClosure::objects),
-            &mut verified,
-            live,
-        )
-    }
-}
-
-fn verify_additions(
-    fabric: &fgit_object_fabric::local::LocalFilesystemFabric,
-    object_format: GitHashAlgorithm,
-    maximum_payload_bytes: u64,
-    offered: &BTreeSet<GitOid>,
-    inherited: Option<&BTreeSet<GitOid>>,
-    verified: &mut BTreeSet<GitOid>,
-    live: &mut impl FnMut() -> bool,
-) -> Result<(), StoreRefusal> {
-    for &identity in offered {
+        let maximum_payload_bytes = self.node.service_config.fabric_stored_object_limit();
+        let rest = (
+            after.map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        );
+        for &identity in offered.range(rest) {
+            if !live() {
+                return Err(StoreRefusal::RuntimeCheckpointRejected);
+            }
+            if identity.algorithm() != self.node.object_format {
+                return Err(StoreRefusal::NativeObjectIdentityMismatch);
+            }
+            if inherited.is_some_and(|retained| retained.objects().contains(&identity))
+                || verified.contains(&identity)
+            {
+                continue;
+            }
+            // Constant-memory verification covers large streamed blobs as well as
+            // buffered objects. Every 64 KiB read checks the existing request budget.
+            self.node.fabric.verify_object_integrity_bounded(
+                identity,
+                maximum_payload_bytes,
+                live,
+            )?;
+            verified.insert(identity);
+            if pause() {
+                return Ok(Some(identity));
+            }
+        }
         if !live() {
             return Err(StoreRefusal::RuntimeCheckpointRejected);
         }
-        if identity.algorithm() != object_format {
-            return Err(StoreRefusal::NativeObjectIdentityMismatch);
-        }
-        if inherited.is_some_and(|retained| retained.contains(&identity))
-            || verified.contains(&identity)
-        {
-            continue;
-        }
-        // Constant-memory verification covers large streamed blobs as well as
-        // buffered objects. Every 64 KiB read checks the existing request budget.
-        fabric.verify_object_integrity_bounded(identity, maximum_payload_bytes, live)?;
-        verified.insert(identity);
+        Ok(None)
     }
-    if !live() {
-        return Err(StoreRefusal::RuntimeCheckpointRejected);
-    }
-    Ok(())
 }
 
 impl ObjectPublicationFenceRefusal {

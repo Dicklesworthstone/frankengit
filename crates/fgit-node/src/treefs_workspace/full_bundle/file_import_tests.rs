@@ -924,6 +924,48 @@ fn source_replacement_after_semantic_header_cannot_change_sealed_commands() {
     }
 }
 
+/// The signal arrives after the first object was linked: the import must notice
+/// it before it links the next one, not after it has linked and reread them all.
+#[test]
+fn a_stop_while_objects_are_published_ends_the_import_between_two_of_them() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let source = large_fixture(&root, format);
+        let target = Scratch::new();
+        let destination = blob_target(&target, format, BLOB_BYTES);
+        let before = snapshot(&destination);
+        let request = destination.import_request_context(None);
+        let mut live = || destination.read_git_object(source.tip).is_err();
+        let mut input = fs::File::open(&source.bundle).unwrap();
+        let result = destination.runtime().block_on(
+            destination.import_full_git_bundle_reader_controlled_in(
+                &request,
+                &session("stop-while-publishing"),
+                &mut input,
+                blob_query(),
+                Default::default(),
+                &mut live,
+            ),
+        );
+        assert!(result.is_err());
+        assert!(destination.read_git_object(source.tip).is_ok());
+        assert_missing(&destination, source.blob);
+        assert_eq!(snapshot(&destination).basis(), before.basis());
+        assert_staging_empty(&destination);
+        committed(file_import(
+            &destination,
+            &source.bundle,
+            "stop-while-publishing",
+            blob_query(),
+        ));
+        assert_streamed_blob(&destination, source.blob, &source.body);
+        assert_native_transfer(&source.node, &destination, source.tip);
+        assert_staging_empty(&destination);
+        destination.shutdown().unwrap();
+        source.node.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn cancellation_during_private_blob_write_settles_custody_and_fresh_same_key_retry_commits() {
     let format = GitHashAlgorithm::Sha256;

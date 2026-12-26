@@ -218,6 +218,86 @@ fn a_corrupt_owned_candidate_never_falls_back_and_post_read_cancellation_still_w
     }
 }
 
+/// Admission gives control back between two linked objects, so that a stop
+/// signal is seen. Until the last one is linked, nothing of the receive counts.
+#[test]
+fn a_paused_publication_goes_on_where_it_stopped_or_abandons_the_rest() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for ending in ["finish", "stop", "drop"] {
+            let directory = ScratchDirectory::new();
+            let (node, _) = OneNode::init(
+                test_config(directory.path().to_path_buf()).with_object_format(format),
+            )
+            .unwrap();
+            let objects = [&b"first private batch"[..], b"second private batch"].map(|body| {
+                node.verified_git_object(ObjectType::Blob, body.to_vec())
+                    .unwrap()
+            });
+            let late = node
+                .verified_git_object(ObjectType::Blob, b"too late".to_vec())
+                .unwrap();
+            let staged = || {
+                std::fs::read_dir(node.storage_root().join("staging"))
+                    .unwrap()
+                    .count()
+            };
+            let linked = |object: &fgit_object_fabric::fabric::VerifiedObject| {
+                node.fabric
+                    .read_whole_bounded(object.identity(), 1024)
+                    .is_ok()
+            };
+            let staging = crate::receive_staging::ReceiveStaging::default();
+            for object in &objects {
+                staging
+                    .stage(&node, std::slice::from_ref(object), &mut || true)
+                    .unwrap();
+            }
+            let step = |live: bool| staging.publish_until(&node.fabric, &mut || live, &mut || true);
+
+            assert!(!step(true).unwrap());
+            assert_eq!(objects.each_ref().map(linked), [true, false]);
+            assert_eq!(staged(), 1);
+            // Half a receive is neither readable nor open for more objects.
+            for object in &objects {
+                assert!(matches!(
+                    staging.read_object_bounded(&node.fabric, object.identity(), 1024),
+                    Err(crate::NodeRefusal::ResourceContainment)
+                ));
+            }
+            assert!(matches!(
+                staging.stage(&node, std::slice::from_ref(&late), &mut || true),
+                Err(crate::NodeRefusal::ResourceContainment)
+            ));
+            assert_eq!(staged(), 1);
+
+            match ending {
+                "finish" => {
+                    assert!(!step(true).unwrap());
+                    assert!(step(true).unwrap());
+                    assert!(step(true).unwrap(), "a finished publication stays finished");
+                    assert_eq!(objects.each_ref().map(linked), [true, true]);
+                    assert!(
+                        staging
+                            .read_object_bounded(&node.fabric, objects[1].identity(), 1024)
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+                "stop" => {
+                    assert!(step(false).is_err());
+                    assert!(step(true).is_err(), "a stopped publication never resumes");
+                    assert_eq!(objects.each_ref().map(linked), [true, false]);
+                }
+                _ => {}
+            }
+            drop(staging);
+            assert_eq!(staged(), 0, "{ending}");
+            assert_eq!(linked(&objects[1]), ending == "finish");
+            node.shutdown().unwrap();
+        }
+    }
+}
+
 #[test]
 fn poisoned_candidate_publication_cannot_turn_drained_custody_into_success() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

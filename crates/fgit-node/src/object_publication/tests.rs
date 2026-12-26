@@ -233,6 +233,79 @@ fn repeated_additions_reuse_custody_but_still_observe_cancellation() {
     node.shutdown().unwrap();
 }
 
+#[test]
+fn a_paused_recheck_goes_on_after_the_last_object_it_read() {
+    let root = Scratch::new();
+    let (node, _) = open(&root);
+    let offered: BTreeSet<_> = [&b"one"[..], b"two", b"three", b"four"]
+        .into_iter()
+        .map(|bytes| place(&node, bytes))
+        .collect();
+    let custody = node.object_publication_custody().unwrap();
+    let mut seen = Vec::new();
+    let mut after = None;
+    while let Some(last) = custody
+        .verify_additions_until(&offered, None, after, &mut || true, &mut || true)
+        .unwrap()
+    {
+        seen.push(last);
+        after = Some(last);
+    }
+    assert_eq!(seen, offered.iter().copied().collect::<Vec<_>>());
+
+    // A stop between two steps ends the recheck there: the rest stays unread.
+    drop(custody);
+    let custody = node.object_publication_custody().unwrap();
+    let first = custody
+        .verify_additions_until(&offered, None, None, &mut || true, &mut || true)
+        .unwrap();
+    assert_eq!(first, offered.first().copied());
+    assert_eq!(
+        custody.verify_additions_until(&offered, None, first, &mut || false, &mut || true),
+        Err(StoreRefusal::RuntimeCheckpointRejected),
+    );
+    assert_eq!(custody.verified_additions.lock().unwrap().len(), 1);
+    drop(custody);
+    node.shutdown().unwrap();
+}
+
+/// The owner of an admission sees a stop signal only when it is polled again.
+#[test]
+fn an_admission_gives_control_back_while_it_rechecks_its_objects() {
+    use std::future::{Future, poll_fn};
+
+    let root = Scratch::new();
+    let (node, _) = open(&root);
+    let offered: BTreeSet<_> = [&b"one"[..], b"two", b"three", b"four"]
+        .into_iter()
+        .map(|bytes| place(&node, bytes))
+        .collect();
+    let context = AdmissionContext {
+        head_key: node.head_key.clone(),
+        tenant_id: node.tenant_id,
+        repository_id: node.repository_id,
+        principal_id: PrincipalId::from_bytes([0xd5; 16]),
+        idempotency_key: IdempotencyKey::new(b"recheck-in-slices".to_vec()).unwrap(),
+        object_format: node.object_format,
+    };
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    for (stop_at, polls_expected) in [(usize::MAX, offered.len() + 1), (3, 3)] {
+        let projection = node.durable_admission_projection(&context).unwrap();
+        let live_context = || stopped.load(Ordering::Relaxed);
+        let mut recheck =
+            std::pin::pin!(projection.recheck_additions_in(&offered, None, &live_context));
+        let mut polls = 0;
+        let result = node.runtime().block_on(poll_fn(|cx| {
+            polls += 1;
+            stopped.store(polls == stop_at, Ordering::Relaxed);
+            recheck.as_mut().poll(cx)
+        }));
+        assert_eq!(polls, polls_expected);
+        assert_eq!(result.is_ok(), stop_at == usize::MAX);
+    }
+    node.shutdown().unwrap();
+}
+
 /// Drop a real, already dispatched authority write. The state observation is
 /// intentionally after dropping the future: mere lock ownership while a live
 /// future is pending would not exercise abandoned-worker custody.

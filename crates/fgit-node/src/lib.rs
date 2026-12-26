@@ -3556,28 +3556,16 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         // The last refusal exit is behind us: this attempt stages a commit.
         // Its objects become durable names before any frame or head names
         // them; a replan finds them published (frankengit-tz5z). Publication
-        // is bounded synchronous link work (hard links and directory syncs;
-        // every staged file was synced during validation), not a runtime bridge.
-        if let Some(publication) = self.publication {
+        // is synchronous link work (hard links and directory syncs; every
+        // staged file was synced during validation) in short slices, not a
+        // runtime bridge.
+        if self.publication.is_some() {
             self.source_publication_checkpoint(&stage_context)
                 .map_err(AsyncProjectionFailure::Unavailable)?;
-            publication
-                .staging
-                .publish(publication.fabric, &mut || !is_cancelled())
-                .map_err(|error| AsyncProjectionFailure::Unavailable(publication_refusal(error)))?;
+            self.publish_staged_in(&is_cancelled).await?;
         }
-        {
-            let custody_guard = self.object_publication.lock().map_err(|_| {
-                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
-            })?;
-            if let Some(custody) = custody_guard.as_ref() {
-                custody
-                    .verify_additions(&closure.objects, inherited_closure, &mut || !is_cancelled())
-                    .map_err(|error| {
-                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                    })?;
-            }
-        }
+        self.recheck_additions_in(&closure.objects, inherited_closure, &is_cancelled)
+            .await?;
         // Stage the opaque preparation's exact evidence, ref state and closure
         // together where the existing immutable batch envelope permits. No
         // successful placement is cached here: each selected store must accept
@@ -3738,32 +3726,17 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         require_authenticated_head_layout(root_layout).map_err(async_projection_unavailable)?;
         let closure_key = (basis.id(), closure.object_closure_root);
         if batch_state.verified_closure_for_attempt != Some(closure_key) {
-            if let Some(publication) = self.publication {
+            if self.publication.is_some() {
                 self.source_publication_checkpoint(&stage_context)
                     .map_err(AsyncProjectionFailure::Unavailable)?;
-                publication
-                    .staging
-                    .publish(publication.fabric, &mut || !is_cancelled())
-                    .map_err(|error| {
-                        AsyncProjectionFailure::Unavailable(publication_refusal(error))
-                    })?;
+                self.publish_staged_in(&is_cancelled).await?;
             }
-            {
-                let custody_guard = self.object_publication.lock().map_err(|_| {
-                    AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
-                })?;
-                if let Some(custody) = custody_guard.as_ref() {
-                    custody
-                        .verify_additions(
-                            &closure.objects,
-                            Some(selected_closure.as_ref()),
-                            &mut || !is_cancelled(),
-                        )
-                        .map_err(|error| {
-                            AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                        })?;
-                }
-            }
+            self.recheck_additions_in(
+                &closure.objects,
+                Some(selected_closure.as_ref()),
+                &is_cancelled,
+            )
+            .await?;
             batch_state.verified_closure_for_attempt = Some(closure_key);
         }
         let ref_delta_root = prepared.ref_delta_root();
@@ -4203,22 +4176,12 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
             &is_cancelled,
         )
         .await?;
-        {
-            let custody_guard = self.object_publication.lock().map_err(|_| {
-                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
-            })?;
-            if let Some(custody) = custody_guard.as_ref() {
-                custody
-                    .verify_additions(
-                        prepared.closure.objects(),
-                        Some(&resolved.selected_closure),
-                        &mut || !is_cancelled(),
-                    )
-                    .map_err(|error| {
-                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                    })?;
-            }
-        }
+        self.recheck_additions_in(
+            prepared.closure.objects(),
+            Some(&resolved.selected_closure),
+            &is_cancelled,
+        )
+        .await?;
         self.materializer
             .stage_evidence_bodies_in(authority, cx, &prepared.evidence, &is_cancelled)
             .await

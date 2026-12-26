@@ -66,10 +66,35 @@ struct State {
     /// Prepared representation custody is ineligible for serving until every
     /// staged object passes publication's final identity-collision recheck.
     received_packs: Vec<PendingReceivedPack>,
+    /// What a paused publication still has to link. The three lists above are
+    /// empty from its first step on, so no read or late stage can use them.
+    unpublished: Option<Unpublished>,
     published: bool,
     /// A failed publication may have linked some batches and abandoned the
     /// rest, so no later caller may treat this receive's objects as placed.
     failed: Option<Failure>,
+}
+
+impl State {
+    /// Publication has started or failed: nothing may join this receive.
+    const fn is_sealed(&self) -> bool {
+        self.published || self.unpublished.is_some() || self.failed.is_some()
+    }
+}
+
+/// The staged objects a publication has not linked yet, in link order.
+struct Unpublished {
+    batches: std::vec::IntoIter<(ObligationLedger, SyncedBatch)>,
+    segments: std::vec::IntoIter<(ObligationLedger, SyncedSegment)>,
+    blobs: std::vec::IntoIter<(ObligationLedger, SyncedBlob)>,
+}
+
+impl Unpublished {
+    fn abandon(self) {
+        self.batches.for_each(settle_abandoned);
+        self.segments.for_each(settle_abandoned_segment);
+        self.blobs.for_each(settle_abandoned_blob);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +128,7 @@ impl std::fmt::Debug for ReceiveStaging {
             .field("streamed_blobs", &state.blobs.len())
             .field("staged", &state.staged.len())
             .field("received_packs_pending", &state.received_packs.len())
+            .field("paused", &state.unpublished.is_some())
             .field("published", &state.published)
             .field("failed", &state.failed.is_some())
             .finish()
@@ -235,7 +261,7 @@ impl ReceiveStaging {
         pending: PendingReceivedPack,
     ) -> Result<(), RefusalCode> {
         let mut state = self.lock();
-        if state.published || state.failed.is_some() {
+        if state.is_sealed() {
             return Err(RefusalCode::InternalInvariantBreach);
         }
         if !state
@@ -274,7 +300,7 @@ impl ReceiveStaging {
         staged: (ObligationLedger, SyncedBatch),
     ) -> Result<(), NodeRefusal> {
         let mut state = self.lock();
-        if state.published || state.failed.is_some() {
+        if state.is_sealed() {
             // Validation finishes before admission publishes, so this is
             // unreachable; refuse rather than leave objects unpublished.
             drop(state);
@@ -315,7 +341,7 @@ impl ReceiveStaging {
         staged: (ObligationLedger, SyncedSegment),
     ) -> Result<(), NodeRefusal> {
         let mut state = self.lock();
-        if state.published || state.failed.is_some() {
+        if state.is_sealed() {
             drop(state);
             settle_abandoned_segment(staged);
             return Err(NodeRefusal::ResourceContainment);
@@ -338,7 +364,7 @@ impl ReceiveStaging {
         staged: (ObligationLedger, SyncedBlob),
     ) -> Result<(), NodeRefusal> {
         let mut state = self.lock();
-        if state.published || state.failed.is_some() {
+        if state.is_sealed() {
             drop(state);
             settle_abandoned_blob(staged);
             return Err(NodeRefusal::ResourceContainment);
@@ -360,15 +386,77 @@ impl ReceiveStaging {
         fabric: &LocalFilesystemFabric,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), NodeRefusal> {
+        while !self.publish_until(fabric, live, &mut || false)? {}
+        Ok(())
+    }
+
+    /// [`Self::publish`] in steps: after each linked batch, segment or blob and
+    /// before each optional pack record it asks `pause`, and gives control back
+    /// with `false` when that says so. The next call goes on where this one
+    /// ended. A paused publication refuses every read and every new object; one
+    /// that is never resumed abandons the rest, like any other interruption
+    /// after placement began (frankengit-uin3l).
+    pub(crate) fn publish_until(
+        &self,
+        fabric: &LocalFilesystemFabric,
+        live: &mut impl FnMut() -> bool,
+        pause: &mut impl FnMut() -> bool,
+    ) -> Result<bool, NodeRefusal> {
         let mut state = self.lock();
         if let Some(failure) = &state.failed {
             return Err(failure.refusal());
         }
-        if state.published {
-            return Ok(());
+        if !state.published {
+            // Owned here, not in the state: an unwind abandons all of it, and
+            // the poisoned lock then contains this receive.
+            let mut rest = state.unpublished.take().unwrap_or_else(|| Unpublished {
+                batches: std::mem::take(&mut state.batches).into_iter(),
+                segments: std::mem::take(&mut state.segments).into_iter(),
+                blobs: std::mem::take(&mut state.blobs).into_iter(),
+            });
+            while let Some((ledger, outcome)) = self.link_next(&mut rest, fabric, live) {
+                let failure = if ledger.close().is_quiescent() {
+                    outcome.err().map(Failure::Store)
+                } else {
+                    Some(Failure::Containment)
+                };
+                if let Some(failure) = failure {
+                    rest.abandon();
+                    let refusal = failure.refusal();
+                    state.failed = Some(failure);
+                    state.received_packs.clear();
+                    return Err(refusal);
+                }
+                if pause() {
+                    state.unpublished = Some(rest);
+                    return Ok(false);
+                }
+            }
+            state.published = true;
         }
-        let mut batches = std::mem::take(&mut state.batches).into_iter();
-        while let Some((ledger, batch)) = batches.next() {
+        let mut packs = std::mem::take(&mut state.received_packs).into_iter();
+        while let Some(pending) = packs.next() {
+            // Only now has every raw entry passed final immutable placement's
+            // collision check. The optional disk record grants no authority.
+            pending.commit_with_deadline(live).map_err(|_| {
+                NodeRefusal::Fabric(Box::new(StoreRefusal::RuntimeCheckpointRejected))
+            })?;
+            if packs.len() > 0 && pause() {
+                state.received_packs = packs.collect();
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Link the next staged item, batches first, then segments, then blobs.
+    fn link_next(
+        &self,
+        rest: &mut Unpublished,
+        fabric: &LocalFilesystemFabric,
+        live: &mut impl FnMut() -> bool,
+    ) -> Option<(ObligationLedger, Result<(), StoreRefusal>)> {
+        if let Some((ledger, batch)) = rest.batches.next() {
             let outcome = match self.reread(fabric, &batch, live) {
                 Ok(()) => fabric.publish_synced_batch(batch, live),
                 Err(refusal) => {
@@ -376,29 +464,9 @@ impl ReceiveStaging {
                     Err(refusal)
                 }
             };
-            let failure = if ledger.close().is_quiescent() {
-                outcome.err().map(Failure::Store)
-            } else {
-                Some(Failure::Containment)
-            };
-            if let Some(failure) = failure {
-                for remaining in batches {
-                    settle_abandoned(remaining);
-                }
-                for remaining in state.segments.drain(..) {
-                    settle_abandoned_segment(remaining);
-                }
-                for remaining in state.blobs.drain(..) {
-                    settle_abandoned_blob(remaining);
-                }
-                let refusal = failure.refusal();
-                state.failed = Some(failure);
-                state.received_packs.clear();
-                return Err(refusal);
-            }
+            return Some((ledger, outcome.map(drop)));
         }
-        let mut segments = std::mem::take(&mut state.segments).into_iter();
-        while let Some((ledger, segment)) = segments.next() {
+        if let Some((ledger, segment)) = rest.segments.next() {
             let reread = if self.reread_within.is_some() {
                 segment.reread(fabric)
             } else {
@@ -411,51 +479,10 @@ impl ReceiveStaging {
                     Err(refusal)
                 }
             };
-            let failure = if ledger.close().is_quiescent() {
-                outcome.err().map(Failure::Store)
-            } else {
-                Some(Failure::Containment)
-            };
-            if let Some(failure) = failure {
-                for remaining in segments {
-                    settle_abandoned_segment(remaining);
-                }
-                for remaining in state.blobs.drain(..) {
-                    settle_abandoned_blob(remaining);
-                }
-                let refusal = failure.refusal();
-                state.failed = Some(failure);
-                state.received_packs.clear();
-                return Err(refusal);
-            }
+            return Some((ledger, outcome.map(drop)));
         }
-        let mut blobs = std::mem::take(&mut state.blobs).into_iter();
-        while let Some((ledger, blob)) = blobs.next() {
-            let outcome = fabric.publish_synced_blob(blob, live);
-            let failure = if ledger.close().is_quiescent() {
-                outcome.err().map(Failure::Store)
-            } else {
-                Some(Failure::Containment)
-            };
-            if let Some(failure) = failure {
-                for remaining in blobs {
-                    settle_abandoned_blob(remaining);
-                }
-                let refusal = failure.refusal();
-                state.failed = Some(failure);
-                state.received_packs.clear();
-                return Err(refusal);
-            }
-        }
-        state.published = true;
-        for pending in std::mem::take(&mut state.received_packs) {
-            // Only now has every raw entry passed final immutable placement's
-            // collision check. The optional disk record grants no authority.
-            pending.commit_with_deadline(live).map_err(|_| {
-                NodeRefusal::Fabric(Box::new(StoreRefusal::RuntimeCheckpointRejected))
-            })?;
-        }
-        Ok(())
+        let (ledger, blob) = rest.blobs.next()?;
+        Some((ledger, fabric.publish_synced_blob(blob, live).map(drop)))
     }
 }
 
@@ -470,6 +497,9 @@ impl Drop for ReceiveStaging {
         }
         for staged in state.blobs.drain(..) {
             settle_abandoned_blob(staged);
+        }
+        if let Some(rest) = state.unpublished.take() {
+            rest.abandon();
         }
     }
 }
