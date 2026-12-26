@@ -2,7 +2,7 @@
 //! FG-090 compatibility-ledger generator unit tests and planted negative controls.
 //!
 //! Covers every acceptance requirement from `frankengit-fg090-compat-ledger-u9y9`:
-//! - exact 57-row 1-to-1 parity between `docs/GIT_COMPATIBILITY_MATRIX.md` and
+//! - exact 58-row 1-to-1 parity between `docs/GIT_COMPATIBILITY_MATRIX.md` and
 //!   `registries/compatibility_ledger.tsv`;
 //! - deterministic closed status lattice (`present`, `accepted_divergence`,
 //!   `partial`, `unsupported`, `missing`);
@@ -146,13 +146,13 @@ GCM-008\tforge_ecosystem\tPackage registry\tplanned\tforge\tnone\tsuite/packages
 }
 
 #[test]
-fn checked_in_57_row_matrix_matches_registry_and_existing_producer_files() {
+fn checked_in_58_row_matrix_matches_registry_and_existing_producer_files() {
     let root = workspace_root();
     let (matrix, _md, _tsv) = load_live_matrix();
     assert_eq!(
         matrix.len(),
-        57,
-        "docs/GIT_COMPATIBILITY_MATRIX.md declares 57 exact surface rows"
+        58,
+        "docs/GIT_COMPATIBILITY_MATRIX.md declares 58 exact surface rows"
     );
 
     for row in matrix.rows() {
@@ -193,7 +193,7 @@ fn checked_in_57_row_matrix_matches_registry_and_existing_producer_files() {
 }
 
 #[test]
-fn real_57_row_single_node_matrix_promotes_all_31_claimed_rows_without_mini_matrix_substitution() {
+fn real_58_row_single_node_matrix_promotes_all_31_claimed_rows_without_mini_matrix_substitution() {
     let (matrix, md, _tsv) = load_live_matrix();
     let ctx = base_context(&md, ReleaseProfile::SingleNode);
     let mut verdicts = Vec::new();
@@ -211,10 +211,10 @@ fn real_57_row_single_node_matrix_promotes_all_31_claimed_rows_without_mini_matr
         }
     }
     let ledger = CompatibilityLedger::generate(&matrix, &ctx, &verdicts, None)
-        .expect("generate 57-row ledger");
+        .expect("generate 58-row ledger");
     let bundle = ledger
         .emit_release_claims()
-        .expect("complete 57-row single-node verdicts must emit FG-055 release claims");
+        .expect("complete 58-row single-node verdicts must emit FG-055 release claims");
     assert_eq!(bundle.claim_records.len(), 31);
     assert_eq!(
         ledger.get("GCM-035").expect("GCM-035").status,

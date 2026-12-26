@@ -1,6 +1,6 @@
 //! Executable compatibility-ledger generator and FG-055 release-claim gate (`FG-090`).
 //!
-//! `docs/GIT_COMPATIBILITY_MATRIX.md` declares the 57 target compatibility
+//! `docs/GIT_COMPATIBILITY_MATRIX.md` declares the 58 target compatibility
 //! surfaces across Git semantics, ATP-Git, and Forge/ecosystem cohorts, and
 //! `registries/compatibility_ledger.tsv` pins each row to its stable `GCM-NNN`
 //! identifier, claiming release profiles, executable producer suites, Tier A

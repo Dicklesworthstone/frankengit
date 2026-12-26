@@ -803,7 +803,9 @@ fn uxo2_exceeding_65536_decision_batches_refuses_legacy_walk_and_selects_in_o1_u
         let refs = CanonicalRefState::new(seed.snapshot().refs.clone());
         let (store, milestones) = build_synthetic_chain(&node, &seed, 65_537);
         let basis_over_cliff = &milestones[&65_537];
-        let request = node.request_context();
+        // The limit of a command, as `fg` uses it: a debug build needs more than
+        // the 15 s of a single database request to walk this history.
+        let request = node.command_request_context(None);
         let err = match node.runtime().block_on(crate::closure_selection::select_in(
             &store,
             request.authority(),
