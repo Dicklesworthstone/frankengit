@@ -14,6 +14,8 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd SIM-REN-001 'FG_BIN names a prebuilt fg executable' test -x "$FG_BIN"
 WORK="$(fge_tempdir merge-similarity-renames)"
+# The helper writes this commit into every step of its log.
+export FGE_GIT_SHA="${FGE_REVISION:-unknown}"
 fge_phase action
 fge_capture sim-renames python3 "$E2E_ROOT/helpers/merge_similarity_renames.py" --fg "$FG_BIN" --work-dir "$WORK" || true
 RC=$FGE_LAST_EXIT
