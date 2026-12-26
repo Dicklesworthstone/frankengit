@@ -772,8 +772,32 @@ async function main() {
       elapsed_ms: metricsResp.elapsedMs,
     });
 
+    // 11. The identity store becomes unreadable while the server runs. A private repository must still
+    //     answer like an absent one: otherwise every outage shows which names exist.
+    fs.renameSync(idRoot, `${idRoot}.away`);
+    let outageMatches = 0;
+    for (const actor of [
+      { role: "anonymous", bearer: null },
+      { role: "stranger", bearer: pats.dave },
+      { role: "badly formatted token", bearer: "not-a-token" },
+    ]) {
+      for (const s of surfaces) {
+        const ask = (route) => rawHttp({ port: srvPort, method: s.method, target: `${route}${s.suffix}`, bearer: actor.bearer, contentType: s.contentType, body: s.body });
+        const priv = await ask(PRIV_ROUTE);
+        const abs = await ask(ABSENT_ROUTE);
+        if (actor.bearer === null) assert.equal(priv.status, 503, `${s.name} during the outage`);
+        assert.ok(priv.raw.equals(abs.raw), `outage shows that the private repository exists: ${actor.role} ${s.name}, ${priv.status} against ${abs.status}`);
+        outageMatches++;
+      }
+    }
+    fs.renameSync(`${idRoot}.away`, idRoot);
+    const ownerAfterOutage = await rawHttp({ port: srvPort, method: "GET", target: `${PRIV_ROUTE}/api/v1/visibility`, bearer: pats.alice });
+    assert.equal(ownerAfterOutage.status, 200, ownerAfterOutage.bodyText);
+
     const summary = {
       sha: GIT_SHA,
+      outage_private_absent_matches: outageMatches,
+      owner_status_after_outage: ownerAfterOutage.status,
       exact_private_absent_matches: exactMatches,
       probes_logged: probeRows.length,
       public_list_before_count: listBeforeJson.repositories.length,
@@ -838,6 +862,7 @@ fge_assert_cmd PRS-013 "measured summary confirms exact private==absent matches,
 const fs = require("node:fs");
 const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 if (!(s.exact_private_absent_matches >= 87)) process.exit(1);
+if (!(s.outage_private_absent_matches >= 87 && s.owner_status_after_outage === 200)) process.exit(1);
 if (!(s.public_list_before_count === 1 && s.public_list_after_count === 0)) process.exit(1);
 if (!(s.visibility_before === "public" && s.visibility_after === "private")) process.exit(1);
 if (!(s.bob_git_revoked_exit !== 0 && s.carol_git_active_exit === 0 && s.pub_now_priv_git_exit !== 0)) process.exit(1);

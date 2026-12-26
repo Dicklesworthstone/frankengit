@@ -2679,9 +2679,23 @@ fn serve_connection_with_ingress(
             }
         }
         malformed_token = Some(credentials::has_malformed_token(envelope.authorization()));
-        let base_profile = match routes {
-            Some(routes) => routes.select(envelope.target).ok_or(Status::Unauthorized)?,
-            None => ingress,
+        // A repository that is not in the catalog passes the same identity checks
+        // as a private one and is refused after them. Refusing it here would show
+        // which names exist whenever the identity store cannot be read
+        // (`frankengit-epic-zy8q.28`).
+        let stand_in;
+        let (base_profile, absent) = match routes {
+            Some(routes) => {
+                if let Some(profile) = routes.select(envelope.target) {
+                    (profile, false)
+                } else {
+                    stand_in = routes
+                        .stand_in_for_absent(envelope.target)
+                        .ok_or(Status::Unauthorized)?;
+                    (&stand_in, true)
+                }
+            }
+            None => (ingress, false),
         };
         error_context = Some(issues::HttpErrorContext::from_profile(base_profile));
         let profile = base_profile;
@@ -2731,6 +2745,9 @@ fn serve_connection_with_ingress(
             )?;
             (None, is_private)
         };
+        if absent {
+            return Err(Status::Unauthorized);
+        }
         let profile = access_profile.as_ref().unwrap_or(profile);
         let Some(bytes) = stock_receive::adapt(bytes, profile, &mut version, &mut writer)? else {
             return Ok(());

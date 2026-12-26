@@ -512,6 +512,15 @@ impl HttpRepositoryRoute {
     }
 }
 
+/// Identity store and capacity settings that decide which routes share a pool.
+type IdentityPoolKey = (
+    crate::IdentityAuthorityConfig,
+    Option<crate::CapacityQuotaConfig>,
+);
+
+/// Repository ID of [`Profiles::stand_in_for_absent`]; no repository has it.
+const NO_REPOSITORY: RepositoryId = RepositoryId::from_bytes([0xff; 16]);
+
 /// Single-repository callers retain their existing route and response contract.
 /// Catalog callers select one exact profile from the bounded request target.
 pub(super) enum Profiles {
@@ -623,6 +632,10 @@ impl Profiles {
         let idle_hint = residency.map(|policy| policy.route_idle_timeout);
         let mut ingress = routes[0].profile.http;
         let mut selected = BTreeMap::new();
+        // One pool for each identity store, however many routes use it. With a
+        // pool for each route, a store that fails would answer some routes from
+        // an open node and refuse others, which tells the routes apart.
+        let mut identity_pools: Vec<(IdentityPoolKey, Arc<NodeLanes>)> = Vec::new();
         for route in routes {
             let mut profile = route.profile;
             ingress.max_body_bytes = ingress.max_body_bytes.max(profile.http.max_body_bytes);
@@ -652,17 +665,26 @@ impl Profiles {
             }
             profile.nodes = lanes;
             profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
+                let key = (
+                    identity_cfg.clone(),
+                    profile.config.capacity_quota().cloned(),
+                );
+                if let Some((_, lanes)) = identity_pools.iter().find(|(known, _)| *known == key) {
+                    return Arc::clone(lanes);
+                }
                 let mut id_cfg = identity_cfg.to_node_config();
                 if let Some(cap) = profile.config.capacity_quota() {
                     id_cfg = id_cfg.with_capacity_quota(cap.clone());
                 }
-                Arc::new(NodeLanes::with_limiter(
+                let lanes = Arc::new(NodeLanes::with_limiter(
                     id_cfg,
-                    idle_capacity,
+                    max_in_flight.max(1),
                     Arc::clone(&open_limiter),
                     idle_hint,
                     "routed Smart HTTP Identity",
-                ))
+                ));
+                identity_pools.push((key, Arc::clone(&lanes)));
+                lanes
             });
             selected.insert(route.path, profile);
         }
@@ -738,12 +760,9 @@ impl Profiles {
             });
             let excess = resident_idle.len() - idle_budget;
             for (_, _, _, _, profile) in resident_idle.into_iter().take(excess) {
+                // The identity pool stays: the routes that remain use it too.
+                // Its own idle timeout above still closes it.
                 if let Some(batch) = profile.nodes.begin_evict_idle_older_than(Duration::ZERO) {
-                    batches.push(batch);
-                }
-                if let Some(id_lanes) = &profile.identity_nodes
-                    && let Some(batch) = id_lanes.begin_evict_idle_older_than(Duration::ZERO)
-                {
                     batches.push(batch);
                 }
             }
@@ -992,6 +1011,31 @@ impl Profiles {
                 Some(profile)
             }
         }
+    }
+
+    /// A stand-in for a well-formed repository path that is not in the catalog.
+    ///
+    /// It reads the catalog's identity store like a configured route, so while
+    /// that store cannot be read an absent repository gives the same answer as a
+    /// private one. The caller must refuse it as unauthorized after those checks.
+    /// `None` without an identity store, or if the path cannot name a repository.
+    pub(super) fn stand_in_for_absent(&self, target: &str) -> Option<Profile> {
+        let Self::Routed {
+            routes, ingress, ..
+        } = self
+        else {
+            return None;
+        };
+        let path = repository_path(target)?;
+        let mut profile = routes
+            .values()
+            .find(|profile| profile.config.identity_authority().is_some())?
+            .clone();
+        profile.config.repository_id = NO_REPOSITORY;
+        profile.route = path.as_bytes().to_vec();
+        profile.credentials = super::credentials::CredentialSource::CanonicalOnly;
+        profile.http = *ingress;
+        Some(profile)
     }
 
     pub(super) fn close(&self) -> Result<(), NodeRefusal> {

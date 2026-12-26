@@ -1874,6 +1874,55 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         assert_no_private_canary(&metrics_resp, "metrics listener");
     }
 
+    // While the identity store cannot be read, a private repository still gives
+    // the same answer as an absent one, so a failure does not show which names
+    // exist. Afterwards the owner is served again.
+    let owner_reads = || {
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/visibility"),
+            Some(&pat_alice),
+            None,
+            "",
+            None,
+        )
+    };
+    assert_eq!(owner_reads().status, 200, "before the outage");
+    let id_away = dir.path().join("identity.away");
+    std::fs::rename(&id_root, &id_away).unwrap();
+    for (actor_name, token) in [
+        ("anonymous", None),
+        ("stranger_dave_pat", Some(pat_dave.as_str())),
+        ("stranger_dave_session", Some(ses_dave.as_str())),
+        ("badly formatted token", Some("not-a-token")),
+    ] {
+        for &(method, suffix, ct, body) in &surfaces {
+            let [private, absent] = [PRIVATE_ROUTE, ABSENT_ROUTE].map(|route| {
+                http_raw(
+                    addr,
+                    method,
+                    &format!("{route}{suffix}"),
+                    token,
+                    ct,
+                    "",
+                    body,
+                )
+            });
+            assert_eq!(
+                String::from_utf8_lossy(&private.raw),
+                String::from_utf8_lossy(&absent.raw),
+                "{actor_name} {method} {suffix}: an unreadable identity store shows that the private repository exists"
+            );
+            if token.is_none() {
+                assert_eq!(private.status, 503, "{method} {suffix}");
+            }
+        }
+    }
+    std::fs::rename(&id_away, &id_root).unwrap();
+    let owner_again = owner_reads();
+    assert_eq!(owner_again.status, 200, "{}", owner_again.body);
+
     assert_public_catalog_tracks_owner_lifecycle(&id_node, addr);
 
     // Cleanly stop server.
