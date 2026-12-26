@@ -70,16 +70,17 @@ The 2026-12-21 owner ruling on `frankengit-release-gate-unsupported-cells-olg41`
 
 `account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `pack`, `policy`, `projection`, `recovery`, `release`, `repair`, `runner`, `security`, `smokes`, `tier-a`, `transport`, `treefs`, `wire`, `workflow`.
 
-The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 83 required campaigns covering 45 kept owners and records 194 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
+The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 83 required campaigns covering 45 kept owners and records 197 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
 
 The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) and [RaptorQ failure-domain hardening campaign](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh) run under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
 
-### Unclaimed Areas (40) and Reasons
+### Unclaimed Areas (41) and Reasons
 
 | Area(s) | Reason Not Claimed by `single-node` |
 | --- | --- |
 | `git-lfs` | Excluded by owner ruling (`frankengit-fg053-lfs-i3h` non-claim). |
 | `compaction` | The separate protocol suite is optional. The required persisted-node campaign lives in `repair`. |
+| `durability` | Power-cut crash-state simulation campaigns (`power_cut_states.sh`) run as dedicated optional durability suites outside FG-091's 45-owner set. |
 | `raptorq` | The separate microsegment and drill suites are optional. The required failure-domain hardening campaign lives in `repair`. |
 | `ecosystem` | The joint campaign covers clustered authority, cross-repository deduplication, the TypeScript client and autonomous merge, all outside the single-node profile. |
 | `federation`, `hosted` | Multi-node federation and hosted control-plane topologies are outside the single-node profile. |
