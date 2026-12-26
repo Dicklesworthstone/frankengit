@@ -1553,3 +1553,79 @@ fn ac4_planted_secrets_never_appear_in_any_output() {
         }
     }
 }
+
+#[test]
+fn ac5_idempotency_key_reuse_preserves_normative_rejection_code_and_human_explanation() {
+    let scratch = Scratch::new("ac5-idem");
+    let storage = scratch.0.join("repo");
+    let storage_str = storage.to_str().unwrap();
+    assert_eq!(
+        run_fg(&["init", storage_str, TENANT, REPO]).status.code(),
+        Some(0)
+    );
+
+    // First issue open binds idempotency key `reuse-key-1`.
+    let first = run_fg(&[
+        "issue",
+        "open",
+        storage_str,
+        TENANT,
+        REPO,
+        "1",
+        "--trusted-local",
+        "--principal",
+        ADMIN,
+        "--idempotency-key",
+        "reuse-key-1",
+        "--expected-version",
+        "0",
+        "--title",
+        "first title",
+        "--body",
+        "first body",
+    ]);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "initial issue open failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Reusing the same idempotency key for a different canonical request must
+    // preserve the normative contract code `IdempotencyKeyReuse` alongside the
+    // human-readable explanation so scripts and operators can distinguish it
+    // from retryable refusals.
+    let reused = run_fg(&[
+        "issue",
+        "open",
+        storage_str,
+        TENANT,
+        REPO,
+        "2",
+        "--trusted-local",
+        "--principal",
+        ADMIN,
+        "--idempotency-key",
+        "reuse-key-1",
+        "--expected-version",
+        "0",
+        "--title",
+        "different title",
+        "--body",
+        "different body",
+    ]);
+    assert_eq!(reused.status.code(), Some(2));
+    assert!(
+        reused.stdout.is_empty(),
+        "pre-seal key reuse must not emit a terminal publication receipt"
+    );
+    let stderr = String::from_utf8_lossy(&reused.stderr);
+    assert!(
+        stderr.contains("IdempotencyKeyReuse"),
+        "missing normative RequestRejectionCode IdempotencyKeyReuse: {stderr}"
+    );
+    assert!(
+        stderr.contains("idempotency key already bound to a different canonical request"),
+        "missing human explanation alongside IdempotencyKeyReuse: {stderr}"
+    );
+}

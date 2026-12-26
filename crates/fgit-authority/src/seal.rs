@@ -85,9 +85,11 @@ impl RequestRejection {
 
 impl core::fmt::Display for RequestRejection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let code = self.code().as_str();
         match self {
-            Self::IdempotencyKeyReuse { .. } => f.write_str(
-                "idempotency key already bound to a different canonical request; \
+            Self::IdempotencyKeyReuse { .. } => write!(
+                f,
+                "{code}: idempotency key already bound to a different canonical request; \
                  the two attempts must not alias",
             ),
         }

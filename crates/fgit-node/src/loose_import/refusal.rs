@@ -365,7 +365,7 @@ impl Display for LooseGitImportRefusal {
                     ..
                 } => write!(
                     formatter,
-                    "object format mismatch at {}: source repository uses SHA-1 (40-character object IDs), but this FrankenGit store uses SHA-256 (64-character object IDs); initialize a sha1 store with 'fg init <storage> <tenant> <repo> sha1' or import from a SHA-256 Git repository",
+                    "object format mismatch at {}: source repository uses SHA-1 (40-character object IDs), but this FrankenGit store uses SHA-256 (64-character object IDs); run 'fg init <storage> <tenant> <repo> sha1' to create a SHA-1 store, or import from a SHA-256 Git repository",
                     path.display()
                 ),
                 TypeRefusal::LengthOutOfRange {
@@ -374,7 +374,7 @@ impl Display for LooseGitImportRefusal {
                     ..
                 } => write!(
                     formatter,
-                    "object format mismatch at {}: source repository uses SHA-256 (64-character object IDs), but this FrankenGit store uses SHA-1 (40-character object IDs); initialize a sha256 store with 'fg init <storage> <tenant> <repo> sha256' or import from a SHA-1 Git repository",
+                    "object format mismatch at {}: source repository uses SHA-256 (64-character object IDs), but this FrankenGit store uses SHA-1 (40-character object IDs); run 'fg init <storage> <tenant> <repo> sha256' to create a SHA-256 store, or import from a SHA-1 Git repository",
                     path.display()
                 ),
                 _ => write!(

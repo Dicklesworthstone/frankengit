@@ -164,7 +164,7 @@ struct Options {
     lfs: Option<LfsExport>,
 }
 fn parse(args: &[String]) -> Result<Options, String> {
-    if !(6..=30).contains(&args.len())
+    if !(5..=30).contains(&args.len())
         || args[0] != "export"
         || args.iter().any(|arg| arg.len() > 8192)
         || args.iter().map(String::len).sum::<usize>() > 32768

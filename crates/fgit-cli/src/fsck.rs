@@ -419,8 +419,26 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     let options = parse(args)?;
-    let mut node = OneNode::open_existing(node_config(&options)?)
-        .map_err(|error| format!("cannot open fsck node: {error}"))?;
+    let mut node = OneNode::open_existing(node_config(&options)?).map_err(|error| match error {
+        fgit_node::NodeRefusal::AuthorityHeadAbsent => {
+            if !options.storage.exists() {
+                format!(
+                    "cannot open fsck node: storage directory {} does not exist; check the path or run 'fg init {} {} {}' first",
+                    options.storage.display(),
+                    options.storage.display(),
+                    options.tenant,
+                    options.repository
+                )
+            } else {
+                format!(
+                    "cannot open fsck node: no initialized repository {} was found in store {}; check the tenant and repository IDs or run 'fg init' if this is a new store",
+                    options.repository,
+                    options.storage.display()
+                )
+            }
+        }
+        other => format!("cannot open fsck node: {other}"),
+    })?;
     let result = node
         .bring_into_service_at_current_head()
         .map(|_| ())

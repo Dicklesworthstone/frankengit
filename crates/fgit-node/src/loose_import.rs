@@ -202,13 +202,19 @@ impl OneNode {
         max_refs: usize,
         staging: &ReceiveStaging,
     ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
-        self.stage_import_profile_in(
+        let staged = self.stage_import_profile_in(
             request,
             source,
             max_refs,
             graph::MAX_REACHABLE_OBJECT_BYTES,
             Some(staging),
-        )
+        )?;
+        if staged.refs().refs().is_empty() {
+            return Err(LooseGitImportRefusal::NoSourceRefs(Box::new(
+                source.to_path_buf(),
+            )));
+        }
+        Ok(staged)
     }
 
     fn stage_loose_git_import_with_control(

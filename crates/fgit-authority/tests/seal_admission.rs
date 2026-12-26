@@ -108,6 +108,17 @@ fn a_key_reused_with_a_different_request_is_rejected_before_any_seal() {
         RequestRejectionCode::IdempotencyKeyReuse,
         "the rejection uses the pre-seal vocabulary, not a terminal refusal code"
     );
+    let rendered = rejection.to_string();
+    assert!(
+        rendered.starts_with("IdempotencyKeyReuse: "),
+        "Display must preserve the normative RequestRejectionCode prefix: {rendered}"
+    );
+    assert!(
+        rendered.contains("idempotency key already bound to a different canonical request"),
+        "Display must retain the human explanation alongside the contract code: {rendered}"
+    );
+    let wrapped = SealFailure::Rejected(rejection).to_string();
+    assert_eq!(wrapped, rendered);
 }
 
 #[test]
