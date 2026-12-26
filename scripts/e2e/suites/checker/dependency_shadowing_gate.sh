@@ -11,7 +11,8 @@ DWP_REPO=$(cd "$DWP_DIR/../../../.." && pwd)
 . "${FGE_LIB:-$DWP_REPO/scripts/e2e/lib.sh}"
 
 fge_init checker-dependency-shadowing-gate
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.83
 fge_context checker fgit-registry-check
@@ -21,33 +22,8 @@ fge_context non_claim 'Verifies the built fgit-registry-check binary against iso
 fge_phase setup
 DWP_WORK=$(fge_tempdir checker-dependency-shadowing-gate)
 
-dwp_resolve_checker() {
-  local target_dir="${CARGO_TARGET_DIR}"
-  local fg_dir=""
-  if [[ -n "${FG_BIN:-}" ]]; then
-    fg_dir=$(dirname "$FG_BIN")
-  fi
-  local candidate
-  for candidate in \
-    "${FGIT_REGISTRY_CHECK_BIN:-}" \
-    "${fg_dir:+$fg_dir/fgit-registry-check}" \
-    "$target_dir/x86_64-unknown-linux-gnu/release/fgit-registry-check" \
-    "$target_dir/x86_64-unknown-linux-gnu/debug/fgit-registry-check" \
-    "$target_dir/release/fgit-registry-check" \
-    "$target_dir/debug/fgit-registry-check"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
-      printf '%s' "$candidate"
-      return 0
-    fi
-  done
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$DWP_WORK/target}"
-  cargo build --quiet --locked \
-    --manifest-path "$DWP_REPO/tools/registry-check/Cargo.toml" \
-    --bin fgit-registry-check
-  printf '%s' "$CARGO_TARGET_DIR/debug/fgit-registry-check"
-}
-
-DWP_CHECKER=$(dwp_resolve_checker)
+fge_cargo_bin registry-check fgit-registry-check fgit-registry-check FGIT_REGISTRY_CHECK_BIN || true
+DWP_CHECKER=$FGE_CARGO_BIN
 fge_assert_cmd CHK-POL-001 'fgit-registry-check binary is executable' test -x "$DWP_CHECKER"
 fge_context checker_sha256 "$(fge_digest_file "$DWP_CHECKER")"
 

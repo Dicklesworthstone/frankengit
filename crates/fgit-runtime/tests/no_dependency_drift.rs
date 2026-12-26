@@ -7,13 +7,13 @@
 //! compiles, the tests still pass, and the identity quietly lies.
 
 use std::fs;
-use std::path::Path;
 
 use fgit_runtime::boot::{ASUPERSYNC_FEATURES, ASUPERSYNC_VERSION, RuntimeProfile};
 
+/// Every test starts in the folder of its crate. The path that the source had
+/// when it was compiled can belong to another computer.
 fn manifest() -> String {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("the crate manifest is readable")
+    fs::read_to_string("Cargo.toml").expect("the crate manifest is readable")
 }
 
 /// The `asupersync = { ... }` dependency line.
@@ -73,23 +73,24 @@ fn reported_feature_set_matches_the_declared_features() {
 ///
 /// Read from the lockfile's resolved graph rather than from any manifest,
 /// because the declaration is not what gets linked.
-fn resolved_asupersync_features() -> Option<Vec<String>> {
+fn resolved_asupersync_features() -> Vec<String> {
     // `cargo metadata` is not available to a test without spawning cargo, which
     // a unit test must not do. What *is* available cheaply and offline is the
     // lockfile: if `asupersync-macros` resolved, then the `proc-macros` feature
     // is on, because that is the only thing that pulls it.
-    let lock = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()?
-            .parent()?
-            .join("Cargo.lock"),
-    )
-    .ok()?;
+    //
+    // This crate is built only inside its workspace. Without the lockfile there
+    // is nothing to compare, and that must not look like agreement.
+    let lock = fs::read_to_string("../../Cargo.lock").expect("the workspace lockfile is readable");
+    assert!(
+        lock.contains("name = \"asupersync\""),
+        "the lockfile does not list asupersync"
+    );
     let mut features = Vec::new();
     if lock.contains("name = \"asupersync-macros\"") {
         features.push("proc-macros".to_owned());
     }
-    Some(features)
+    features
 }
 
 #[test]
@@ -102,13 +103,7 @@ fn reported_feature_set_matches_the_resolved_graph() {
     // then every replay record this node writes names a feature set that was
     // not the one linked. An identity that quietly disagrees with the build is
     // worse than no identity, because it is trusted.
-    let Some(resolved) = resolved_asupersync_features() else {
-        // No lockfile reachable (crate built outside the workspace); the
-        // declaration check above is the only one available, and it already ran.
-        return;
-    };
-
-    for feature in &resolved {
+    for feature in &resolved_asupersync_features() {
         assert!(
             ASUPERSYNC_FEATURES.contains(&feature.as_str()),
             "the resolved graph enables asupersync feature `{feature}`, but \

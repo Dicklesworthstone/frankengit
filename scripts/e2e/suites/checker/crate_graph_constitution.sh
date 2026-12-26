@@ -31,6 +31,12 @@ if [[ -z "$CG_CHECKER" ]]; then
   CG_CHECKER="$(tail -n 1 "$FGE_LAST_STDOUT_FILE" | tr -d '\r\n')"
 fi
 
+# The checker admits only the runtime version in use, so the fixtures take it
+# from this repository.
+CG_RUNTIME=$(grep -A1 -Fx 'name = "asupersync"' "$CG_REPO/Cargo.lock" | sed -n 's/^version = "\([0-9.]*\)"$/\1/p')
+fge_assert_ne FG-001C-SETUP-002 '' "$CG_RUNTIME" 'Cargo.lock names one version of Asupersync'
+fge_context asupersync_version "$CG_RUNTIME"
+
 cg_fixture() {
   local name=$1
   local root="$CG_WORK/$name"
@@ -66,7 +72,7 @@ cg_fixture() {
   printf '%s\n' \
     '[package]' \
     'name = "asupersync"' \
-    'version = "0.4.9"' \
+    "version = \"$CG_RUNTIME\"" \
     'edition.workspace = true' \
     'publish = false' \
     '' \
@@ -77,7 +83,7 @@ cg_fixture() {
     '' \
     '[[package]]' \
     'name = "asupersync"' \
-    'version = "0.4.9"' \
+    "version = \"$CG_RUNTIME\"" \
     '' \
     '[[package]]' \
     'name = "fgit-probe"' \

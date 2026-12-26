@@ -73,7 +73,8 @@ fge_assert_not_contains FG-006B-E2E-003 "$campaign_output" '0 passed' \
 # records that the anti-vacuity guard ran, not just that some tests passed.
 fge_assert_contains FG-006B-E2E-004 "$campaign_output" 'the_happy_path_control_still_works' \
   'the vocabulary-drift control is present in the run, so the refusal assertions are not vacuous'
-fge_assert_contains FG-006B-E2E-005 "$campaign_output" 'admission_exercises_the_aba_drill' \
+fge_assert_contains FG-006B-E2E-005 "$campaign_output" \
+  'admission_exercises_the_aba_drill_and_leaves_its_evidence' \
   'the ABA drill is observed in the provider store rather than inferred from a probe return value'
 
 # ---------------------------------------------------------------------------

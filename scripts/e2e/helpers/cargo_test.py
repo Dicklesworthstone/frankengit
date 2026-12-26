@@ -6,6 +6,9 @@ the corpus under test. Keep compiler diagnostics separate from test output.
 
 FGE_TEST_PROGRAMS names a folder of suite_test_programs.py. A target found there
 is not built again, after the source, the compiler and the program were checked.
+
+With --bin the target is an ordinary program. It is built or found in the same
+way and not started: the suite gets its path and runs it with its own files.
 """
 
 import argparse
@@ -42,11 +45,13 @@ def selection(args, metadata):
             if kind == "custom-build":
                 continue
             host.require(kind in ("lib", "test", "bin"), "unsupported --all-targets member")
-        elif not ((kind == "lib" and args.lib) or (kind == "test" and name in args.test)):
+        elif not ((kind == "lib" and args.lib) or (kind == "test" and name in args.test)
+                  or (kind == "bin" and name == args.bin)):
             continue
         wanted.append((kind, name))
     if not args.all_targets:
-        host.require(len(wanted) == len(args.test) + int(args.lib), "missing or duplicate test target")
+        host.require(len(wanted) == len(args.test) + int(args.lib) + int(args.bin is not None),
+                     "missing or duplicate target")
     host.require(wanted, "no selected test targets")
     return Path(package["manifest_path"]).parent, wanted
 
@@ -171,7 +176,8 @@ def capture_build(command, dest, env):
             time.sleep(min(remaining, 0.25))
 
 
-def build(args, dest, scratch):
+def find_or_plan(args, dest, scratch):
+    """The prepared programs for a request, or what Cargo needs to build them."""
     target = host.absolute_path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     host.require(target != (host.ROOT / "target").resolve(), "expected a private target")
     host.require(os.environ.get("RCH_CARGO_WRAPPER_BYPASS", "").lower() in ("", "0", "false", "no", "off"),
@@ -185,10 +191,47 @@ def build(args, dest, scratch):
     host.require(host.absolute_path(metadata["target_directory"]).resolve() == target,
                  "Cargo changed the private target directory")
     directory, wanted = selection(args, metadata)
+    # An ordinary program has no tests of its own that would read its source tree.
     ready = prepared.find(os.environ.get("FGE_TEST_PROGRAMS"), host.ROOT, args.package, wanted, compiler,
-                          args.named_tests)
+                          args.named_tests or args.bin is not None)
     if ready:
         (dest / "build.stdout").write_text("".join(f"prepared {path}\n" for path in ready))
+    return ready, directory, wanted, target, native, metadata
+
+
+def build_program(args, dest, scratch):
+    """The path on this computer of one ordinary program of this source."""
+    ready, _, _, target, native, _ = find_or_plan(args, dest, scratch)
+    if ready:
+        return ready[0], "prepared"
+    env = os.environ.copy()
+    env.pop("RCH_CARGO_JSON_STDOUT", None)
+    start = capture_build(["cargo", "build", "--locked", "--target", native,
+                           "--message-format=json,json-render-diagnostics", "-p", args.package, "--bin", args.bin],
+                          dest, env)
+    records = read_receipt([dest / "build.stdout", dest / "build.stderr"])
+    finished = [row for row in records if row["reason"] == "build-finished"]
+    host.require(len(finished) == 1 and finished[0].get("success") is True,
+                 "Cargo did not report one successful completed build")
+    rows = [row for row in records if row["reason"] == "compiler-artifact"
+            and row["target"]["kind"] == ["bin"] and row["target"]["name"] == args.bin]
+    host.require(len(rows) == 1 and rows[0]["profile"]["test"] is False, "expected one program receipt")
+    program = target / native / "debug" / args.bin
+    reported = host.absolute_path(rows[0]["executable"])
+    host.require(reported.parts[-3:] == program.parts[-3:], "Cargo reported another program")
+    host.require(program.is_file() and not program.is_symlink() and os.access(program, os.X_OK),
+                 "the program did not arrive in the private target")
+    # Here Cargo leaves a program alone that is up to date, and says so. On a
+    # build machine that says nothing about the file in this target.
+    local = reported == program
+    host.require(program.stat().st_mtime_ns >= start or (local and rows[0].get("fresh") is True),
+                 "stale program, use a fresh private target")
+    return program, "local" if local else "remote"
+
+
+def build(args, dest, scratch):
+    ready, directory, wanted, target, native, metadata = find_or_plan(args, dest, scratch)
+    if ready:
         return directory, ready, "prepared"
     command = ["cargo", "test", "--locked", "--no-run", "--target", native,
                "--message-format=json,json-render-diagnostics", "-p", args.package]
@@ -337,6 +380,7 @@ def main(argv):
     parser.add_argument("-p", "--package", required=True)
     parser.add_argument("--test", action="append", default=[])
     parser.add_argument("--lib", action="store_true")
+    parser.add_argument("--bin")
     parser.add_argument("--all-targets", action="store_true")
     parser.add_argument("--locked", action="store_true")
     parser.add_argument("filter", nargs="?")
@@ -344,6 +388,8 @@ def main(argv):
     args = parser.parse_args(argv[:cut])
     test_args = ([args.filter] if args.filter else []) + argv[cut + 1:]
     args.named_tests = bool(test_args) and not test_args[0].startswith("-")
+    if args.bin and (args.test or args.lib or args.all_targets or args.input or args.reuse or test_args):
+        parser.error("--bin takes no tests and no arguments for the program")
     dest = args.dest
     dest.mkdir(mode=0o700)
     for name in ("combined", "test.stdout", "test.stderr", "build.stdout", "build.stderr"):
@@ -353,6 +399,10 @@ def main(argv):
     try:
         with tempfile.TemporaryDirectory(prefix="fg-suite-") as tmp:
             scratch = Path(tmp)
+            if args.bin:
+                program, machine = build_program(args, dest, scratch)
+                print("ok", machine, digest(program), program)
+                return 0
             directory, programs, machine, pin = prepare(args, dest, scratch)
             if args.isolate_process_group:
                 # Only the host execution and its descendants inherit this

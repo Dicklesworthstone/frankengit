@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build the test programs of the required suites once, for all of them.
+"""Build the test programs of the required suites once, for all of them, and the
+tools that those suites run.
 
 The required suites build about 90 test programs in about 100 Cargo calls. On a busy
 build fleet every call waits in the queue, and a refused one fails its suite
@@ -70,11 +71,18 @@ TARGETS = {
     "fgit-resource": "obligation_kinds",
     "fgit-runner": "hostile_corpus reuse reuse_campaign settlement sparse_workspace workflow_conditions"
                    " workflow_coordinator workflow_execution",
+    "fgit-runtime": "--lib live_outcomes live_supervised_node no_dependency_drift no_test_only_cx"
+                    " runtime_lifecycle_evidence",
     "fgit-schema": "--lib workflow workflow_block_scalars workflow_conditions workflow_literal_scripts workflow_spans",
     "fgit-treefs": "crash_matrix export_budgets export_crash_driver export_differential"
                    " resource_ceiling_inventory submodule_nondelegation",
     "fgit-wire": "receivepack_adversarial receivepack_differential receivepack_limits_propagation"
                  " receivepack_push_differential shallow_partial_corpus submodule_gitlink uploadpack_differential",
+}
+# Ordinary programs that suites start with files of their own (`fge_cargo_bin`).
+PROGRAMS = {
+    "fgit-registry-check": "fgit-registry-check",
+    "fgit-schema": "fgit-schema-gen fgit-workflow",
 }
 
 
@@ -176,15 +184,20 @@ def build(root, out):
     before = sources(root)
     compiler = subprocess.run(["rustc", "-vV"], env=env, cwd=root, stdout=subprocess.PIPE, check=True).stdout.decode()
     programs, failed = [], []
-    for package, names in sorted(TARGETS.items()):
-        words = [word for name in names.split() for word in (["--lib"] if name == "--lib" else ["--test", name])]
+    wanted = [("test", package, names.split()) for package, names in sorted(TARGETS.items())]
+    wanted += [("build", package, names.split()) for package, names in sorted(PROGRAMS.items())]
+    for command, package, names in wanted:
+        tests = command == "test"
+        words = [word for name in names
+                 for word in (["--lib"] if name == "--lib" else ["--test" if tests else "--bin", name])]
         begun = time.monotonic()
-        done = subprocess.run(["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
-                               "-p", package, *words], env=env, cwd=root, stdout=subprocess.PIPE)
+        done = subprocess.run(["cargo", command, "--locked", *(["--no-run"] if tests else []),
+                               "--message-format=json-render-diagnostics", "-p", package, *words],
+                              env=env, cwd=root, stdout=subprocess.PIPE)
         built = 0
         for line in done.stdout.splitlines():
             row = json.loads(line) if line.startswith(b"{") else {}
-            if row.get("reason") != "compiler-artifact" or not row.get("executable") or not row["profile"]["test"]:
+            if row.get("reason") != "compiler-artifact" or not row.get("executable") or row["profile"]["test"] is not tests:
                 continue
             kind, name = row["target"]["kind"][0], row["target"]["name"]
             file = f"{package}-{kind}-{name}"
@@ -193,8 +206,8 @@ def build(root, out):
             programs.append(dict(package=package, kind=kind, name=name, file=file, sha256=digest(out / file),
                                  build_path=any(path in content for path in paths)))
             built += 1
-        print(f"{package}: exit {done.returncode}, {built} of {len(names.split())} programs, {time.monotonic() - begun:.0f} s", flush=True)
-        if done.returncode or built != len(names.split()):
+        print(f"{package}: exit {done.returncode}, {built} of {len(names)} programs, {time.monotonic() - begun:.0f} s", flush=True)
+        if done.returncode or built != len(names):
             failed.append(package)
     require(sources(root) == before, "a build changed its own source")
     require(not failed, f"not built: {failed}")

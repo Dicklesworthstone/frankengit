@@ -676,6 +676,117 @@ for tool in perl awk; do
   fge_assert_cmd "FG-000A-PORT-066-$tool" "suite rejects $tool" detect_forbidden_tool "$work/disallowed" suite
 done
 
+# ---------------------------------------------------------------------------
+# suites that can never pass
+#
+# A suite that expects a test nobody wrote stays red for ever. So does one that
+# lets Cargo start a program with files of its own, or names a manifest by its
+# full path, wherever Cargo builds on another machine. Neither looks like a
+# fault of the suite, and nobody noticed for months (frankengit-z6u7r,
+# frankengit-2vpmg).
+# ---------------------------------------------------------------------------
+
+# <name> <suite> for every test name that a suite expects in a test's output. A
+# name has at least four words. Shell variables have a character before them.
+expected_test_names() {
+  local suite name
+  for suite; do
+    while IFS= read -r name; do
+      printf '%s %s\n' "$name" "$suite"
+    done < <({ grep -A1 -E '^[[:space:]]*(fge_assert_(contains|match)|require_case)[[:space:]]' "$suite" || true; } |
+      { grep -oE '[A-Za-z0-9_$./{}=-]+' || true; } |
+      { grep -xE '[a-z0-9]+(_[a-z0-9]+){3,}' || true; } | LC_ALL=C sort -u)
+  done
+}
+
+# Fields of a program's output pass too, because its source names them.
+unknown_test_names() {
+  local name suite
+  local -A known=()
+  expected_test_names "$@" >"$work/names"
+  cut -d' ' -f1 "$work/names" | LC_ALL=C sort -u >"$work/names.words"
+  while IFS= read -r name; do
+    known[$name]=1
+  done < <(grep -rhowFf "$work/names.words" "$FGE_REPO_ROOT/crates" "$FGE_REPO_ROOT/tools" "$E2E_ROOT/helpers" \
+    --include='*.rs' --include='*.py' --include='*.mjs' || true)
+  while read -r name suite; do
+    [[ -n ${known[$name]:-} ]] || printf '%s:%s ' "${suite##*/suites/}" "$name"
+  done <"$work/names"
+}
+
+# The lines on which Cargo starts a program or gets the full path of a manifest.
+# `cargo metadata`, `tree` and `fmt` run here, so they may have one.
+remote_only_cargo() {
+  local line number=0 statement='' start='(^|[^[:alnum:]_./-])cargo[[:space:]]+([+-][^[:space:]]+[[:space:]]+)*'
+  local runs="$start(run|r)([[:space:]]|\$)"
+  local far="$start(build|b|test|t|check|c|clippy|bench|doc)[[:space:]](.*[[:space:]])?--manifest-path[=[:space:]]+[\"']?[/\$]"
+  while IFS= read -r line; do
+    number=$((number + 1))
+    [[ ! $line =~ ^[[:space:]]*# ]] || continue
+    statement+="${line%\\} "
+    [[ $line != *\\ ]] || continue
+    if [[ $statement =~ $runs || $statement =~ $far ]]; then printf '%s ' "$number"; fi
+    statement=''
+  done <"$1"
+}
+
+rust_suites=()
+for p in "${harness_scripts[@]}"; do
+  [[ $p == "$E2E_ROOT"/suites/* && $p != "$self" ]] || continue
+  if grep -vE '^[[:space:]]*#' "$p" | grep -E 'fge_cargo_test|cargo test' >/dev/null; then rust_suites+=("$p"); fi
+done
+unknown_names=$(unknown_test_names "${rust_suites[@]}")
+names_read=$(wc -l <"$work/names")
+fge_field test_names_read "$((names_read))"
+fge_assert_eq FG-000A-PORT-076 '' "$unknown_names" 'every test name that a suite expects occurs in the source'
+fge_assert_cmd FG-000A-PORT-077 'the name check read a real set of names' test "$names_read" -ge 100
+cat >"$work/names-planted" <<'PLANTEDEOF'
+fge_assert_contains A "$out" 'test expected_test_names_reads_this_one ... ok' 'a name nobody wrote'
+fge_assert_contains B "$out" \
+  'reported_feature_set_matches_the_resolved_graph' 'a real one, on the next line'
+require_case C another_name_that_nobody_wrote 'by way of a function'
+fge_assert_match D "$a_variable_of_four_words" '^ok$' 'no name'
+PLANTEDEOF
+planted="${work##*/suites/}/names-planted"
+fge_assert_eq FG-000A-PORT-078 \
+  "$planted:another_name_that_nobody_wrote $planted:expected_test_names_reads_this_one " \
+  "$(unknown_test_names "$work/names-planted")" \
+  'the name check finds the two planted names and spares the real one'
+
+remote_only=''
+required_read=0
+while IFS=$'\t' read -r _ _ _ p _ requirement _; do
+  [[ $requirement == required && $p == *.sh ]] || continue
+  required_read=$((required_read + 1))
+  source_file="$FGE_REPO_ROOT/$p"
+  [[ $source_file != "$self" ]] || source_file="$work/portability-source"
+  hits=$(remote_only_cargo "$source_file")
+  [[ -z $hits ]] || remote_only+="${p##*/suites/}:$hits"
+done < <(grep -v '^#' "$E2E_ROOT/manifests/single-node.tsv")
+fge_assert_eq FG-000A-PORT-079 '' "$remote_only" \
+  'no required suite needs Cargo to run on this computer (use fge_cargo_bin)'
+fge_assert_cmd FG-000A-PORT-080 'the Cargo check read the required suites' test "$required_read" -ge 80
+cat >"$work/cargo-planted" <<'PLANTEDEOF'
+cargo run -q -p tool -- "$file"
+result=$(cargo +nightly --quiet run --bin tool "$file")
+fge_capture build env cargo build --locked \
+  --manifest-path "$REPO/tools/tool/Cargo.toml"
+cargo test --manifest-path=/a/Cargo.toml
+PLANTEDEOF
+cat >"$work/cargo-allowed" <<'PLANTEDEOF'
+# cargo run "$file" is a remark
+cargo metadata --manifest-path "$REPO/Cargo.toml" --locked
+cargo fmt --manifest-path "$REPO/Cargo.toml" --all -- --check
+cargo build --locked --manifest-path tools/tool/Cargo.toml
+cargo test -p tool run
+"$FGE_CARGO_BIN" run "$file"
+fge_cargo_bin build tool cargo-run
+PLANTEDEOF
+fge_assert_eq FG-000A-PORT-081 '1 2 4 5 ' "$(remote_only_cargo "$work/cargo-planted")" \
+  'the Cargo check finds a started program and a full path, also in a substitution and across lines'
+fge_assert_eq FG-000A-PORT-082 '' "$(remote_only_cargo "$work/cargo-allowed")" \
+  'the Cargo check spares what runs here, relative paths and remarks'
+
 fge_assert_eq FG-000A-PORT-019 '' "$forbidden_tools" \
   'core stays shell-only and suites declare Python and avoid jq, Perl and awk'
 fge_assert_eq FG-000A-PORT-020 '' "$git_subprocess" \

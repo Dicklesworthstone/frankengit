@@ -15,7 +15,8 @@ CP_REPO=$(cd "$CP_DIR/../../../.." && pwd)
 readonly CP_TEST="$CP_REPO/crates/fgit-compaction/tests/compaction_protocol.rs"
 
 fge_init fg079-compaction-protocol
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg079-compaction-protocol-8v5g
 fge_context crate fgit-compaction
@@ -31,14 +32,10 @@ fge_assert_file FG-079-E2E-001 "$CP_TEST" 'the compaction protocol drill is pres
 fge_artifact "$CP_TEST" compaction-protocol-drill
 
 fge_phase action
-fge_capture compaction-protocol \
-  cargo test --locked -p fgit-compaction --test compaction_protocol || cp_exit=$?
-cp_exit=${cp_exit:-0}
+cp_exit=0
+fge_cargo_test compaction-protocol --locked -p fgit-compaction --test compaction_protocol || cp_exit=$?
 cp_output=''
-if [ -n "${FGE_LAST_STDOUT_FILE:-}" ] && [ -f "$FGE_LAST_STDOUT_FILE" ]; then
-  fge_artifact "$FGE_LAST_STDOUT_FILE" compaction-protocol-stdout
-  cp_output=$(<"$FGE_LAST_STDOUT_FILE")
-fi
+if [ -f "$FGE_TEST_LOG" ]; then cp_output=$(<"$FGE_TEST_LOG"); fi
 
 fge_phase assert
 fge_assert_exit FG-079-E2E-010 0 "$cp_exit" \
@@ -50,5 +47,5 @@ fge_assert_contains FG-079-E2E-012 "$cp_output" \
   'ordinary_decision_makes_complete_generation_visible_then_durable_retention_controls_deletion' \
   'visible and durable epochs stay distinct and deletion requires authenticated retention'
 fge_assert_contains FG-079-E2E-013 "$cp_output" \
-  'publication_without_rcr_evidence_link_stays_staged_even_when_batch_evidence_matches' \
+  'publication_without_rcr_evidence_link_stays_staged_even_when_batch_link_matches' \
   'an index-like evidence root without the ordinary RCR link cannot publish a generation'

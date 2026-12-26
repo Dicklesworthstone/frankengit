@@ -43,9 +43,13 @@ fge_context golden_digest "$(fge_digest_file "$WF_GRAPH")"
 
 fge_phase action
 
+fge_cargo_bin fgit-workflow fgit-schema fgit-workflow || true
+fge_assert_cmd FG-095A-E2E-009 'fgit-workflow of this source is executable' test -x "$FGE_CARGO_BIN"
+readonly WF_COMMAND=$FGE_CARGO_BIN
+
 # ------------------------------------------- the command reproduces the golden
 fge_run 'fgit-workflow check' \
-  cargo run -q -p fgit-schema --bin fgit-workflow -- check "$WF_SOURCE" "$WF_GRAPH" || true
+  "$WF_COMMAND" check "$WF_SOURCE" "$WF_GRAPH" || true
 fge_assert_exit FG-095A-E2E-010 0 "$FGE_LAST_EXIT" \
   'the committed graph is what the command produces'
 
@@ -54,11 +58,11 @@ fge_phase assert
 # Determinism through the command: two invocations must agree byte for byte.
 WF_WORK=$(fge_tempdir workflow-lower)
 fge_run 'lower once' \
-  cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_SOURCE" || true
+  "$WF_COMMAND" lower "$WF_SOURCE" || true
 fge_assert_exit FG-095A-E2E-020 0 "$FGE_LAST_EXIT" 'lowering succeeds'
 
-cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_SOURCE" > "$WF_WORK/a.graph"
-cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_SOURCE" > "$WF_WORK/b.graph"
+"$WF_COMMAND" lower "$WF_SOURCE" > "$WF_WORK/a.graph"
+"$WF_COMMAND" lower "$WF_SOURCE" > "$WF_WORK/b.graph"
 fge_assert_eq FG-095A-E2E-021 \
   "$(fge_digest_file "$WF_WORK/a.graph")" "$(fge_digest_file "$WF_WORK/b.graph")" \
   'two lowerings of one source agree byte for byte'
@@ -80,10 +84,10 @@ fge_phase failpoint
 printf 'name: ci\non: push\njobs:\n  a:\n    runs-on: linux\n    steps:\n      - uses: actions/checkout\n' \
   > "$WF_WORK/uses.yml"
 fge_run 'refuse step.uses' \
-  cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_WORK/uses.yml" || true
+  "$WF_COMMAND" lower "$WF_WORK/uses.yml" || true
 fge_assert_exit FG-095A-E2E-030 1 "$FGE_LAST_EXIT" 'an out-of-subset construct exits 1'
 
-wf_message=$(cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_WORK/uses.yml" 2>&1 || true)
+wf_message=$("$WF_COMMAND" lower "$WF_WORK/uses.yml" 2>&1 || true)
 fge_assert_contains FG-095A-E2E-031 "$wf_message" 'step.uses' \
   'the refusal names the construct, not just the file'
 fge_assert_contains FG-095A-E2E-032 "$wf_message" 'line 7' \
@@ -91,13 +95,13 @@ fge_assert_contains FG-095A-E2E-032 "$wf_message" 'line 7' \
 
 printf 'name: ci\non: push\njobs:\n  a:\n    runs-on: linux\n    if: always\n    steps:\n      - run: x\n' \
   > "$WF_WORK/ambiguous.yml"
-wf_ambiguous=$(cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_WORK/ambiguous.yml" 2>&1 || true)
+wf_ambiguous=$("$WF_COMMAND" lower "$WF_WORK/ambiguous.yml" 2>&1 || true)
 fge_assert_contains FG-095A-E2E-033 "$wf_ambiguous" 'job.if' \
   'an ambiguous construct is refused by name too'
 
 # PERMITTED TWIN: the accepted fixture still lowers
 fge_run 'permitted twin still lowers' \
-  cargo run -q -p fgit-schema --bin fgit-workflow -- lower "$WF_SOURCE" || true
+  "$WF_COMMAND" lower "$WF_SOURCE" || true
 fge_assert_exit FG-095A-E2E-034 0 "$FGE_LAST_EXIT" \
   'the accepted fixture still lowers after the refusals'
 

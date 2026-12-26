@@ -12,7 +12,7 @@ FLB_REPO=$(cd "$FLB_DIR/../../../.." && pwd)
 
 fge_init release-fast-lane-baseline
 fge_context helper_runtime python3
-fge_cargo_target
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.82
 fge_context checker fgit-registry-check
@@ -22,43 +22,10 @@ fge_context non_claim 'Exercises the assembled fast-lane local and native-binary
 fge_phase setup
 FLB_WORK=$(fge_tempdir release-fast-lane-baseline)
 
-flb_resolve_tool() {
-  local env_var=$1
-  local pkg=$2
-  local bin=$3
-  local env_val="${!env_var:-}"
-  local target_dir="${CARGO_TARGET_DIR}"
-  local fg_dir=""
-  if [[ -n "${FG_BIN:-}" ]]; then
-    fg_dir=$(dirname "$FG_BIN")
-  fi
-  local host=""
-  host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' || true)"
-  local candidate
-  for candidate in \
-    "$env_val" \
-    "${fg_dir:+$fg_dir/$bin}" \
-    "${host:+$target_dir/$host/release/$bin}" \
-    "${host:+$target_dir/$host/debug/$bin}" \
-    "$target_dir/release/$bin" \
-    "$target_dir/debug/$bin"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
-      printf '%s' "$candidate"
-      return 0
-    fi
-  done
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$FLB_WORK/target}"
-  if [[ -n "$host" ]]; then
-    cargo build --quiet --locked --target "$host" -p "$pkg" --bin "$bin"
-    printf '%s' "$CARGO_TARGET_DIR/$host/debug/$bin"
-  else
-    cargo build --quiet --locked -p "$pkg" --bin "$bin"
-    printf '%s' "$CARGO_TARGET_DIR/debug/$bin"
-  fi
-}
-
-FLB_CHECKER=$(flb_resolve_tool FGIT_REGISTRY_CHECK_BIN fgit-registry-check fgit-registry-check)
-FLB_SCHEMA=$(flb_resolve_tool FGIT_SCHEMA_GEN_BIN fgit-schema fgit-schema-gen)
+fge_cargo_bin registry-check fgit-registry-check fgit-registry-check FGIT_REGISTRY_CHECK_BIN || true
+FLB_CHECKER=$FGE_CARGO_BIN
+fge_cargo_bin schema-gen fgit-schema fgit-schema-gen FGIT_SCHEMA_GEN_BIN || true
+FLB_SCHEMA=$FGE_CARGO_BIN
 
 fge_assert_cmd FLB-001 'fgit-registry-check binary is executable' test -x "$FLB_CHECKER"
 fge_assert_cmd FLB-002 'fgit-schema-gen binary is executable' test -x "$FLB_SCHEMA"

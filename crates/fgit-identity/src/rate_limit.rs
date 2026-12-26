@@ -8,10 +8,11 @@
 //! this module executes dummy rate-limit updates and returns uniform refusals so that
 //! timing, rate-limit state, and error classes are indistinguishable.
 //!
-//! # Progressive Lockout & Backoff
+//! # Lockout
 //!
-//! * Sliding window tracking of failed attempts;
-//! * Exponential / progressive lockout delay when thresholds are breached;
+//! * Failed attempts are counted in a window that starts with the first of them;
+//! * When the threshold is reached, the account is locked for a fixed time. The
+//!   time does not grow with further lockouts;
 //! * Deterministic timestamping (`now: u64`) without ambient system clocks.
 
 use core::fmt::{self, Display, Formatter};
@@ -20,11 +21,11 @@ use fgit_types::PrincipalId;
 /// Configuration for rate limiting and lockout thresholds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimitConfig {
-    /// Maximum failed attempts allowed in the sliding window before temporary lockout.
+    /// Failed attempts within one window that lock the account.
     pub max_attempts: u32,
-    /// Sliding window duration in seconds (e.g. 900s / 15 minutes).
+    /// Window duration in seconds, from the first failure (e.g. 900s / 15 minutes).
     pub window_seconds: u64,
-    /// Lockout duration in seconds when max attempts is exceeded (e.g. 1800s / 30 minutes).
+    /// Lockout duration in seconds, from the last failure (e.g. 1800s / 30 minutes).
     pub lockout_seconds: u64,
 }
 

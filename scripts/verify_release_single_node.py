@@ -1017,6 +1017,27 @@ def _is_binary_executable(cmd: str, binary_vars: set[str] | None = None) -> bool
     return False
 
 
+def _built_program_vars(statements: list[str]) -> set[str]:
+    """Names under which a suite runs a program that `fge_cargo_bin` (lib.sh) built from this source.
+
+    Running it counts like `cargo run`. Building it alone is no execution. A name that the suite
+    also sets to something else is not trusted, nor is FGE_CARGO_BIN when the suite sets it itself.
+    """
+    built = False
+    values: dict[str, set[str]] = {}
+    for stmt in statements:
+        assigned = _VAR_SCALAR_ASSIGN_RE.match(stmt)
+        if assigned:
+            values.setdefault(assigned.group(1), set()).add(assigned.group(2).strip().strip('"'))
+            continue
+        command = _unwrap_command([token for token, _ in _tokenize_shell_statement(stmt)])
+        built = built or (command[:1] == ["fge_cargo_bin"] and len(command) >= 4)
+    if not built or "FGE_CARGO_BIN" in values:
+        return set()
+    program = {"$FGE_CARGO_BIN", "${FGE_CARGO_BIN}"}
+    return {"FGE_CARGO_BIN"} | {name for name, given in values.items() if given <= program}
+
+
 def _is_executable_script(cmd: str) -> bool:
     """Return True if command head invokes a helper script (.sh/.py/.mjs) other than lib.sh."""
     base = Path(cmd).name
@@ -1111,6 +1132,7 @@ def _scan_script_vacuous_theater(
                     )
                 ):
                     binary_vars.add(name)
+    binary_vars |= _built_program_vars(all_statements)
 
     has_real_execution = False
     has_grep_or_rg = False

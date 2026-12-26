@@ -26,7 +26,11 @@ class NativeVerificationTools(unittest.TestCase):
         self.bin.mkdir()
         self.target = self.base / 'target with spaces "quotes" and \\ unicode-λ'
         self.log = self.base / "commands.jsonl"
-        self.env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+        # verify.sh takes settings from its caller, and the suite that runs these
+        # tests has some: with its FG_BIN the release lane ran the real fg.
+        inherited = {key: value for key, value in os.environ.items()
+                     if not key.startswith(("FG_", "FGE_", "FGIT_", "GZL_", "PERF_", "TEST_", "VERIFY_"))}
+        self.env = {**inherited, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                     "PYTHON_BIN": sys.executable, "TEST_LOG": str(self.log),
                     "TEST_TARGET": str(self.target), "CARGO_TARGET_DIR": str(self.target),
                     "CARGO_BUILD_TARGET": "wasm32-unknown-unknown",
@@ -695,7 +699,7 @@ print("caller tool executed")
         )
         suite_path = sn_root / "scripts/e2e/suites/alpha/check_a.sh"
         suite_path.parent.mkdir(parents=True, exist_ok=True)
-        suite_path.write_text("#!/usr/bin/env bash\nfge_kind e2e-binary\n")
+        suite_path.write_text('#!/usr/bin/env bash\nfge_kind e2e-binary\nfge_run refs "$FG_BIN" refs store\n')
         suite_path.chmod(0o755)
         manifests_dir = sn_root / "scripts/e2e/manifests"
         manifests_dir.mkdir(parents=True, exist_ok=True)

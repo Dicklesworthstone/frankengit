@@ -13,11 +13,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Every `.rs` file under `src/`.
+/// Every `.rs` file under `src/`. Every test starts in the folder of its crate;
+/// the path that the source had when it was compiled can belong to another
+/// computer.
 fn production_sources() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = Path::new("src");
     let mut files = Vec::new();
-    collect(&root, &mut files);
+    collect(root, &mut files);
     assert!(
         !files.is_empty(),
         "no sources found under {}",
@@ -119,7 +121,7 @@ fn contexts_are_minted_only_by_the_production_factory_module() {
 fn the_production_factory_uses_both_runtime_owned_constructors() {
     // The profile names both: the panicking one for callers that own the
     // runtime, and the fallible one for callers racing teardown.
-    let boot = non_test_code(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/boot.rs"));
+    let boot = non_test_code(Path::new("src/boot.rs"));
     assert!(
         boot.contains("request_cx_with_budget"),
         "boot.rs must use Runtime::request_cx_with_budget"
@@ -132,8 +134,7 @@ fn the_production_factory_uses_both_runtime_owned_constructors() {
 
 #[test]
 fn crate_root_forbids_unsafe_code_in_its_first_lines() {
-    let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
-        .expect("crate root is readable");
+    let lib = fs::read_to_string("src/lib.rs").expect("crate root is readable");
     let position = lib
         .lines()
         .take(20)

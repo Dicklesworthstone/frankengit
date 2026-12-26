@@ -44,26 +44,34 @@ main() {
     'passkey_registration_and_assertion_roundtrip' \
     'passkey WebAuthn registration and assertion roundtrip succeeds with MultiFactor strength'
   fge_assert_contains 'FG-042C-E2E-003' "$output" \
-    'passkey_assertion_refuses_counter_regression' \
+    'passkey_counter_regression_refused' \
     'passkey authenticator clone/replay attempts trip monotonic counter regression defense'
   fge_assert_contains 'FG-042C-E2E-004' "$output" \
-    'oauth_pkce_s256_verification_and_code_redemption' \
-    'OAuth PKCE S256 verifies challenge and enforces single-use code redemption'
+    'authorization_code_redemption_and_single_use' \
+    'an OAuth code with a PKCE S256 challenge is redeemed once and refused the second time'
   fge_assert_contains 'FG-042C-E2E-005' "$output" \
-    'oauth_redirect_uri_rejects_fragments_and_wildcards' \
+    'redirect_uri_validation_rules' \
     'OAuth redirect URI validation strictly rejects fragments and wildcards'
   fge_assert_contains 'FG-042C-E2E-006' "$output" \
-    'rate_limiter_locks_out_after_consecutive_failures' \
-    'rate limiter enforces progressive lockout on repeated authentication failures'
+    'rate_limiting_lockout_and_oracle_defense' \
+    'three failures lock an account for the configured time, and an unknown account answers the same'
   fge_assert_contains 'FG-042C-E2E-007' "$output" \
-    'recovery_delay_and_notification_enforced' \
-    'recovery state machine enforces mandatory 24h delay and active session cancellation'
+    'account_recovery_delay_and_cancellation_flow' \
+    'recovery needs a notification and 24 hours, and stays refused once the holder cancelled it'
   fge_assert_contains 'FG-042C-E2E-008' "$output" \
-    'recovery_yields_single_factor_only' \
+    'account_recovery_yields_honest_single_factor_strength' \
     'recovery sessions bind strictly to single-factor authentication strength'
   fge_assert_contains 'FG-042C-E2E-009' "$output" \
-    'privilege_elevation_token_enforces_narrow_window_and_action' \
+    'privilege_elevation_lifecycle_and_strength_bounds' \
     'privilege elevation tokens enforce 300s window and action binding'
+  fge_assert_contains 'FG-042C-E2E-010' "$output" \
+    'pkce_s256_derivation_and_verification' \
+    'PKCE S256 accepts the right verifier and refuses a wrong and a short one'
+  fge_assert_contains 'FG-042C-E2E-011' "$output" \
+    'authorization_code_exact_redirect_uri_enforced' \
+    'an OAuth code is refused for a redirect URI other than the registered one'
+  fge_assert_contains 'FG-042C-E2E-012' "$output" '0 ignored' \
+    'no account security test is skipped'
 }
 
 fge_init fg042c-account-security-corpus

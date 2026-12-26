@@ -2346,6 +2346,47 @@ fge_phase teardown
                     'grep -qF "fn some_test" crates/fgit-policy/tests/rollout_tests.rs',
                 ],
             ),
+            # A program built with `fge_cargo_bin` (frankengit-2vpmg) has to be run, and it has to be that program.
+            (
+                "built-program-not-run",
+                "e2e-binary",
+                [
+                    "fge_cargo_bin tool fgit-schema fgit-workflow || true",
+                    "fge_assert_cmd BUILT-1 'program is there' test -x \"$FGE_CARGO_BIN\"",
+                ],
+            ),
+            (
+                "built-program-version-only",
+                "e2e-binary",
+                [
+                    "fge_cargo_bin tool fgit-schema fgit-workflow || true",
+                    'fge_run version "$FGE_CARGO_BIN" --version',
+                ],
+            ),
+            (
+                "program-never-built",
+                "e2e-binary",
+                ['fge_run tool "$FGE_CARGO_BIN" check a b'],
+            ),
+            (
+                "program-set-by-the-suite",
+                "e2e-binary",
+                [
+                    "fge_cargo_bin tool fgit-schema fgit-workflow || true",
+                    "FGE_CARGO_BIN=/bin/true",
+                    'fge_run tool "$FGE_CARGO_BIN" check a b',
+                ],
+            ),
+            (
+                "program-name-reused",
+                "e2e-binary",
+                [
+                    "fge_cargo_bin tool fgit-schema fgit-workflow || true",
+                    "TOOL=$FGE_CARGO_BIN",
+                    "TOOL=/bin/true",
+                    'fge_run tool "$TOOL" check a b',
+                ],
+            ),
         ]
         for case_name, kind, body_lines in hollow_cases:
             with self.subTest(hollow_case=case_name):
@@ -2394,6 +2435,23 @@ fge_phase teardown
                 "smoke-campaign",
                 "e2e-binary",
                 ["fge_smoke_campaign source_review_smoke SMOKE-1 'runs real binary'"],
+            ),
+            (
+                "built-program",
+                "e2e-binary",
+                [
+                    "fge_cargo_bin tool fgit-schema fgit-workflow || true",
+                    'fge_run tool "$FGE_CARGO_BIN" check a b',
+                ],
+            ),
+            (
+                "built-program-under-another-name",
+                "e2e-binary",
+                [
+                    "fge_cargo_bin tool fgit-schema fgit-workflow || true",
+                    'readonly TOOL="$FGE_CARGO_BIN"',
+                    'found=$("$TOOL" lower a.yml)',
+                ],
             ),
             (
                 "legit-static-check",

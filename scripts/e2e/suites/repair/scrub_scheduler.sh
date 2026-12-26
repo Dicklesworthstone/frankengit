@@ -14,7 +14,7 @@ REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 . "$REPOSITORY_ROOT/scripts/e2e/lib.sh"
 
 readonly TEST_NAME='scrub_scheduler'
-readonly EXPECTED_DRILLS=8
+readonly EXPECTED_DRILLS=11
 
 main() {
   local worker_exit=0 output=''
@@ -57,6 +57,15 @@ main() {
     'a destructive drill overdue for this durable class is observable'
   fge_assert_contains 'FG-078-E2E-018' "$output" '0 ignored' \
     'no scrub drill is skipped'
+  fge_assert_contains 'FG-078-E2E-019' "$output" \
+    'no_reason_checkpoint_rejection_is_a_typed_refusal_before_source_work' \
+    'a cancelled worker without a reason is refused before it reads anything'
+  fge_assert_contains 'FG-078-E2E-020' "$output" \
+    'a_refused_placement_publication_is_named_in_the_health_record' \
+    'a repair that could not be published is named in the health record'
+  fge_assert_contains 'FG-078-E2E-021' "$output" \
+    'an_armed_but_unreached_publish_refusal_leaves_every_repair_published' \
+    'the same run without a refusal publishes every repair'
 }
 
 fge_init fg078-scrub-scheduler

@@ -2265,6 +2265,46 @@ fge_cargo_test() {
   return "$rc"
 }
 
+# fge_cargo_bin STEP PACKAGE PROGRAM [VARIABLE]
+# Builds one program of this source and puts its path in FGE_CARGO_BIN. The suite
+# starts it itself. `cargo run` would start it wherever Cargo builds, and a build
+# machine has none of the suite's files. If the caller named a program in
+# VARIABLE, that one is used and nothing is built.
+fge_cargo_bin() {
+  local step=$1 dir rc=0 status=environment host=unknown digest='' file
+  FGE_CARGO_BIN=''
+  if [[ -n ${4-} && -n ${!4-} ]]; then
+    if [[ ${!4} != /* || ! -f ${!4} || ! -x ${!4} ]]; then
+      printf 'fge: %s must name an executable file by its full path\n' "$4" >&2
+      fge_note "$step-result" "status=environment build=caller program=$3"
+      FGE_LAST_EXIT=2
+      return 2
+    fi
+    FGE_CARGO_BIN=${!4}
+    fge_note "$step-result" "status=ok build=caller program=$3 sha256=$(fge_digest_file "$FGE_CARGO_BIN")"
+    FGE_LAST_EXIT=0
+    return 0
+  fi
+  (( ${#FGE__TEST_RUNNER[@]} )) || fge_die 'configure the test runner with fge_cargo_target'
+  dir=$(fge_artifact_path "capture/$step.cargo") || return 2
+  fge_capture "$step" "${FGE__TEST_RUNNER[@]}" "$dir" -p "$2" --bin "$3" || rc=$?
+  read -r status host digest FGE_CARGO_BIN <"$FGE_LAST_STDOUT_FILE" || status=environment
+  if (( rc == 0 )) && [[ $status != ok || ! -x $FGE_CARGO_BIN ]]; then
+    status=environment
+    rc=2
+  fi
+  if (( rc )); then
+    FGE_CARGO_BIN=''
+    digest=-
+  fi
+  for file in build.stdout build.stderr; do
+    fge_artifact "$dir/$file" cargo-build || rc=2
+  done
+  fge_note "$step-result" "status=$status build=$host program=$3 sha256=$digest"
+  FGE_LAST_EXIT=$rc
+  return "$rc"
+}
+
 # fge_run_timeout SECS STEP CMD [ARG...]
 fge_run_timeout() {
   local secs=${1-} step=${2-}

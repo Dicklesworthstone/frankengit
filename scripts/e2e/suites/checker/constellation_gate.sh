@@ -9,13 +9,18 @@ CG_REPO=$(cd "$CG_DIR/../../../.." && pwd)
 . "$CG_REPO/scripts/e2e/lib.sh"
 
 fge_init fg001b-constellation-gate
-fge_cargo_target
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
 fge_kind cargo-test-wrapper
 fge_context bead frankengit-fg001b-checker-version-universe-hcs
 fge_context checker fgit-registry-check
 fge_phase setup
 
 CG_WORK=$(fge_tempdir constellation-gate)
+
+fge_cargo_bin registry-check fgit-registry-check fgit-registry-check FGIT_REGISTRY_CHECK_BIN || true
+fge_assert_cmd FG-001B-CONST-000 'fgit-registry-check of this source is executable' test -x "$FGE_CARGO_BIN"
+CG_CHECKER=$FGE_CARGO_BIN
 
 cg_fixture() {
   local name=$1
@@ -75,9 +80,7 @@ cg_gate() {
   fge_field cargo_lock_digest "$(fge_digest_file "$fixture/Cargo.lock")"
   fge_field constellation_digest "$(fge_digest_file "$fixture/constellation.lock")"
   fge_capture "constellation-$case_name" \
-    env cargo run --quiet \
-    --manifest-path "$CG_REPO/tools/registry-check/Cargo.toml" \
-    -- constellation --root "$fixture" || true
+    "$CG_CHECKER" constellation --root "$fixture" || true
   CG_GATE_EXIT=$FGE_LAST_EXIT
   CG_GATE_DIAGNOSTIC="$FGE_LAST_STDERR"$'\n'"$FGE_LAST_STDOUT"
 }

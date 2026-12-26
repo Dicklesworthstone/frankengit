@@ -77,12 +77,15 @@ targets.append(description("fgit_identity", "lib"))
 if mode in ("slot_all", "slot_wrong_bin"):
     # Same target name as an integration test, different kind and program.
     targets.append(dict(name="account_security", kind=["bin"], src_path=str(package / "src/agent.rs"), test=True))
+if "PROGRAM" in os.environ:
+    targets.append(dict(name="agent", kind=["bin"], src_path=str(package / "src/agent.rs"), test=True))
 manifest = str(package / "Cargo.toml")
 if args[0] == "metadata":
     print(json.dumps(dict(target_directory=str(target), workspace_members=["identity"], packages=[
         dict(name="fgit-identity", id="identity", targets=targets, manifest_path=manifest)])))
     sys.exit(0)
-assert args[0] == "test" and "--no-run" in args and "--locked" in args
+assert "--locked" in args and "--manifest-path" not in args
+assert args[0] == "build" and "PROGRAM" in os.environ or args[0] == "test" and "--no-run" in args
 assert "CORPUS" not in os.environ
 assert "chosen" not in args and "--nocapture" not in args
 if mode in ("103", "120"):
@@ -105,7 +108,33 @@ if mode.startswith("busy"):
               file=sys.stderr)
         sys.exit(101 if mode == "busy-failed" else 120)
 host = args[args.index("--target") + 1]
-local = mode == "local"
+local = mode in ("local", "local_fresh")
+if args[0] == "build":
+    assert "RCH_CARGO_JSON_STDOUT" not in os.environ
+    assert args[args.index("--bin") + 1] == "agent" and args[args.index("-p") + 1] == "fgit-identity"
+    if mode == "failed_build":
+        print("error: could not compile", file=sys.stderr)
+        sys.exit(101)
+    program = target / host / "debug/agent"
+    program.parent.mkdir(parents=True, exist_ok=True)
+    if mode != "missing":
+        program.write_text("#!/bin/sh\necho \"agent $*\"\n")
+        program.chmod(0o600 if mode == "not_executable" else 0o700)
+    if mode in ("stale", "local_fresh", "remote_fresh"):
+        os.utime(program, (1, 1))
+    if mode == "link":
+        program.rename(program.parent / "elsewhere")
+        program.symlink_to("elsewhere")
+    reported = str(program if local else Path("/worker/target") / host / "debug" / ("other" if mode == "foreign" else "agent"))
+    record = dict(reason="compiler-artifact", target=targets[-1], manifest_path=manifest, filenames=[reported],
+                  profile=dict(test=mode == "test_artifact"), executable=reported, fresh=mode.endswith("_fresh"))
+    stream = sys.stdout if local else sys.stderr
+    print("worker diagnostics", file=sys.stderr)
+    for _ in range(2 if mode == "ambiguous" else 1):
+        print(json.dumps(record), file=stream)
+    if mode != "unfinished":
+        print(json.dumps(dict(reason="build-finished", success=True)), file=stream)
+    sys.exit(0)
 if "--all-targets" in args or "--lib" in args:
     assert "RCH_CARGO_JSON_STDOUT" not in os.environ
 else:
@@ -196,6 +225,22 @@ if [[ $CHECK_ABSENCE == yes ]]; then
 fi
 '''
 
+# A suite that needs a program and runs it with a file of its own.
+PROGRAM_SUITE = r'''
+set -euo pipefail
+. scripts/e2e/lib.sh
+fge_init host-program-control
+FGE_REPO_ROOT=$PWD
+fge_context helper_runtime python3
+fge_cargo_target python3 -IB "$FGE_REPO_ROOT/scripts/e2e/helpers/cargo_test.py"
+rc=0
+fge_cargo_bin probe fgit-identity agent GIVEN_AGENT || rc=$?
+said=none
+if [[ -n $FGE_CARGO_BIN ]]; then said=$("$FGE_CARGO_BIN" "$LOCAL_INPUT"); fi
+printf '%s\n' "$rc" "$FGE_LAST_EXIT" "$FGE_CARGO_BIN" "$said" > "$CASE_RESULT"
+fge_assert_cmd CONTROL 'the program is there' test -x "$FGE_CARGO_BIN"
+'''
+
 
 class CargoHarness(unittest.TestCase):
     def run_case(self, mode, *targets, plant=False, expected=0, check_absence=False, programs=None,
@@ -230,6 +275,90 @@ class CargoHarness(unittest.TestCase):
         if absent_failed:
             self.assertIn(b"absent: forbidden diagnostic", run.stderr)
         return status, host, (int(passed), int(failed), int(ignored)), Path(log), run.stderr
+
+    def run_program(self, mode, expected=0, programs=None, given=None):
+        directory = tempfile.TemporaryDirectory(prefix="fg-program control ")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        (root / "cargo").write_text("#!" + sys.executable + "\n" + CARGO)
+        (root / "rustc").write_text(f"#!/bin/sh\nprintf '{RUSTC[:-1]}\\n'\n")
+        (root / "child").write_text("#!/bin/sh\necho \"agent $*\"\n")
+        for name in ("cargo", "rustc", "child"):
+            (root / name).chmod(0o700)
+        (root / "suite.sh").write_text(PROGRAM_SUITE)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FGE_", "RCH_", "CARGO_"))}
+        env.update(PATH=f"{root}:{env['PATH']}", MODE=mode, PROGRAM="agent", CARGO_TARGET_DIR=str(root / "target"),
+                   CASE_RESULT=str(root / "result"), LOCAL_INPUT=str(root / "a file here"),
+                   FGE_RUN_DIR=str(root / "artifacts"), FGE_KEEP_TEMP="1")
+        if programs:
+            env["FGE_TEST_PROGRAMS"] = str(programs(root))
+        if given:
+            env["GIVEN_AGENT"] = given(root)
+        run = subprocess.run(["bash", str(root / "suite.sh")], env=env, cwd=ROOT, capture_output=True, timeout=30)
+        self.assertTrue((root / "result").exists(), run.stderr[-1500:])
+        rc, last, program, said = (root / "result").read_text().splitlines()
+        self.assertEqual((int(rc), int(last)), (expected, expected), run.stderr[-1500:])
+        self.assertEqual(run.returncode == 0, expected == 0, run.stderr[-1500:])
+        # Without a program the suite has nothing it could start by mistake.
+        self.assertEqual((program == "", said), (expected != 0, "none" if expected else f"agent {root}/a file here"))
+        note, = [row["result"]["detail"] for row in map(json.loads, (root / "artifacts/e2e.ndjson").read_text().splitlines())
+                 if row["step"] == "probe-result"]
+        return dict(word.split("=", 1) for word in note.split()), program, root, run.stderr
+
+    def test_a_program_is_built_anywhere_and_started_here(self):
+        for mode, build in (("local", "local"), ("local_fresh", "local"), ("stdout", "remote"), ("busy", "remote")):
+            with self.subTest(mode):
+                note, program, root, _ = self.run_program(mode)
+                self.assertEqual(program, str(root / "target/x86_64-unknown-linux-gnu/debug/agent"))
+                self.assertEqual(note, dict(status="ok", build=build, program="agent",
+                                            sha256=prepared.digest(Path(program))))
+
+    def test_no_program_after_a_failed_refused_or_doubtful_build(self):
+        for mode, rc in (("103", 103), ("120", 120), ("failed_build", 101), ("busy-uncertain", 1), ("missing", 2),
+                         ("not_executable", 2), ("link", 2), ("stale", 2), ("remote_fresh", 2), ("foreign", 2),
+                         ("ambiguous", 2), ("unfinished", 2), ("test_artifact", 2)):
+            with self.subTest(mode):
+                note, _, _, _ = self.run_program(mode, expected=rc)
+                self.assertEqual((note["status"], note["sha256"]),
+                                 ("build_failed" if mode == "failed_build" else "environment", "-"))
+
+    def test_a_prepared_or_named_program_needs_no_build(self):
+        # Mode 103 lets every Cargo build fail, so a pass proves that none ran.
+        agent = (("bin", "agent"),)
+        note, program, root, _ = self.run_program("103", programs=self.prepared_programs(names=agent))
+        self.assertEqual((note["build"], program), ("prepared", str(root / "programs/fgit-identity-bin-agent")))
+        # The path of its source inside a program does not matter: it has no tests that would look there.
+        build_path = self.prepared_programs(lambda _f, data: data["programs"][0].update(build_path=True), names=agent)
+        self.assertEqual(self.run_program("103", programs=build_path)[0]["build"], "prepared")
+        note, program, root, _ = self.run_program("103", given=lambda root: str(root / "child"))
+        self.assertEqual((note["build"], program), ("caller", str(root / "child")))
+        # A test program of the same name is something else, so this one is built.
+        other = self.prepared_programs(names=(("test", "agent"),))
+        self.assertEqual(self.run_program("local", programs=other)[0]["build"], "local")
+
+    def test_a_changed_prepared_or_wrongly_named_program_is_never_replaced_by_a_build(self):
+        def changed(folder, _data):
+            with (folder / "fgit-identity-bin-agent").open("a") as file:
+                file.write("# changed\n")
+
+        note, _, _, errors = self.run_program(
+            "local", expected=2, programs=self.prepared_programs(changed, names=(("bin", "agent"),)))
+        self.assertEqual(note["status"], "environment")
+        # The first one exists and could be started, but only from this folder.
+        for given in ("scripts/verify.sh", "/nowhere/agent"):
+            with self.subTest(given):
+                note, _, _, errors = self.run_program("local", expected=2, given=lambda _root, name=given: name)
+                self.assertEqual((note["status"], note["build"]), ("environment", "caller"))
+                self.assertIn(b"GIVEN_AGENT must name an executable file by its full path", errors)
+
+    def test_a_program_takes_no_test_options(self):
+        for words in (["--test", "account_security"], ["--lib"], ["--all-targets"], ["chosen"], ["--", "chosen"]):
+            with self.subTest(words), tempfile.TemporaryDirectory() as folder:
+                done = subprocess.run([sys.executable, "-IB", str(E2E / "helpers/cargo_test.py"), f"{folder}/new",
+                                       "-p", "fgit-identity", "--bin", "agent", *words],
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual((done.returncode, done.stdout, list(Path(folder).iterdir())), (2, "", []))
+                self.assertIn("--bin takes no tests", done.stderr)
 
     def test_retry_requires_a_confirmed_pre_start_refusal(self):
         status, host, counts, log, _ = self.run_case("busy")
