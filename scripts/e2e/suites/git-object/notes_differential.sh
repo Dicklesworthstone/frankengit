@@ -17,15 +17,9 @@ readonly PIN_ID='git-2.54.0'
 run_algorithm() {
   local algorithm="$1"
   local corpus_root="$2"
-  local finding_root="$3"
-  local oracle_run_dir="$4"
+  local generation_exit="$3"
   local corpus_directory="${corpus_root}/corpus-${algorithm}"
-  local generation_exit=0
 
-  mkdir -p "${corpus_root}" "${finding_root}"
-  fge_capture "${algorithm}-notes-corpus" "${CORPUS_GENERATOR}" generate \
-    "${PIN_ID}" "${algorithm}" "${corpus_root}" \
-    "${oracle_run_dir}" || generation_exit=$?
   if [[ "${generation_exit}" -ne 0 ]]; then
     fge_fail "FG084A-E2E-${algorithm}-001" \
       "pinned ${algorithm} notes corpus unavailable; no ambient Git fallback is permitted"
@@ -34,6 +28,14 @@ run_algorithm() {
   fge_assert_file "FG084A-E2E-${algorithm}-002" \
     "${corpus_directory}/receipt.tsv" \
     "the ${algorithm} notes corpus carries its oracle attestation receipt"
+  # The generator asks Git for the format of the repository. The names of its
+  # objects show the format a second time, without asking anybody.
+  local width=40
+  if [[ "${algorithm}" == sha256 ]]; then width=64; fi
+  fge_assert_match "FG084A-E2E-${algorithm}-004" \
+    "$(tr -d '\n' < "${corpus_directory}/transcripts/snap257-oid/stdout.bin")" \
+    "^[0-9a-f]{${width}}$" \
+    "the ${algorithm} corpus has objects whose names are ${width} digits long"
 
   # Captured, not left to `set -e`: a failing differential must reach the
   # assertion below instead of ending the script before it is recorded.
@@ -46,7 +48,7 @@ run_algorithm() {
 }
 
 if [[ "${1:-}" == "--list-cases" ]]; then
-  printf 'FG084A-E2E-oracle-001\nFG084A-E2E-sha1-001..003\nFG084A-E2E-sha256-001..003\n'
+  printf 'FG084A-E2E-oracle-001\nFG084A-E2E-sha1-001..004\nFG084A-E2E-sha256-001..004\n'
   exit 0
 fi
 
@@ -80,8 +82,18 @@ else
   ALGORITHMS=(sha1 sha256)
 fi
 CORPUS_ROOT="${FGIT_NOTES_CORPUS_ROOT:-$(fge_tempdir notes-corpus)}"
-FINDING_ROOT="${FGIT_NOTES_FINDING_ROOT:-$(fge_tempdir notes-findings)}"
+mkdir -p "${CORPUS_ROOT}"
 
+# One corpus takes about four minutes, nearly all of it a Git container for each
+# note. The formats share nothing in the run directory, so both are made at once.
+declare -A GENERATORS=()
 for algorithm in "${ALGORITHMS[@]}"; do
-  run_algorithm "${algorithm}" "${CORPUS_ROOT}" "${FINDING_ROOT}" "${ORACLE_RUN_DIR}"
+  (fge_capture "${algorithm}-notes-corpus" "${CORPUS_GENERATOR}" generate \
+    "${PIN_ID}" "${algorithm}" "${CORPUS_ROOT}" "${ORACLE_RUN_DIR}") &
+  GENERATORS[${algorithm}]=$!
+done
+for algorithm in "${ALGORITHMS[@]}"; do
+  generation_exit=0
+  wait "${GENERATORS[${algorithm}]}" || generation_exit=$?
+  run_algorithm "${algorithm}" "${CORPUS_ROOT}" "${generation_exit}"
 done

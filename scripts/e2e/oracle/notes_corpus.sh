@@ -17,8 +17,13 @@
 #
 # Corpus layout (<output>/corpus-<algorithm>/):
 #   manifest.tsv   tab-separated case rows (schema below)
-#   receipt.tsv    schema/oracle/denominator/manifest commitment
-#   transcripts/   full oracle transcripts copied from the run directory
+#   receipt.tsv    schema/oracle/object format/denominator/manifest commitment
+#   transcripts/   this format's oracle transcripts, copied from the run directory
+#
+# Both formats may use one run directory, also at the same time: each has its
+# own repository, progress markers and transcripts there. The format in the
+# receipt is the one that Git reports for the repository, and a repository of
+# the other format is refused.
 #
 # manifest.tsv row kinds (tab-separated):
 #   snapshot <count> <oid_label> <tree_label> <ls_label>
@@ -53,8 +58,10 @@ case "${ALGORITHM}" in sha1|sha256) ;; *) corpus_die "algorithm must be sha1|sha
 if [[ "${ALGORITHM}" == sha1 ]]; then readonly OID_WIDTH=40; else readonly OID_WIDTH=64; fi
 
 CORPUS_DIRECTORY="${OUTPUT_ROOT}/corpus-${ALGORITHM}"
-REPO_WORK="${RUN_DIR}/work/repo"
-TRANSCRIPT_SRC="${RUN_DIR}/transcripts"
+REPO_NAME="notes-${ALGORITHM}"
+REPO_WORK="${RUN_DIR}/work/${REPO_NAME}"
+# A label names its format in the run directory, and has no format in the corpus.
+TRANSCRIPT_SRC="${RUN_DIR}/transcripts/${ALGORITHM}-"
 LOG="${CORPUS_DIRECTORY}/generator.log"
 MANIFEST="${CORPUS_DIRECTORY}/manifest.tsv"
 RECEIPT="${CORPUS_DIRECTORY}/receipt.tsv"
@@ -62,7 +69,7 @@ mkdir -p "${CORPUS_DIRECTORY}" "${REPO_WORK}"
 : > "${MANIFEST}"
 : > "${LOG}"
 
-MARKERS="${RUN_DIR}/.markers"
+MARKERS="${RUN_DIR}/.markers/${ALGORITHM}"
 mkdir -p "${MARKERS}"
 once() {
     # once <marker-name> <command...>: run command only if its marker is
@@ -74,25 +81,26 @@ once() {
     : > "${MARKERS}/${name}"
 }
 
-og_run() { local _label="$1"; shift; "${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" repo -- "$@" >>"${LOG}" 2>&1; }
+og_run() { local _label="$1"; shift; "${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" "${REPO_NAME}" -- "$@" >>"${LOG}" 2>&1; }
 og_run_once() { local marker="$1"; shift; once "${marker}" og_run "$@"; }
 # capture_step records the step's exit code in its own transcript and prints
 # that code; callers classify with expect_exit instead of racing set -e.
 capture_step() {
     local label="$1"; shift
-    local receipt="${TRANSCRIPT_SRC}/${label}/receipt.tsv"
+    local receipt="${TRANSCRIPT_SRC}${label}/receipt.tsv"
     if [[ -f "${receipt}" ]]; then
         sed -n 's/^exit_code=//p' "${receipt}"
         return 0
     fi
     local status=0
-    "${ORACLE}" capture "${PIN_ID}" "${RUN_DIR}" repo "${label}" -- "$@" >>"${LOG}" 2>&1 || status=$?
+    "${ORACLE}" capture "${PIN_ID}" "${RUN_DIR}" "${REPO_NAME}" "${ALGORITHM}-${label}" -- \
+        "$@" >>"${LOG}" 2>&1 || status=$?
     printf '%s\n' "${status}"
 }
 expect_exit() {
     [[ "$2" -eq "$1" ]] || corpus_die "$3: exit $2, wanted $1"
 }
-stdout_of() { printf "%s/%s/stdout.bin" "${TRANSCRIPT_SRC}" "$1"; }
+stdout_of() { printf "%s%s/stdout.bin" "${TRANSCRIPT_SRC}" "$1"; }
 first_oid_of() { head -c "${OID_WIDTH}" "$(stdout_of "$1")"; }
 record_row() { local IFS=$'\t'; printf '%s\n' "$*" >> "${MANIFEST}"; }
 
@@ -155,9 +163,18 @@ collect_subtrees() {
 # ---------------------------------------------------------------------------
 # Repository bootstrap.
 # ---------------------------------------------------------------------------
-init_args=(--initial-branch=main .)
-[[ "${ALGORITHM}" == sha256 ]] && init_args=(--object-format=sha256 "${init_args[@]}")
-once repo-init og_run repo-init init "${init_args[@]}"
+object_format=''
+require_object_format() {
+    object_format="$("${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" "${REPO_NAME}" -- \
+        rev-parse --show-object-format 2>>"${LOG}")" ||
+        corpus_die "cannot read the object format of ${REPO_WORK}; see ${LOG}"
+    [[ "${object_format}" == "${ALGORITHM}" ]] ||
+        corpus_die "${REPO_WORK} holds a ${object_format} repository, but this corpus is for ${ALGORITHM}"
+}
+# Also before `init`: a marker of an earlier run would skip it.
+[[ ! -e "${REPO_WORK}/.git" ]] || require_object_format
+once repo-init og_run repo-init init "--object-format=${ALGORITHM}" --initial-branch=main .
+require_object_format
 once set-name  og_run set-name  config user.name  'FrankenGit Notes Oracle'
 once set-email og_run set-email config user.email 'notes-corpus@frankengit.invalid'
 
@@ -312,13 +329,13 @@ FI="${REPO_WORK}/fixtures.fast-import"
 # Fixture refs are rebuilt from scratch every pass: a leftover tip makes
 # fast-import refuse the (intentionally historyless) new commits.
 for fixture_ref in u-a t-a u-b t-b; do
-    "${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" repo -- update-ref -d \
+    "${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" "${REPO_NAME}" -- update-ref -d \
         "refs/notes/${fixture_ref}" >>"${LOG}" 2>&1 || true
 done
 rm -f "${REPO_WORK}/.git/fast_import_crash_"* 2>/dev/null || true
 
 if [[ ! -e "${MARKERS}/fixtures-import" ]]; then
-    if "${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" repo -- fast-import < "${FI}" >>"${LOG}" 2>&1; then
+    if "${ORACLE}" run "${PIN_ID}" "${RUN_DIR}" "${REPO_NAME}" -- fast-import < "${FI}" >>"${LOG}" 2>&1; then
         mkdir -p "${MARKERS}"; : > "${MARKERS}/fixtures-import"
     else
         corpus_die "fast-import of merge fixtures failed; see ${LOG}"
@@ -361,13 +378,22 @@ done
 # ---------------------------------------------------------------------------
 # Self-contained receipts.
 # ---------------------------------------------------------------------------
-cp -a "${TRANSCRIPT_SRC}" "${CORPUS_DIRECTORY}/transcripts"
+mkdir -p "${CORPUS_DIRECTORY}/transcripts"
+for transcript in "${TRANSCRIPT_SRC}"*; do
+    cp -a "${transcript}" "${CORPUS_DIRECTORY}/transcripts/${transcript#"${TRANSCRIPT_SRC}"}"
+done
 {
     printf 'schema_version=%s\n' "${CORPUS_SCHEMA}"
     printf 'oracle_id=%s\n' "${PIN_ID}"
-    printf 'algorithm=%s\n' "${ALGORITHM}"
+    printf 'algorithm=%s\n' "${object_format}"
     printf 'corpus_denominator=%s\n' "$(wc -l < "${MANIFEST}")"
     printf 'manifest_sha256=%s\n' "$(corpus_sha256_file "${MANIFEST}")"
 } > "${RECEIPT}"
 
+printf 'FGIT_NOTES_CORPUS_REPOSITORY: %s object_format=%s snapshots=%s\n' \
+    "${REPO_WORK}" "${object_format}" "${#SNAPSHOT_COUNTS[@]}"
+for count in "${SNAPSHOT_COUNTS[@]}"; do
+    printf 'FGIT_NOTES_CORPUS_SNAPSHOT: %s notes in tree %s\n' \
+        "$(wc -l < "$(stdout_of "snap${count}-ls")")" "$(first_oid_of "snap${count}-oid")"
+done
 printf 'FGIT_NOTES_CORPUS_OK: %s cases in %s\n' "$(wc -l < "${MANIFEST}")" "${CORPUS_DIRECTORY}"
