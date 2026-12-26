@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import socket
@@ -631,6 +632,280 @@ def scrape_metrics(
         srv.wait(timeout=20)
 
 
+def in_catalog(path: pathlib.Path) -> str:
+    """A path as the catalog writes it: in quotes only when it has a blank."""
+    return f'"{path}"' if " " in str(path) else str(path)
+
+
+class Machine:
+    """One installation below a folder of its own. It can be lost and restored from its backup at the same paths."""
+
+    def __init__(self, fg: pathlib.Path, git: pathlib.Path, script: pathlib.Path, work: pathlib.Path, name: str) -> None:
+        self.fg, self.git, self.script, self.name, self.work = fg, git, script, name, work
+        self.base = work / f"machine-{name}"
+        self.backups = work / f"backups-{name}"
+        self.config = self.base / "etc/frankengit"
+        self.catalog = self.config / "repositories.table"
+        self.flags = ""
+        self.losses = 0
+        self.rows: list[dict[str, Any]] = []
+        self.env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(work)}
+        self.config.mkdir(parents=True)
+
+    def call(self, *words: Any) -> str:
+        rc, out, err, _ = run_cmd([str(w) for w in words], env=self.env)
+        assert rc == 0, f"{self.name}: {[str(w) for w in words[:4]]}: exit {rc}: {out}\n{err}"
+        return out
+
+    def repository(self, number: int, obj_format: str, credentials: pathlib.Path, named: pathlib.Path | None = None) -> None:
+        """Creates a repository with one commit. The catalog calls its credentials `named`, when that is another path."""
+        tenant, repo = TENANT_SHA1, f"{number:032x}"
+        source, store = self.work / f"source-{self.name}-{number}", self.base / f"srv/store{number}"
+        text = f"{self.name} {obj_format} {number}\n"
+        self.call(self.git, "init", "-q", "-b", "main", f"--object-format={obj_format}", source)
+        (source / "file").write_text(text, encoding="utf-8")
+        self.call(self.git, "-C", source, "add", "file")
+        self.call(self.git, "-C", source, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one")
+        store.parent.mkdir(parents=True, exist_ok=True)
+        self.call(self.fg, "init", store, tenant, repo, obj_format)
+        self.call(self.fg, "import", store, tenant, repo, PRINCIPAL, "seed", source)
+        found = json.loads(self.call(self.fg, "doctor", store, tenant, repo, "--json"))
+        incarnation = found["repository_incarnation"]
+        digest = sha256_bytes(OPERATOR_TOKEN.encode())
+        write_private(credentials, f"frankengit-http-credentials-v1 {tenant} {repo} {incarnation}\n{digest} {PRINCIPAL} read\n")
+        self.rows.append(
+            {
+                "route": f"/drill/{self.name}-{number}.git",
+                "line": f"{in_catalog(store)} {tenant} {repo} {incarnation} {in_catalog(named or credentials)} source -",
+                "store": store,
+                "text": text,
+            }
+        )
+
+    def configure(self) -> None:
+        lines = [f"{row['route']} {row['line']}" for row in self.rows]
+        write_private(self.catalog, "\n".join(["frankengit-http-repositories-v1", *lines]) + "\n")
+
+    def back_up(self, *, trace: pathlib.Path | None = None) -> tuple[int, dict[str, Any], str, int]:
+        env = {
+            **self.env,
+            "FG_BIN": str(self.fg),
+            "FG_CONFIG_DIR": str(self.config),
+            "FG_REPOSITORIES_FILE": str(self.catalog),
+            "FG_BACKUP_DIR": str(self.backups),
+            "FG_ALLOW_FLAGS": self.flags,
+        }
+        words = [str(self.script)]
+        if trace:
+            words = ["strace", "-f", "-y", "-o", str(trace), "-e", "trace=fsync,fdatasync,rename,renameat,renameat2", *words]
+        rc, _, err, ms = run_cmd(words, env=env)
+        receipt = self.backups / "latest-receipt.json"
+        assert receipt.is_file(), f"{self.name}: no receipt (exit {rc}): {err}"
+        return rc, json.loads(receipt.read_text(encoding="utf-8")), err, ms
+
+    def files(self) -> dict[pathlib.Path, tuple[str, bytes]]:
+        """What the installation consists of, apart from its repositories: links, and files with their modes."""
+        found: dict[pathlib.Path, tuple[str, bytes]] = {}
+        for path in sorted(self.base.rglob("*")):
+            if any(path.is_relative_to(row["store"]) for row in self.rows):
+                continue
+            if path.is_symlink():
+                found[path] = ("link", os.readlink(path).encode())
+            elif path.is_file():
+                found[path] = (oct(path.stat().st_mode & 0o777), path.read_bytes())
+        return found
+
+    def lose(self) -> None:
+        """Moves the whole installation away. Only the backups are left."""
+        self.losses += 1
+        self.base.rename(self.work / f"lost-{self.name}-{self.losses}")
+
+    def restore(self, receipt: dict[str, Any]) -> None:
+        """The steps of "Destroy-and-Restore Procedure" in docs/INSTALL_SINGLE_NODE.md, with the paths of the receipt."""
+        if "files_archive" in receipt:
+            assert sha256_file(pathlib.Path(receipt["files_archive"])) == receipt["files_sha256"]
+            self.call("tar", "-xzpf", receipt["files_archive"], "-C", "/")
+        assert sha256_file(pathlib.Path(receipt["metadata_archive"])) == receipt["metadata_sha256"]
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.call("tar", "-xzpf", receipt["metadata_archive"], "-C", self.config.parent)
+        for instance, entry in enumerate(receipt["repositories"], start=2):
+            store = next(row["store"] for row in self.rows if row["route"] == entry["route"])
+            store.parent.mkdir(parents=True, exist_ok=True)
+            self.call(
+                self.fg, "backup", "restore", entry["archive_path"], store, "--trusted-local",
+                "--expected-sha256", entry["archive_sha256"], "--destination-instance", instance,
+            )
+
+    def serve_and_clone(self) -> None:
+        """Starts a server with the catalog as it is now, and reads every repository with the token from before."""
+        port = free_port()
+        stop, clones = self.work / f"stop-{self.name}", self.work / f"clones-{self.name}"
+        server = subprocess.Popen(
+            [
+                str(self.fg), "serve-http", f"127.0.0.1:{port}", "--trusted-local",
+                "--repositories-file", str(self.catalog), "--continuous", "--stop-file", str(stop),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+        )
+        try:
+            assert server.stdout is not None and server.stderr is not None
+            ready = server.stdout.readline()
+            assert "smart_http_listening" in ready, f"{self.name}: no server: {ready!r} {server.stderr.read()}"
+            for number, row in enumerate(self.rows, start=1):
+                url, clone = f"http://127.0.0.1:{port}{row['route']}", clones / str(number)
+                header = f"http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"
+                self.call(self.git, "-c", header, "clone", "-q", url, clone)
+                assert (clone / "file").read_text(encoding="utf-8") == row["text"], row["route"]
+                refused, _ = http_req(f"{url}/info/refs?service=git-upload-pack", token="b" * 64)
+                assert refused == 401, f"{self.name}: a token that nobody has gets {refused}"
+        finally:
+            stop.write_text("stop\n", encoding="utf-8")
+            server.communicate(timeout=30)
+        assert server.returncode == 0, f"{self.name}: server exit {server.returncode}"
+
+
+def files_not_synced(trace: str, run_dir: pathlib.Path, receipt: pathlib.Path) -> list[str]:
+    """Which files and folders of a run were not written to the disk before its receipt appeared?"""
+    synced: set[str] = set()
+    begun: dict[str, str] = {}
+    for line in trace.splitlines():
+        process = line.split(" ", 1)[0]
+        if done := re.search(r"f(?:data)?sync\(\d+<(.+?)>\)\s+= 0", line):
+            synced.add(done[1])
+        elif start := re.search(r"f(?:data)?sync\(\d+<(.+?)> <unfinished", line):
+            begun[process] = start[1]
+        elif re.search(r"f(?:data)?sync resumed>\)\s+= 0", line):
+            synced.add(begun.pop(process))
+        elif "rename" in line and line.rstrip().endswith("= 0") and f'"{receipt}"' in line:
+            wanted = [run_dir, run_dir.parent, receipt.parent, *run_dir.rglob("*")]
+            return sorted(str(path) for path in wanted if str(path) not in synced)
+    raise AssertionError("the trace does not show how the receipt was put in place")
+
+
+def check_files_elsewhere(
+    fg_bin: pathlib.Path, git_bin: pathlib.Path, script: pathlib.Path, work: pathlib.Path, logger: StepLogger, results: dict[str, Any]
+) -> None:
+    """Catalogs, credentials and secrets outside the configuration folder: is the backup enough for a new machine?"""
+
+    def machine(name: str) -> Machine:
+        return Machine(fg_bin, git_bin, script, work, name)
+
+    inside = machine("inside")
+    inside.repository(1, "sha1", inside.config / "credentials/a")
+
+    outside = machine("outside")
+    outside.repository(1, "sha1", outside.base / "srv/secrets/a")
+
+    # Everything of `credentials` is behind two links. (The server refuses a table that is a link itself.)
+    folder = machine("folder")
+    folder.repository(1, "sha256", folder.base / "vault/2026/a", folder.config / "credentials/a")
+    (folder.base / "vault/current").symlink_to("2026")
+    (folder.config / "credentials").symlink_to("../../vault/current")
+
+    catalog = machine("catalog")
+    catalog.catalog = catalog.base / "srv/tables/repositories.table"
+    catalog.repository(1, "sha1", catalog.config / "credentials/a")
+    catalog.repository(2, "sha256", catalog.base / "srv/the secrets/b")
+    secret = write_private(catalog.base / "srv/proxy/secret", f"sha256:{'ab' * 32}\n")
+    profile = write_private(
+        catalog.base / "srv/proxy/profile",
+        "frankengit-trusted-proxy-profile-v1\nmode=authenticated_proxy\nbind=10.0.0.10:8443\nallow_cidr=10.0.0.0/24\n"
+        f"proxy_header=X-FrankenGit-Proxy-Auth\nproxy_secret_file={secret}\nforwarded_headers=proto_and_host\n",
+    )
+    catalog.flags = f"--allow-source --trusted-proxy-profile {profile}"
+
+    # The whole configuration folder is a link, as with configuration management that switches between versions.
+    linked = machine("linked")
+    linked.repository(1, "sha256", linked.config / "credentials/a")
+    linked.config.rename(linked.base / "etc/frankengit-7")
+    linked.config.symlink_to("frankengit-7")
+
+    for case, second_archive in ((inside, False), (outside, True), (folder, True), (catalog, True), (linked, False)):
+        case.configure()
+        rc, receipt, err, ms = case.back_up()
+        covered = receipt["single_repo_backup_exclusions_covered"]
+        assert rc == 0 and receipt["complete"] is True and receipt["omitted"] == [], f"{case.name}: exit {rc}: {receipt['omitted']} {err}"
+        assert {"credential_tables", "http_catalog", "installation_config"} <= set(covered), covered
+        assert ("trusted_proxy" in covered) == (case is catalog), covered
+        assert ("files_archive" in receipt) == second_archive, sorted(receipt)
+
+        before = case.files()
+        case.lose()
+        case.restore(receipt)
+        after = case.files()
+        if case is linked:
+            # The folder comes back under its configured name; the name behind the link is not needed any more.
+            assert before.pop(case.config) == ("link", b"frankengit-7")
+            before = {case.config / path.relative_to(case.base / "etc/frankengit-7"): what for path, what in before.items()}
+        assert after == before, f"{case.name}: {sorted(str(path) for path, _ in set(before.items()) ^ set(after.items()))}"
+        case.serve_and_clone()
+        logger.record(
+            object_format="+".join(row["text"].split()[1] for row in case.rows),
+            step_input=f"files_{case.name}_backup_loss_restore_serve",
+            expected="exit=0,complete=true,same files and modes,old token accepted,other token refused",
+            actual=f"rc={rc},complete={receipt['complete']},files={len(after)},repositories={len(case.rows)},second_archive={second_archive}",
+            exit_code=rc,
+            elapsed_ms=ms,
+        )
+    results["files_elsewhere_restored"] = True
+
+    # The credentials of the restored machine are missing, or cannot be read: the backup must say so.
+    table = outside.base / "srv/secrets/a"
+    aside = table.with_name("moved")
+    complete_at = outside.back_up()[1]["last_complete_created_at_unix"]
+    for fault in ("missing", "unreadable", "none"):
+        if fault == "missing":
+            table.rename(aside)
+        elif fault == "unreadable":
+            table.chmod(0)
+        rc, receipt, err, ms = outside.back_up()
+        covered = receipt["single_repo_backup_exclusions_covered"]
+        if fault == "none":
+            assert rc == 0 and receipt["complete"] is True and "credential_tables" in covered, f"{receipt['omitted']} {err}"
+        else:
+            named = [entry["item"] for entry in receipt["omitted"] if str(table) in entry["reason"]]
+            assert rc != 0 and receipt["complete"] is False, f"{fault}: exit {rc}, {receipt['omitted']}"
+            assert "credential_tables" in named and "credential_tables" not in covered, f"{fault}: {receipt['omitted']} {covered}"
+            assert receipt["last_complete_created_at_unix"] == complete_at, fault
+            assert str(table) in err, f"{fault}: the journal does not name the file: {err}"
+        logger.record(
+            object_format="sha1",
+            step_input=f"files_outside_credentials_fault_{fault}",
+            expected="complete=true" if fault == "none" else "exit!=0,complete=false,credential_tables omitted and not covered",
+            actual=f"rc={rc},complete={receipt['complete']},omitted={sorted({entry['item'] for entry in receipt['omitted']})}",
+            exit_code=rc,
+            elapsed_ms=ms,
+        )
+        if fault == "missing":
+            aside.rename(table)
+        elif fault == "unreadable":
+            table.chmod(0o600)
+    results["files_elsewhere_faults"] = True
+
+    # A receipt must not outlive what it describes: every file of the run is on the disk before the receipt is.
+    trace = work / "backup.strace"
+    rc, receipt, err, ms = catalog.back_up(trace=trace)
+    assert rc == 0, f"traced backup: exit {rc}: {err}"
+    run_dir = pathlib.Path(receipt["metadata_archive"]).parent
+    text = trace.read_text(encoding="utf-8", errors="replace")
+    missing = files_not_synced(text, run_dir, catalog.backups / "latest-receipt.json")
+    assert missing == [], f"not written to the disk before the receipt: {missing}"
+    count = sum(1 for _ in run_dir.rglob("*"))
+    assert count >= 4, f"only {count} files in {run_dir}"
+    logger.record(
+        object_format="sha1+sha256",
+        step_input="files_synced_before_the_receipt",
+        expected="every file and folder of the run synced before the receipt is renamed into place",
+        actual=f"entries={count},not_synced={len(missing)}",
+        exit_code=rc,
+        elapsed_ms=ms,
+    )
+    results["files_synced_before_receipt"] = True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fg", required=True)
@@ -639,6 +914,7 @@ def main() -> int:
     ap.add_argument("--work", required=True)
     ap.add_argument("--summary", required=True)
     ap.add_argument("--ndjson", required=True)
+    ap.add_argument("--only-elsewhere", action="store_true", help="only the files outside the configuration folder; the suite refuses such a summary")
     args = ap.parse_args()
 
     fg_bin = pathlib.Path(args.fg).resolve()
@@ -656,6 +932,10 @@ def main() -> int:
 
     logger = StepLogger(sha=git_head_sha(repo_root), fg_digest=sha256_file(fg_bin))
     results: dict[str, Any] = {}
+
+    check_files_elsewhere(fg_bin, git_bin, installed_script, work, logger, results)
+    if args.only_elsewhere:
+        return finish(args, logger, results)
 
     # -----------------------------------------------------------------------
     # AC 1: Full round-trip backup + restore + byte-for-byte comparison (SHA-1 & SHA-256)
@@ -1472,6 +1752,10 @@ def main() -> int:
         )
         results["ac8_promtool"] = True
 
+    return finish(args, logger, results)
+
+
+def finish(args: argparse.Namespace, logger: StepLogger, results: dict[str, Any]) -> int:
     # Write NDJSON log and summary; verify zero secrets or repository/tenant IDs leaked!
     ndjson_path = pathlib.Path(args.ndjson)
     ndjson_path.parent.mkdir(parents=True, exist_ok=True)

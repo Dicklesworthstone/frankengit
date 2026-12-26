@@ -13,6 +13,14 @@ use fgit_schema::json as bounded_json;
 
 /// Maximum accepted size of `latest-receipt.json` (256 KiB).
 pub const MAX_INSTALLATION_RECEIPT_BYTES: usize = 256 * 1024;
+/// The limits for requests stop at 2,048 values. A receipt has about 35 for each repository and four
+/// for each omitted item, and a catalog may have 64 repositories.
+const RECEIPT_LIMITS: bounded_json::Limits = bounded_json::Limits {
+    input: MAX_INSTALLATION_RECEIPT_BYTES,
+    nodes: 16_384,
+    items: 1_024,
+    ..bounded_json::REQUEST_LIMITS
+};
 /// Default archive byte floor (1 GiB) and documented hard ceiling (1 TiB).
 pub const DEFAULT_DERIVED_ARCHIVE_BYTES: u64 = 1_u64 << 30;
 pub const MAX_DERIVED_ARCHIVE_BYTES: u64 = 1_u64 << 40;
@@ -230,11 +238,7 @@ pub struct RestoreDrillSummary {
 pub fn parse_installation_backup_receipt(
     bytes: &[u8],
 ) -> Result<ParsedBackupReceipt, &'static str> {
-    let limits = bounded_json::Limits {
-        input: MAX_INSTALLATION_RECEIPT_BYTES,
-        ..bounded_json::REQUEST_LIMITS
-    };
-    let value = bounded_json::parse_with(bytes, limits)?;
+    let value = bounded_json::parse_with(bytes, RECEIPT_LIMITS)?;
     let obj = value.object().ok_or("expected_json_object")?;
 
     let created_at_unix = obj

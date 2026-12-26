@@ -348,8 +348,25 @@ second, verified against the captured authority head):
    `0600`) containing `/etc/frankengit` (`installation.conf`, `frankengit.env`,
    `repositories.table`, `credentials/`, `setup-token.json`, `release/`), plus
    optional `account-state.tar.gz` (`FG_ACCOUNT_STATE_DIR`) and
-   `ssh-host-keys.tar.gz` (`FG_SSH_HOST_KEY_DIR`) when those directories exist.
-5. **Rotation restore drill**: each run selects one repository archive in
+   `ssh-host-keys.tar.gz` (`FG_SSH_HOST_KEY_DIR`). A configured directory that
+   does not exist makes the backup incomplete.
+5. **Files outside these directories** (`installation-files.tar.gz`, mode
+   `0600`, only when there are any). The installation may name files anywhere:
+   the catalog (`FG_REPOSITORIES_FILE`), a credential table in a catalog row,
+   the files in `installation.conf` (`catalog_file`, `env_file`,
+   `setup_token_file`, `artifact_manifest_file`, `artifact_manifest_pubkey`,
+   `entitlement_file`, `ssh_host_key_file`), the trusted proxy profile and its
+   secret, and `--entitlement-file` in `FG_ALLOW_FLAGS`. A symbolic link is
+   followed, and each link on the way is archived too. The names in the archive
+   are relative to `/`. If `/etc/frankengit` itself is a link, the content of
+   the directory behind it is archived under the name `frankengit`.
+6. **Check of an unpacked copy.** The script unpacks these archives into its
+   private staging directory and looks up every named file in the copy. Only an
+   item that is there with the same content is listed in
+   `"single_repo_backup_exclusions_covered"`. A file that is missing,
+   unreadable, or different is listed in `"omitted"`. When a file changes while
+   the archives are written, the script writes them again, up to three times.
+7. **Rotation restore drill**: each run selects one repository archive in
    rotation (preferring never-proven or oldest-proven repositories; verifying
    the previously written retained archive when still present on disk so
    post-write corruption is caught), checks available scratch space first
@@ -357,8 +374,9 @@ second, verified against the captured authority head):
    insufficient), restores into a private scratch directory, verifies the
    restored authority head generation, Git object count, LFS companion, and
    custody payloads, and removes only that scratch directory.
-6. **Atomic completeness receipt** (`/var/backups/frankengit/latest-receipt.json`,
-   `schema_version: 2`): always published atomically with `"complete": true|false`,
+8. **Atomic completeness receipt** (`/var/backups/frankengit/latest-receipt.json`,
+   `schema_version: 2`): published after every file of the run has been written
+   to the disk (`fsync`), always atomically, with `"complete": true|false`,
    an `"omitted"` list naming every omitted item and exact reason,
    `"last_complete_created_at_unix"` (preserving the previous complete backup's
    timestamp when a run is incomplete), and per-repository
@@ -367,11 +385,47 @@ second, verified against the captured authority head):
    Legacy v1 receipts lacking `"complete"` are reported as `"completeness unknown"`
    and never treated as complete.
 
+These things are not part of the backup, so keep a copy of them elsewhere:
+
+- the systemd units and your changes to them,
+- the configuration of the reverse proxy and its TLS certificates,
+- the receipts in `--import-receipts-dir`,
+- a directory outside `/etc/frankengit` that a symbolic link in
+  `/etc/frankengit` leads to, if no setting names a file in it. The backup is
+  then incomplete, and the receipt names the link.
+
+Two settings in `FG_ALLOW_FLAGS` are only checked: the repository of
+`--identity-storage-root` must be in the catalog, and `--capacity-state-dir`
+must lie in one of the archived directories. Otherwise the backup is incomplete.
+
 Verify backup completeness, freshness, and restore-drill status at any time with:
 
 ```bash
 sudo -u frankengit /usr/local/bin/fg doctor --installation /etc/frankengit --json
 ```
+
+### Space for backups
+
+Every run is a full copy: all repositories, LFS objects, release assets,
+attachments and artifacts. The script never removes an old run. At the end it
+prints a warning when the backup volume has less room left than this run took
+plus a quarter. The next run would then probably fail.
+
+Look at the sizes, and decide how many runs you want to keep:
+
+```bash
+sudo du -sh /var/backups/frankengit/runs/*
+df -h /var/backups/frankengit
+```
+
+Before you remove a run, look into `latest-receipt.json`:
+
+- Keep the run that `"run_id"` names.
+- If `"complete"` is `false`, also keep the newest complete run. Its time is in
+  `"last_complete_created_at_unix"`; the directories in `runs/` are named by
+  the UTC time.
+- The restore drill reads the archive of the previous run. Without it the drill
+  checks the archive of the current run instead.
 
 ### Destroy-and-Restore Procedure
 
@@ -382,14 +436,23 @@ complete backup run directory `/var/backups/frankengit/runs/<RUN_ID>`:
 2. Confirm `"complete": true` in `latest-receipt.json` and verify every
    recorded SHA-256 (`archive_sha256` for each `.fgsrc`, `lfs_archive_sha256`
    for each `.fglf` companion, `custody_manifest_sha256` for each
-   `custody-manifest.json`, and `metadata_sha256` for
-   `installation-metadata.tar.gz`).
+   `custody-manifest.json`, `metadata_sha256` for
+   `installation-metadata.tar.gz`, and `files_sha256`, `account_state_sha256`
+   and `ssh_host_keys_sha256` when the receipt has them).
 3. Restore `/etc/frankengit` from `installation-metadata.tar.gz` preserving mode
    `0600` on every private file (and, if configured, extract optional
    `account-state.tar.gz` and `ssh-host-keys.tar.gz` to their parent directories):
    ```bash
    sudo tar -xzpf /var/backups/frankengit/runs/<RUN_ID>/installation-metadata.tar.gz -C /etc
    ```
+   When the run has an `installation-files.tar.gz`, restore the files outside
+   `/etc/frankengit` to their old places:
+   ```bash
+   sudo tar -xzpf /var/backups/frankengit/runs/<RUN_ID>/installation-files.tar.gz -C /
+   ```
+   `tar` restores the owner and the mode of these files. It creates missing
+   directories on the way as `root` with mode `0755`; give them the mode they
+   had before.
 4. For each repository entry in `latest-receipt.json`, restore its verified
    canonical state (and optional LFS companion) into an empty new root
    `/var/lib/frankengit/<tenant>-<repo>` using `fg backup restore` with the

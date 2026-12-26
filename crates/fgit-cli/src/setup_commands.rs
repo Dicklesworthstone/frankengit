@@ -577,11 +577,13 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
          FG_REPOSITORIES_FILE={}\n\
          FG_STOP_FILE={}\n\
          FG_BACKUP_RECEIPT_FILE={}\n\
+         FG_CONFIG_DIR={}\n\
          FG_ALLOW_FLAGS=--allow-receive --allow-issues --allow-outcomes --allow-pulls --allow-source\n",
         options.listen_address,
         catalog_file.display(),
         options.stop_file.display(),
         options.backup_receipt_file.display(),
+        options.config_dir.display(),
     );
     write_atomic(&env_file, env_body.as_bytes(), 0o600)?;
 

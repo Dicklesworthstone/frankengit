@@ -239,6 +239,11 @@ fn setup_token_claims_once_and_refuses_reuse_expiry_and_tampering() {
     })
     .unwrap();
 
+    // The backup script reads this file. Without the folder it would archive `/etc/frankengit`.
+    let environment = fs::read_to_string(&init.env_file).unwrap();
+    let folder = format!("FG_CONFIG_DIR={}", init.config_dir.display());
+    assert!(environment.lines().any(|line| line == folder));
+
     // Tampered token string refused before claiming.
     let mut bad_token = init.setup_token.clone();
     let replacement = if bad_token.ends_with('0') { '1' } else { '0' };

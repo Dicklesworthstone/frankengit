@@ -402,6 +402,16 @@ impl HttpTrustedProxyProfile {
         Ok(parsed)
     }
 
+    /// The private file with the secret that the proxy presents, when the profile names one.
+    /// A backup of the installation needs it as much as the profile itself.
+    #[must_use]
+    pub fn secret_file(&self) -> Option<&Path> {
+        match &self.secret_source {
+            Some(SecretSource::SecretFile(path)) => Some(path),
+            Some(_) | None => None,
+        }
+    }
+
     #[must_use]
     pub const fn mode(&self) -> TrustedProxyMode {
         self.mode

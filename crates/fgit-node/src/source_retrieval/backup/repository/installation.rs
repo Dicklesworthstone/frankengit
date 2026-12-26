@@ -6,7 +6,7 @@
 //! and `fg doctor --installation` (`frankengit-installation-backup-complete-utb5q`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -97,6 +97,82 @@ fn read_json_object(path: &Path) -> Option<bounded_json::Object> {
         bounded_json::Value::Object(obj) => Some(obj),
         _ => None,
     }
+}
+
+/// What `fg backup installation-files prove` printed.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct FilesProof {
+    covered: Vec<String>,
+    missing: Vec<(String, String)>,
+}
+
+fn read_files_proof(path: &Path) -> Result<FilesProof, String> {
+    let bytes = crate::bounded_file::read_regular_bytes(
+        path,
+        MAX_HELPER_FILE_BYTES,
+        "result of installation-files prove",
+    )?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "installation-files prove: not UTF-8")?;
+    let mut proof = FilesProof::default();
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '\t');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("covered"), Some(item), None) => proof.covered.push(item.to_owned()),
+            (Some("omitted" | "unmatched"), Some(item), Some(reason)) => {
+                proof.missing.push((item.to_owned(), reason.to_owned()));
+            }
+            // The installation names a file that it does not need and does not have.
+            (Some("absent"), Some(_), Some(_)) => {}
+            _ => {
+                return Err(format!(
+                    "installation-files prove: unexpected line {line:?}"
+                ));
+            }
+        }
+    }
+    // An empty file would otherwise pass as a backup without any loss.
+    if proof.covered.is_empty() && proof.missing.is_empty() {
+        return Err("installation-files prove: no result".into());
+    }
+    Ok(proof)
+}
+
+/// Writes every file and folder of a finished run to the disk, then the folders that hold it.
+fn sync_run(run_dir: &Path) -> Result<(), String> {
+    fn told(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+        move |e| format!("cannot write {} to the disk: {e}", path.display())
+    }
+    let mut folders = vec![run_dir.to_path_buf()];
+    let mut next = 0;
+    while let Some(folder) = folders.get(next).cloned() {
+        next += 1;
+        for entry in fs::read_dir(&folder).map_err(told(&folder))? {
+            let path = entry.map_err(told(&folder))?.path();
+            let kind = fs::symlink_metadata(&path).map_err(told(&path))?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                File::open(&path)
+                    .and_then(|file| file.sync_all())
+                    .map_err(told(&path))?;
+            }
+        }
+    }
+    // A folder after everything in it: its own entry is written with the folder above.
+    for folder in folders.iter().rev() {
+        sync_directory(folder).map_err(told(folder))?;
+    }
+    // `runs/` got this folder by a rename; on the first run it is new itself, and so is the folder
+    // above it.
+    for (depth, folder) in run_dir.ancestors().skip(1).take(3).enumerate() {
+        match sync_directory(folder) {
+            Ok(()) => {}
+            // The third one belongs to the machine; the service may not be allowed to open it.
+            Err(e) if depth == 2 && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(told(folder)(e)),
+        }
+    }
+    Ok(())
 }
 
 fn collect_repo_indices(repos_dir: &Path) -> Result<Vec<String>, String> {
@@ -392,6 +468,7 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
     let mut run_dir: Option<PathBuf> = None;
     let mut repos_dir: Option<PathBuf> = None;
     let mut metadata_file: Option<PathBuf> = None;
+    let mut files_proof: Option<PathBuf> = None;
     let mut drill_file: Option<PathBuf> = None;
     let mut max_unproven_days = DEFAULT_MAX_UNPROVEN_DAYS;
 
@@ -412,6 +489,7 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
             "--run-dir" => run_dir = Some(PathBuf::from(val)),
             "--repos-dir" => repos_dir = Some(PathBuf::from(val)),
             "--metadata-file" => metadata_file = Some(PathBuf::from(val)),
+            "--files-proof" => files_proof = Some(PathBuf::from(val)),
             "--drill-file" => drill_file = Some(PathBuf::from(val)),
             "--max-unproven-days" => {
                 max_unproven_days = val
@@ -461,23 +539,45 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
         .cloned();
     let drill_detail = drill_kv.as_ref().and_then(|m| m.get("detail")).cloned();
 
+    let installation_omits = |item: &str, reason: &str| {
+        format!(
+            "{{\"scope\":\"installation\",\"item\":{},\"reason\":{}}}",
+            quote(item),
+            quote(reason)
+        )
+    };
     let mut global_omitted_json: Vec<String> = Vec::new();
     let global_omitted_path = repos_dir.join("global.omitted");
-    if global_omitted_path.is_file()
-        && let Ok(text) = fs::read_to_string(&global_omitted_path)
-    {
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    if global_omitted_path.is_file() {
+        let bytes = crate::bounded_file::read_regular_bytes(
+            &global_omitted_path,
+            MAX_HELPER_FILE_BYTES,
+            "list of omitted items",
+        )?;
+        for line in String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
             let (item, reason) = line.split_once('\t').unwrap_or(("installation", line));
-            global_omitted_json.push(format!(
-                "{{\"scope\":\"installation\",\"item\":{},\"reason\":{}}}",
-                quote(item),
-                quote(reason)
-            ));
+            global_omitted_json.push(installation_omits(item, reason));
         }
     }
 
-    let mut covered_exclusions: Vec<&'static str> =
-        vec!["installation_config", "http_catalog", "credential_tables"];
+    // Only what `installation-files prove` found in an unpacked copy of the archives is covered.
+    let mut covered_exclusions: Vec<String> = Vec::new();
+    match &files_proof {
+        Some(path) => {
+            let proof = read_files_proof(path)?;
+            covered_exclusions.extend(proof.covered);
+            for (item, reason) in &proof.missing {
+                global_omitted_json.push(installation_omits(item, reason));
+            }
+        }
+        None => global_omitted_json.push(installation_omits(
+            "installation_files",
+            "no unpacked copy of the archives was checked against this installation",
+        )),
+    }
     let mut any_lfs_backed_up = false;
     let mut any_custody_backed_up = false;
     let mut any_wf_backed_up = false;
@@ -718,7 +818,6 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
             .get("account_state_sha256")
             .filter(|v| !v.is_empty()),
     ) {
-        covered_exclusions.push("setup_account_state");
         extra_meta.push_str(&format!(
             ",\"account_state_archive\":{},\"account_state_sha256\":{}",
             quote(acct_arc),
@@ -733,21 +832,34 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
             .get("ssh_host_keys_sha256")
             .filter(|v| !v.is_empty()),
     ) {
-        covered_exclusions.push("ssh_host_keys");
         extra_meta.push_str(&format!(
             ",\"ssh_host_keys_archive\":{},\"ssh_host_keys_sha256\":{}",
             quote(ssh_arc),
             quote(ssh_sha)
         ));
     }
+    if let (Some(files_arc), Some(files_sha)) = (
+        meta_kv.get("files_archive").filter(|v| !v.is_empty()),
+        meta_kv.get("files_sha256").filter(|v| !v.is_empty()),
+    ) {
+        extra_meta.push_str(&format!(
+            ",\"files_archive\":{},\"files_sha256\":{},\"files_bytes\":{}",
+            quote(files_arc),
+            quote(files_sha),
+            meta_kv
+                .get("files_bytes")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        ));
+    }
     if any_lfs_backed_up {
-        covered_exclusions.push("lfs_custody");
+        covered_exclusions.push("lfs_custody".to_owned());
     }
     if any_custody_backed_up {
-        covered_exclusions.push("forge_custody_releases_and_attachments");
+        covered_exclusions.push("forge_custody_releases_and_attachments".to_owned());
     }
     if any_wf_backed_up {
-        covered_exclusions.push("workflow_artifacts");
+        covered_exclusions.push("workflow_artifacts".to_owned());
     }
 
     let complete =
@@ -788,7 +900,7 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
         ),
     };
 
-    let covered_json: Vec<String> = covered_exclusions.into_iter().map(quote).collect();
+    let covered_json: Vec<String> = covered_exclusions.iter().map(|item| quote(item)).collect();
     let last_complete_json = last_complete_ts.map_or_else(|| "null".to_owned(), |t| t.to_string());
 
     let receipt_json = format!(
@@ -816,6 +928,12 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
         extra_meta,
         covered_json.join(","),
     );
+
+    // `/metrics`, `fg doctor` and the next run read the receipt through this parser.
+    parse_installation_backup_receipt(receipt_json.as_bytes())
+        .map_err(|cause| format!("the receipt would not be readable: {cause}"))?;
+    // The receipt vouches for the archives, so they have to be on the disk before it.
+    sync_run(&run_dir)?;
 
     if let Some(parent) = receipt_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -851,7 +969,12 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
             receipt_path.display()
         )
     })?;
-    let _ = sync_directory(parent);
+    sync_directory(parent).map_err(|e| {
+        format!(
+            "backup receipt {} is in place, but a power cut may still undo it: {e}",
+            receipt_path.display()
+        )
+    })?;
 
     output
         .write_all(receipt_json.as_bytes())
@@ -864,3 +987,6 @@ pub(super) fn run_emit_receipt(args: &[String], output: &mut impl Write) -> Resu
         Err("installation backup incomplete; published receipt with complete=false and omitted items".into())
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

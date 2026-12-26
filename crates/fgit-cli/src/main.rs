@@ -1326,11 +1326,20 @@ fn cmd_backup(arguments: &[String]) -> ExitCode {
             &arguments[1..]
         };
     use fgit_node::source_retrieval::backup;
-    match backup::run_with_timeout(
-        slice,
-        &mut std::io::stdout().lock(),
-        fgit_cli::command_timeout_override_duration(),
-    ) {
+    let mut output = std::io::stdout().lock();
+    let done = if slice
+        .first()
+        .is_some_and(|word| fgit_cli::installation_files::answers(word))
+    {
+        fgit_cli::installation_files::run(slice, &mut output)
+    } else {
+        backup::run_with_timeout(
+            slice,
+            &mut output,
+            fgit_cli::command_timeout_override_duration(),
+        )
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{}", backup::error_json(&error));

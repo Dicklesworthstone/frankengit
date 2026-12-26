@@ -17,7 +17,10 @@
 #      against the captured `.fgsrc` authority head from `<storage-root>/forge-custody`
 #      (release assets + attachments) and optional `FG_WORKFLOW_ARTIFACT_ROOT`.
 #   4. Archives `/etc/frankengit` (mode 0600) plus optional account state and
-#      SSH host keys.
+#      SSH host keys, and in a second archive every file that the installation
+#      names elsewhere (catalog, credential tables, proxy secret, ...). Unpacks
+#      a copy and looks up every one of these files in it: only what is found
+#      there with the same content is called covered.
 #   5. Runs a rotation restore drill against one repository archive in a
 #      private scratch directory (skipping cleanly when scratch space is low),
 #      verifying restored head generation, object count, LFS, and custody, then
@@ -39,6 +42,8 @@ BACKUP_DIR="${FG_BACKUP_DIR:-/var/backups/frankengit}"
 RECEIPT_FILE="${FG_BACKUP_RECEIPT_FILE:-${BACKUP_DIR}/latest-receipt.json}"
 ACCOUNT_STATE_DIR="${FG_ACCOUNT_STATE_DIR:-}"
 SSH_HOST_KEY_DIR="${FG_SSH_HOST_KEY_DIR:-}"
+[[ "$ACCOUNT_STATE_DIR" != "/" ]] && ACCOUNT_STATE_DIR="${ACCOUNT_STATE_DIR%/}"
+[[ "$SSH_HOST_KEY_DIR" != "/" ]] && SSH_HOST_KEY_DIR="${SSH_HOST_KEY_DIR%/}"
 WORKFLOW_ARTIFACT_ROOT="${FG_WORKFLOW_ARTIFACT_ROOT:-}"
 RESTORE_DRILL_SCRATCH_ROOT="${FG_RESTORE_DRILL_SCRATCH_DIR:-${BACKUP_DIR}/.restore-drill-scratch}"
 [[ "$RESTORE_DRILL_SCRATCH_ROOT" != "/" ]] && RESTORE_DRILL_SCRATCH_ROOT="${RESTORE_DRILL_SCRATCH_ROOT%/}"
@@ -105,27 +110,22 @@ trap cleanup EXIT INT TERM
 mkdir -p "$staging_dir" "$state_dir"
 chmod 0700 "$staging_dir" "$state_dir"
 
+# One line out of a file with an error message, for the journal and the receipt.
+one_line() {
+  tr '\n\t' '  ' < "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# The catalog is read by the parser of the server, which also knows quoted paths with blanks.
+catalog_rows="${state_dir}/catalog.tsv"
+catalog_file_now="$(readlink -f -- "$CATALOG_FILE")"
+if ! "$FG_BIN" backup installation-catalog "$catalog_file_now" > "$catalog_rows" 2> "${state_dir}/catalog.err"; then
+  echo "frankengit-backup: invalid catalog ${CATALOG_FILE}: $(one_line "${state_dir}/catalog.err")" >&2
+  exit 1
+fi
+
 repo_count=0
-saw_header=0
 
-while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-  line="$(printf '%s' "$raw_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  [[ -z "$line" || "$line" == \#* ]] && continue
-  if (( saw_header == 0 )); then
-    if [[ "$line" != "frankengit-http-repositories-v1" ]]; then
-      echo "frankengit-backup: invalid catalog header: $line" >&2
-      exit 1
-    fi
-    saw_header=1
-    continue
-  fi
-
-  read -r route root tenant repo incarnation creds services lfs_root extra <<< "$line"
-  if [[ -z "${creds:-}" || -z "${services:-}" || -z "${lfs_root:-}" || -n "${extra:-}" ]]; then
-    echo "frankengit-backup: malformed catalog row: $line" >&2
-    exit 1
-  fi
-
+while IFS=$'\t' read -r route root tenant repo incarnation _ lfs_root; do
   repo_count=$((repo_count + 1))
   idx="$(printf '%04d' "$repo_count")"
   lfs_configured="false"
@@ -249,59 +249,118 @@ EOF
     printf 'custody_payloads\t%s\n' "${err_msg:-custody export failed}" >> "${state_dir}/repo-${idx}.omitted"
     continue
   fi
-done < "$CATALOG_FILE"
+done < "$catalog_rows"
 
-if (( repo_count == 0 )); then
-  echo "frankengit-backup: catalog declared zero repositories" >&2
-  exit 1
+# 4. Capture what single-repo `fg backup export` leaves out: the configuration folder, the optional
+#    account state and SSH host keys, and every other file that the installation names.
+note_omitted() { # <item> <reason>
+  echo "frankengit-backup: $1: $2" >&2
+  printf '%s\t%s\n' "$1" "$2" >> "${state_dir}/global.omitted"
+}
+
+if [[ -n "$ACCOUNT_STATE_DIR" && ! -d "$ACCOUNT_STATE_DIR" ]]; then
+  note_omitted setup_account_state "configured FG_ACCOUNT_STATE_DIR missing at $ACCOUNT_STATE_DIR"
+  ACCOUNT_STATE_DIR=""
+fi
+if [[ -n "$SSH_HOST_KEY_DIR" && ! -d "$SSH_HOST_KEY_DIR" ]]; then
+  note_omitted ssh_host_keys "configured FG_SSH_HOST_KEY_DIR missing at $SSH_HOST_KEY_DIR"
+  SSH_HOST_KEY_DIR=""
 fi
 
-# 4. Capture whole-installation metadata (excluded from single-repo `fg backup export`).
-meta_archive="${staging_dir}/installation-metadata.tar.gz"
-tar -czf "$meta_archive" -C "$(dirname "$CONFIG_DIR")" "$(basename "$CONFIG_DIR")"
-chmod 0600 "$meta_archive"
-read -r meta_sha _ < <(sha256sum "$meta_archive")
-meta_bytes="$(stat -c%s "$meta_archive")"
+installation=(
+  --config-dir "$CONFIG_DIR"
+  --catalog "$CATALOG_FILE"
+  --allow-flags "${FG_ALLOW_FLAGS:-}"
+  --account-state-dir "$ACCOUNT_STATE_DIR"
+  --ssh-host-key-dir "$SSH_HOST_KEY_DIR"
+  --data-location "$BACKUP_DIR"
+  --data-location "$WORKFLOW_ARTIFACT_ROOT"
+)
 
-acct_archive_rel=""
-acct_sha=""
-if [[ -n "$ACCOUNT_STATE_DIR" ]]; then
-  if [[ -d "$ACCOUNT_STATE_DIR" ]]; then
-    acct_archive="${staging_dir}/account-state.tar.gz"
-    tar -czf "$acct_archive" -C "$(dirname "$ACCOUNT_STATE_DIR")" "$(basename "$ACCOUNT_STATE_DIR")"
-    chmod 0600 "$acct_archive"
-    read -r acct_sha _ < <(sha256sum "$acct_archive")
-    acct_archive_rel="account-state.tar.gz"
-  else
-    echo "frankengit-backup: configured FG_ACCOUNT_STATE_DIR missing at $ACCOUNT_STATE_DIR" >&2
-    printf 'account_state\tconfigured FG_ACCOUNT_STATE_DIR missing at %s\n' "$ACCOUNT_STATE_DIR" >> "${state_dir}/global.omitted"
+# Archives one folder under its configured name and unpacks it where a restore puts it.
+capture_folder() { # <item> <folder> <archive name>
+  local item="$1" folder="$2" archive="${staging_dir}/$3" parent name member
+  parent="$(dirname -- "$folder")"
+  name="$(basename -- "$folder")"
+  member="$name"
+  # `tar` stores a link as a link; with `/.` it stores the content of the folder behind it.
+  [[ -L "$folder" ]] && member="${name}/."
+  if ! tar -czf "$archive" -C "$parent" -- "$member" 2> "${attempt_dir}/tar.err"; then
+    printf '%s\ttar: %s\n' "$item" "$(one_line "${attempt_dir}/tar.err")" >> "${attempt_dir}/omitted"
   fi
-fi
+  parent="$(readlink -f -- "$parent")"
+  mkdir -p "${attempt_dir}/copy${parent}"
+  unpack "$item" "$archive" "${attempt_dir}/copy${parent}"
+}
 
-ssh_archive_rel=""
-ssh_sha=""
-if [[ -n "$SSH_HOST_KEY_DIR" ]]; then
-  if [[ -d "$SSH_HOST_KEY_DIR" ]]; then
-    ssh_archive="${staging_dir}/ssh-host-keys.tar.gz"
-    tar -czf "$ssh_archive" -C "$(dirname "$SSH_HOST_KEY_DIR")" "$(basename "$SSH_HOST_KEY_DIR")"
-    chmod 0600 "$ssh_archive"
-    read -r ssh_sha _ < <(sha256sum "$ssh_archive")
-    ssh_archive_rel="ssh-host-keys.tar.gz"
-  else
-    echo "frankengit-backup: configured FG_SSH_HOST_KEY_DIR missing at $SSH_HOST_KEY_DIR" >&2
-    printf 'ssh_host_keys\tconfigured FG_SSH_HOST_KEY_DIR missing at %s\n' "$SSH_HOST_KEY_DIR" >> "${state_dir}/global.omitted"
+unpack() { # <item> <archive> <folder>
+  if ! tar -xzpf "$2" -C "$3" 2> "${attempt_dir}/tar.err"; then
+    printf '%s\tunpacking %s: %s\n' "$1" "$(basename -- "$2")" "$(one_line "${attempt_dir}/tar.err")" >> "${attempt_dir}/omitted"
   fi
+}
+
+# A file that changes while `tar` reads the folders gives a copy that differs from the installation,
+# so everything is archived again, up to three times.
+files_proof=""
+for attempt in 1 2 3; do
+  attempt_dir="${state_dir}/files-${attempt}"
+  mkdir -p "${attempt_dir}/copy"
+  : > "${attempt_dir}/omitted"
+  rm -f -- "${staging_dir}/installation-files.tar.gz" # an earlier attempt may have named more files
+
+  # The files elsewhere come first: links in the folders may lead to them.
+  if ! "$FG_BIN" backup installation-files list "${installation[@]}" > "${attempt_dir}/names" 2> "${attempt_dir}/list.err"; then
+    printf 'installation_files\t%s\n' "$(one_line "${attempt_dir}/list.err")" >> "${attempt_dir}/omitted"
+  fi
+  if [[ -s "${attempt_dir}/names" ]]; then
+    if ! tar -czf "${staging_dir}/installation-files.tar.gz" -C / --null --no-recursion --verbatim-files-from \
+      -T "${attempt_dir}/names" 2> "${attempt_dir}/tar.err"; then
+      printf 'installation_files\ttar: %s\n' "$(one_line "${attempt_dir}/tar.err")" >> "${attempt_dir}/omitted"
+    fi
+    unpack installation_files "${staging_dir}/installation-files.tar.gz" "${attempt_dir}/copy"
+  fi
+  capture_folder installation_config "$CONFIG_DIR" installation-metadata.tar.gz
+  if [[ -n "$ACCOUNT_STATE_DIR" ]]; then
+    capture_folder setup_account_state "$ACCOUNT_STATE_DIR" account-state.tar.gz
+  fi
+  if [[ -n "$SSH_HOST_KEY_DIR" ]]; then
+    capture_folder ssh_host_keys "$SSH_HOST_KEY_DIR" ssh-host-keys.tar.gz
+  fi
+
+  files_proof="${attempt_dir}/proof.tsv"
+  if ! "$FG_BIN" backup installation-files prove "${installation[@]}" --copy "${attempt_dir}/copy" > "$files_proof" 2> "${attempt_dir}/prove.err"; then
+    files_proof=""
+    printf 'installation_files\t%s\n' "$(one_line "${attempt_dir}/prove.err")" >> "${attempt_dir}/omitted"
+  fi
+  # The copy holds secrets and is not needed again.
+  rm -rf -- "${attempt_dir}/copy"
+  if [[ -n "$files_proof" && ! -s "${attempt_dir}/omitted" ]] && ! grep -q '^unmatched' "$files_proof"; then
+    break
+  fi
+done
+while IFS=$'\t' read -r item reason; do
+  note_omitted "$item" "$reason"
+done < "${attempt_dir}/omitted"
+if [[ -n "$files_proof" ]]; then
+  while IFS=$'\t' read -r kind item reason; do
+    [[ "$kind" == covered ]] || echo "frankengit-backup: ${item}: ${kind}: ${reason}" >&2
+  done < "$files_proof"
 fi
 
-cat > "${state_dir}/metadata.meta" <<EOF
-metadata_archive=${run_dir}/installation-metadata.tar.gz
-metadata_sha256=${meta_sha}
-metadata_bytes=${meta_bytes}
-account_state_archive=${acct_archive_rel:+${run_dir}/${acct_archive_rel}}
-account_state_sha256=${acct_sha}
-ssh_host_keys_archive=${ssh_archive_rel:+${run_dir}/${ssh_archive_rel}}
-ssh_host_keys_sha256=${ssh_sha}
-EOF
+# Adds the location, checksum and size of one archive to the description of this run, if it exists.
+describe_archive() { # <key> <archive name>
+  local file="${staging_dir}/$2" sum
+  [[ -f "$file" ]] || return 0
+  chmod 0600 "$file"
+  read -r sum _ < <(sha256sum "$file")
+  printf '%s_archive=%s\n%s_sha256=%s\n%s_bytes=%s\n' \
+    "$1" "${run_dir}/$2" "$1" "$sum" "$1" "$(stat -c%s "$file")" >> "${state_dir}/metadata.meta"
+}
+: > "${state_dir}/metadata.meta"
+describe_archive metadata installation-metadata.tar.gz
+describe_archive files installation-files.tar.gz
+describe_archive account_state account-state.tar.gz
+describe_archive ssh_host_keys ssh-host-keys.tar.gz
 
 # Promote staged run directory before restore drill and receipt publication.
 # Any earlier interruption leaves prior runs and `latest-receipt.json` untouched.
@@ -455,7 +514,8 @@ fi
 
 # 6. Atomically publish schema_version=2 receipt (both complete and incomplete runs).
 #    Exits 0 iff complete == true, non-zero otherwise, keeping previous
-#    last_complete_created_at_unix visible on incomplete runs.
+#    last_complete_created_at_unix visible on incomplete runs. The command first
+#    writes everything in the run directory to the disk.
 emit_args=(
   "$FG_BIN" backup installation-emit-receipt
   --output "$RECEIPT_FILE"
@@ -467,7 +527,19 @@ emit_args=(
   --metadata-file "${state_dir}/metadata.meta"
   --max-unproven-days "$RESTORE_DRILL_MAX_UNPROVEN_DAYS"
 )
+if [[ -n "$files_proof" ]]; then
+  emit_args+=(--files-proof "$files_proof")
+fi
 if [[ -f "$drill_result" ]]; then
   emit_args+=(--drill-file "$drill_result")
 fi
-"${emit_args[@]}"
+status=0
+"${emit_args[@]}" || status=$?
+
+# 7. This script never removes an old run, so the backup volume fills up some day. Say so one run ahead.
+read -r run_bytes _ < <(du -sB1 -- "$run_dir")
+{ read -r _; read -r _ _ _ left_bytes _; } < <(df -PB1 "$BACKUP_DIR")
+if (( left_bytes < run_bytes + run_bytes / 4 )); then
+  echo "frankengit-backup: WARNING: this run takes ${run_bytes} bytes and ${BACKUP_DIR} has ${left_bytes} bytes left, so the next run will probably fail. Old runs are never removed automatically; see 'Space for backups' in docs/INSTALL_SINGLE_NODE.md." >&2
+fi
+exit "$status"

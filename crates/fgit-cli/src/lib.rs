@@ -19,6 +19,7 @@ pub mod doctor_projections;
 pub mod entitlement;
 pub mod http_catalog;
 pub mod installation_doctor;
+pub mod installation_files;
 pub mod job_time;
 pub mod lrc_por_cli;
 pub mod mcp;
