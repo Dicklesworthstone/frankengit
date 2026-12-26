@@ -479,3 +479,77 @@ fn a_foreign_view_in_the_selected_ancestry_fails_closed() {
         Err(GenerationAuthorityError::ViewMismatch { .. })
     ));
 }
+
+#[test]
+fn a_search_that_ends_at_the_checkpoint_needs_no_older_history() {
+    let store = AsyncStore::new();
+    let chain = chain(&store, 5);
+    let authority = GenerationAuthority::new(&store, key());
+    let floor = &chain[2].1;
+    // Enough for the generations 5, 4 and 3, not for the two below.
+    let search = |candidate, checkpoint, stop_at_checkpoint| {
+        let limits = GenerationReadLimits {
+            max_generations: 3,
+            stop_at_checkpoint,
+            ..Default::default()
+        };
+        let read = || true;
+        let first = ready(authority.recover_activation_async(
+            &1,
+            view(),
+            candidate,
+            checkpoint,
+            limits,
+            &mut { read },
+        ));
+        let second = GenerationAuthority::new(&store.inner, key()).recover_activation(
+            view(),
+            candidate,
+            checkpoint,
+            limits,
+            &mut { read },
+        );
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        first
+    };
+    let orphan = candidate(b"orphan", Some(chain[3].1.generation_id))
+        .generation_id()
+        .unwrap();
+    // Without a checkpoint there is nothing to stop at.
+    for (checkpoint, stop) in [(Some(floor), false), (None, true)] {
+        assert!(matches!(
+            search(orphan, checkpoint, stop),
+            Err(GenerationAuthorityError::ReadBudgetExceeded(
+                "generation ancestry"
+            ))
+        ));
+    }
+    let GenerationRecovery::NotInSelectedHistory { selected } =
+        search(orphan, Some(floor), true).unwrap()
+    else {
+        panic!("an orphan was found in the selected history")
+    };
+    assert_eq!(selected.activation(), &chain[4].1);
+    assert_eq!(selected.generations_read(), 3);
+    // What was published at or above the checkpoint is still found.
+    for (index, (_, published)) in chain.iter().enumerate().skip(2) {
+        match search(published.generation_id, Some(floor), true).unwrap() {
+            GenerationRecovery::Active { selected } if index == 4 => {
+                assert_eq!(selected.activation(), published);
+            }
+            GenerationRecovery::Superseded { activation, .. } if index < 4 => {
+                assert_eq!(&activation, published);
+            }
+            other => panic!("generation {}: {other:?}", index + 1),
+        }
+    }
+    // The checkpoint itself must be on the selected chain first.
+    let forked = GenerationActivation {
+        generation_id: orphan,
+        authority_generation: floor.authority_generation,
+    };
+    assert!(matches!(
+        search(orphan, Some(&forked), true),
+        Err(GenerationAuthorityError::CheckpointUnresolved)
+    ));
+}

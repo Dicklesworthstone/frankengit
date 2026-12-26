@@ -136,8 +136,10 @@ fn actual_worker_restarts_effect_free_preparation_and_builds_normally() {
     node.shutdown().unwrap();
 }
 
+/// The run that recorded this candidate has ended, so nothing of it can still be
+/// published. Keeping the candidate would keep the index out of date for good.
 #[test]
-fn actual_worker_preserves_a_recorded_but_unpublished_candidate_without_rebuilding() {
+fn actual_worker_builds_again_after_a_recorded_candidate_was_never_published() {
     let root = Scratch::new();
     let config = root.config(GitHashAlgorithm::Sha256);
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha256);
@@ -162,20 +164,31 @@ fn actual_worker_preserves_a_recorded_but_unpublished_candidate_without_rebuildi
     assert!(failed.is_err());
     node.shutdown().unwrap();
     file.release().unwrap();
-    let pending = fs::read(root.0.join("maintenance/checkpoint")).unwrap();
-    for _ in 0..2 {
-        let restarted = worker(&root, GitHashAlgorithm::Sha256);
-        assert!(!restarted.status.success());
-        assert!(String::from_utf8_lossy(&restarted.stdout).contains("\"state\":\"pending\""));
-        assert_eq!(
-            fs::read(root.0.join("maintenance/checkpoint")).unwrap(),
-            pending
-        );
-    }
+    let recorded = fs::read_to_string(root.0.join("maintenance/checkpoint")).unwrap();
+    // One pass settles the old candidate and builds nothing. It says so by failing.
+    let first = worker(&root, GitHashAlgorithm::Sha256);
+    assert!(!first.status.success());
+    let said = String::from_utf8_lossy(&first.stdout);
+    assert!(said.contains("\"state\":\"unpublished_candidate_cleared\""));
+    assert!(!said.contains("observed_current"));
+    assert_ne!(
+        fs::read_to_string(root.0.join("maintenance/checkpoint")).unwrap(),
+        recorded
+    );
     let node = reopen(&config);
     assert!(
         matches!(selected(&node), Err(NodeWorkspaceRefusal::SourceIndex(e)) if matches!(*e, IndexError::Uninitialized))
     );
+    node.shutdown().unwrap();
+    let second = worker(&root, GitHashAlgorithm::Sha256);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stdout).contains("\"state\":\"observed_current\""));
+    let node = reopen(&config);
+    assert!(selected(&node).is_ok());
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();
 }

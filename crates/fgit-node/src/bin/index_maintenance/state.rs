@@ -454,7 +454,11 @@ impl State {
     }
     /// Only a definitive failed-precondition/CAS result from THIS invocation
     /// authorizes this transition, never a timeout or negative history lookup.
+    /// `ProgressFile::clear_unpublished` settles what an earlier owner recorded.
     pub fn publication_refused(&mut self, reference: &[u8], candidate: [u8; 32]) -> io::Result<()> {
+        self.withdraw(reference, candidate)
+    }
+    fn withdraw(&mut self, reference: &[u8], candidate: [u8; 32]) -> io::Result<()> {
         let row = self.row(reference)?;
         if row.running || row.preparing || row.pending != Some(candidate) {
             return Err(invalid(
@@ -516,6 +520,9 @@ pub struct ProgressFile {
     directory: PathBuf,
     owner: ownership::Owner,
     pub state: State,
+    /// Candidates that were pending when this owner opened the progress. That is
+    /// a fact about this owner and therefore never written to the file.
+    inherited: BTreeMap<Vec<u8>, [u8; 32]>,
 }
 impl ProgressFile {
     pub fn open(directory: &Path, initialize: bool, expected: State) -> io::Result<Self> {
@@ -547,6 +554,7 @@ impl ProgressFile {
             directory: directory.to_path_buf(),
             owner,
             state: expected,
+            inherited: BTreeMap::new(),
         };
         let opened = (|| {
             let path = directory.join(CHECKPOINT);
@@ -568,6 +576,10 @@ impl ProgressFile {
                 result.save()
             } else {
                 result.state = load(&path, &result.state).map_err(|e| at(&path, e))?;
+                let rows = result.state.rows.iter();
+                result.inherited = rows
+                    .filter_map(|(reference, row)| Some((reference.clone(), row.pending?)))
+                    .collect();
                 result.discard_unfinished()
             }
         })();
@@ -584,7 +596,27 @@ impl ProgressFile {
     /// publication can follow it. The next open discards the replacement.
     pub fn arm(&mut self, reference: &[u8], candidate: [u8; 32]) -> io::Result<()> {
         self.state.arm(reference, candidate)?;
+        // The same source on the same generation gives the same candidate again.
+        // From here on it belongs to this owner.
+        self.inherited.remove(reference);
         self.save()
+    }
+    /// Settle a pending candidate that a lookup made AFTER this open did not
+    /// find in the selected history. The checkpoint floor stays.
+    ///
+    /// Ownership changes hands only after the previous owner's process has ended
+    /// or its native node has confirmed its shutdown. None of its work can still
+    /// publish then, so the lookup saw the final result of an inherited candidate.
+    /// Work of THIS owner may still be on its way: for its own candidate the
+    /// answer is `false`, and nothing changes. The next owner settles it.
+    pub fn clear_unpublished(&mut self, reference: &[u8], candidate: [u8; 32]) -> io::Result<bool> {
+        if self.inherited.get(reference) != Some(&candidate) {
+            return Ok(false);
+        }
+        self.state.withdraw(reference, candidate)?;
+        self.save()?;
+        self.inherited.remove(reference);
+        Ok(true)
     }
     pub fn save(&self) -> io::Result<()> {
         self.owner.check()?;

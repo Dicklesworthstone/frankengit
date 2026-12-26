@@ -262,6 +262,9 @@ pub struct MaintenanceReceipt {
     pub attempts: u64,
     pub observed_current: u64,
     pub recovered: u64,
+    /// Candidates of an earlier owner that were never published. The next pass
+    /// builds the index anew.
+    pub cleared: u64,
     pub refused: u64,
     /// Passes short-circuited without tree traversal or checkpoint writes because
     /// the authenticated `(source_head, tip_commit, config_digest)` matched a
@@ -411,7 +414,9 @@ pub fn run_service_with_ready(
 }
 
 /// One run from opening the node to its confirmed shutdown. `after_pass` follows
-/// every complete pass. The receipt keeps counting across runs, and its pending
+/// every complete pass that left no build to the next one. A publication without
+/// a definite answer ends the run: only the confirmed shutdown lets the next run
+/// settle the candidate. The receipt keeps counting across runs, and its pending
 /// references are those of the last run, also after a failure.
 pub(super) fn run_once(
     node_config: NodeConfig,
@@ -536,6 +541,7 @@ pub(super) fn run_once(
             }
             // Ordinary native refusal is a bounded observation. A future pass
             // may try again only after the previous owner has returned.
+            let cleared = receipt.cleared;
             let _ = run_controlled_with_session(
                 &node,
                 &options,
@@ -546,7 +552,9 @@ pub(super) fn run_once(
             )
             .map_err(MaintenanceError::Controller)?;
             stop.observe(&options.directory);
-            if !stop.requested {
+            // Clearing a candidate leaves its build to the next pass, which then
+            // shows whether an index can be published again.
+            if !stop.requested && receipt.cleared == cleared {
                 after_pass();
             }
             wait(

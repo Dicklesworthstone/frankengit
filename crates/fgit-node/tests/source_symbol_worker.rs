@@ -262,7 +262,7 @@ fn worker_recovers_a_lost_activation_reply_from_prepublication_symbol_progress()
 }
 
 #[test]
-fn recorded_but_unpublished_symbol_candidates_remain_pending_without_rebuild() {
+fn recorded_but_unpublished_symbol_candidates_are_cleared_and_built_again() {
     let format = GitHashAlgorithm::Sha256;
     let root = Scratch::new();
     let config = root.config(format);
@@ -288,18 +288,19 @@ fn recorded_but_unpublished_symbol_candidates_remain_pending_without_rebuild() {
     assert!(failed.is_err());
     node.shutdown().unwrap();
     file.release().unwrap();
-    let checkpoint = fs::read(root.0.join("symbols/checkpoint")).unwrap();
-    for _ in 0..2 {
-        let output = worker(&root, format, "symbols", "resume", true);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("\"state\":\"pending\""));
-        assert_eq!(
-            fs::read(root.0.join("symbols/checkpoint")).unwrap(),
-            checkpoint
-        );
-    }
+    // Its owner has ended, so nothing of this candidate can still be published.
+    let first = worker(&root, format, "symbols", "resume", true);
+    assert!(!first.status.success());
+    let said = String::from_utf8_lossy(&first.stdout);
+    assert!(said.contains("\"state\":\"unpublished_candidate_cleared\""));
+    assert!(!said.contains("observed_current"));
     let node = reopen(&config);
     assert!(matches!(selected(&node), Err(AccessError::Uninitialized)));
+    node.shutdown().unwrap();
+    let said = successful(worker(&root, format, "symbols", "resume", true));
+    assert!(said.contains("\"state\":\"observed_current\""));
+    let node = reopen(&config);
+    assert!(selected(&node).is_ok());
     assert_eq!(generation(&node), canonical);
     node.shutdown().unwrap();
 }

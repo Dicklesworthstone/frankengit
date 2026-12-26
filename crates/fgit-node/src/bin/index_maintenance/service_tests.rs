@@ -176,6 +176,7 @@ fn attempt_timeout_meets_inherited_budgets_without_replacing_other_limits() {
 
 #[cfg(unix)]
 mod native {
+    use super::super::super::{MaintenanceState, MaintenanceStatus, supervise_service};
     use super::*;
     use std::cell::Cell;
     use std::fs;
@@ -1001,5 +1002,172 @@ mod native {
             "stop-file drain exceeded 100ms: {elapsed:?}"
         );
         node.shutdown().unwrap();
+    }
+
+    fn binding(kind: IndexKind, format: GitHashAlgorithm, node: &OneNode) -> String {
+        kind.bind(
+            format!(
+                "{} {} {} {}",
+                node.tenant_id(),
+                node.repository_id(),
+                node.repository_incarnation_id(),
+                format.as_str()
+            ),
+            None,
+        )
+    }
+
+    #[test]
+    fn an_inherited_candidate_is_settled_by_its_outcome_and_the_floor_stays() {
+        for (kind, format) in [
+            (IndexKind::Lexical, GitHashAlgorithm::Sha1),
+            (IndexKind::Symbols, GitHashAlgorithm::Sha256),
+        ] {
+            let root = Scratch::new();
+            let (node, _, _) = seed_two_ref_repo(&root, format, 1, 2);
+            let directory = root.progress();
+            let small = reference("refs/heads/small");
+            let row = small.as_bytes();
+            let state = State::new(binding(kind, format, &node), &[row.to_vec()]).unwrap();
+            let options = Options {
+                root: PathBuf::new(),
+                tenant: node.tenant_id(),
+                repository: node.repository_id(),
+                format,
+                directory: directory.clone(),
+                initialize: true,
+                passes: 1,
+                interval: Duration::ZERO,
+                refs: vec![small.clone()],
+                profile: kind,
+                token_profile: None,
+                search_limits: SearchLimits::default(),
+                output: ProgressOutput::Stderr,
+            };
+            let pass = |progress: &mut ProgressFile| {
+                let mut receipt = MaintenanceReceipt::default();
+                let mut session = ControllerSession::default();
+                let healthy = run_controlled_with_session(
+                    &node,
+                    &options,
+                    progress,
+                    None,
+                    &mut receipt,
+                    &mut session,
+                )
+                .unwrap();
+                (healthy, receipt)
+            };
+            let record = |mut progress: ProgressFile, candidate| {
+                progress.state.begin_preparation(row).unwrap();
+                progress.arm(row, candidate).unwrap();
+                progress
+            };
+            let reopen = |progress: ProgressFile| {
+                progress.release().unwrap();
+                ProgressFile::open(&directory, false, state.clone()).unwrap()
+            };
+            let mut progress = ProgressFile::open(&directory, true, state.clone()).unwrap();
+            let (healthy, receipt) = pass(&mut progress);
+            assert!(healthy, "{receipt:?}");
+            let floor = progress.state.rows[row].floor.clone().unwrap();
+
+            // Never published, and recorded by this owner: nothing is decided.
+            let mut progress = record(progress, [9; 32]);
+            let (healthy, receipt) = pass(&mut progress);
+            assert!(!healthy);
+            assert_eq!(receipt.cleared, 0);
+            assert_eq!(progress.state.rows[row].pending, Some([9; 32]));
+
+            // The same candidate, inherited: cleared, and the next pass goes on.
+            let mut progress = reopen(progress);
+            let (healthy, receipt) = pass(&mut progress);
+            assert!(!healthy, "a pass that only cleared has built nothing");
+            assert_eq!((receipt.cleared, receipt.observed_current), (1, 0));
+            assert_eq!(progress.state.rows[row].pending, None);
+            assert_eq!(progress.state.rows[row].floor.as_ref(), Some(&floor));
+            let (healthy, receipt) = pass(&mut progress);
+            assert!(healthy, "{receipt:?}");
+            assert_eq!((receipt.cleared, receipt.observed_current), (0, 1));
+            assert_eq!(progress.state.rows[row].floor.as_ref(), Some(&floor));
+
+            // Published, and inherited: acknowledged as before, not built again.
+            let mut progress = reopen(record(progress, floor.digest));
+            let (healthy, receipt) = pass(&mut progress);
+            assert!(healthy, "{receipt:?}");
+            assert_eq!((receipt.recovered, receipt.cleared), (1, 0));
+            assert_eq!(receipt.observed_current, 0);
+            assert_eq!(progress.state.rows[row].floor.as_ref(), Some(&floor));
+            assert_eq!(progress.state.rows[row].pending, None);
+            progress.release().unwrap();
+            node.shutdown().unwrap();
+        }
+    }
+
+    /// A build that records its candidate and then cannot store its files. The
+    /// index used to stay out of date from then on, also after every restart.
+    #[test]
+    fn a_running_service_builds_again_after_a_publication_failed_half_way() {
+        for (kind, format) in [
+            (IndexKind::Lexical, GitHashAlgorithm::Sha1),
+            (IndexKind::Lexical, GitHashAlgorithm::Sha256),
+            (IndexKind::Symbols, GitHashAlgorithm::Sha1),
+            (IndexKind::Symbols, GitHashAlgorithm::Sha256),
+        ] {
+            let root = Scratch::new();
+            let (node, _, _) = seed_two_ref_repo(&root, format, 1, 2);
+            let directory = root.progress();
+            let small = reference("refs/heads/small");
+            let row = small.as_bytes();
+            let state = State::new(binding(kind, format, &node), &[row.to_vec()]).unwrap();
+            node.shutdown().unwrap();
+            let saved = || {
+                let bytes = fs::read(directory.join("checkpoint")).unwrap();
+                State::decode(&bytes, &state).unwrap().rows[row].clone()
+            };
+            // A file where the folder for index files belongs stops root as well.
+            let files = root.0.join("node/derived-index-store/bodies");
+            fs::create_dir_all(files.parent().unwrap()).unwrap();
+            fs::write(&files, b"").unwrap();
+            let control = MaintenanceControl::default();
+            let status = MaintenanceStatus::new(kind);
+            let service = std::thread::spawn({
+                let (control, status) = (control.clone(), status.clone());
+                let maintenance = MaintenanceConfig::try_new(
+                    kind,
+                    format,
+                    directory.clone(),
+                    true,
+                    Duration::from_secs(1),
+                    vec![small.clone()],
+                )
+                .unwrap();
+                let node = root.config(format);
+                move || supervise_service(node, maintenance, control, status, || Ok(()))
+            });
+            let wait = |what: &str, reached: &dyn Fn() -> bool| {
+                let begun = std::time::Instant::now();
+                while !reached() {
+                    assert!(!service.is_finished(), "{what}: the service ended");
+                    assert!(begun.elapsed() < Duration::from_secs(120), "{what}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // The second run has cleared the first candidate and failed again.
+            wait("two failed runs", &|| status.interruptions() >= 2);
+            assert_eq!(status.state(), MaintenanceState::Interrupted);
+            assert!(saved().pending.is_some());
+            assert!(saved().floor.is_none());
+            fs::remove_file(&files).unwrap();
+            wait("a current index", &|| {
+                status.state() == MaintenanceState::Running
+            });
+            assert!(saved().floor.is_some());
+            control.request_stop();
+            let receipt = service.join().unwrap().unwrap();
+            assert!(receipt.cleared >= 2, "{receipt:?}");
+            assert!(receipt.observed_current >= 1, "{receipt:?}");
+            assert_eq!(receipt.pending, 0);
+        }
     }
 }

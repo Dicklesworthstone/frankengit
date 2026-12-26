@@ -67,11 +67,14 @@ existing request and continues polling its future until the native owner returns
 it does not drop an in-flight operation or renew its request budget.
 
 On restart, recorded candidates use the symbol owner's read-only recovery path.
-Confirmed active/superseded candidates can be acknowledged; uninitialized or
-not-in-selected-history observations stay pending and do not trigger a rebuild.
-Recovery and new preparation are separate attempts. Ambiguity and cancellation
-never prove rollback. Only a definite failed-precondition/CAS result from that
-same invocation permits clearing its matching recorded candidate. A checkpoint
+Confirmed active/superseded candidates can be acknowledged. A candidate that an
+earlier owner recorded and that is not in the selected history was never
+published: it is cleared and the next pass builds again. For a candidate of the
+same owner this evidence proves nothing, and it stays pending until the next owner
+looks. [The reason](SOURCE_INDEX_WORKER.md#candidate-recording-before-publication) is the exclusive
+progress lock. Recovery and new preparation are separate attempts. Ambiguity and
+cancellation never prove rollback. Within one invocation only a definite
+failed-precondition/CAS result permits clearing its matching recorded candidate. A checkpoint
 write failure or unexpected post-barrier error ends the run. It keeps the last
 saved progress and the run marker, and never authorizes clearing progress. Inside
 a service the next run [follows by itself](SOURCE_INDEX_WORKER.md#trouble-while-serving).
@@ -90,7 +93,8 @@ command can then acquire exclusive ownership without deleting any files or
 resetting a candidate. A saved effect-free `preparing` phase can restart through
 the existing guarded builder; a saved `pending` phase goes through original-
 candidate recovery instead. Confirmed publication still wins. A candidate absent
-from selected history remains pending, even though its previous process is dead.
+from selected history is cleared, because its previous process is dead, and the
+next pass builds the index again. The floor stays.
 
 Dropping or unwinding a progress object inside a live process does **not** release
 ownership: the descriptor deliberately stays locked until that process exits.
@@ -120,8 +124,8 @@ concurrently rewriting the private directory.
 
 JSON lines retain `type: index_maintenance`, add `index_kind: symbols` (or
 `lexical`), identify the raw ref as hex, and distinguish `observed_current`,
-`recovered`, `pending`, `refused`, `recovery_unavailable` and
-`preparation_recovered`. Successful observations include the independent index
+`recovered`, `pending`, `refused`, `recovery_unavailable`,
+`preparation_recovered` and `unpublished_candidate_cleared`. Successful observations include the independent index
 token/number and source token/commit. `repository_transaction_created` is false.
 An index can be current for a commit and still exclude files. When this
 happens, the symbol worker adds `schema_version: 2`, `coverage_complete: false`,
@@ -132,7 +136,8 @@ and reasons, query the corresponding index and match the reported
 `index_token`. A recovery event alone makes no coverage claim.
 
 A pending/refused pass returns a failing process status without erasing its
-checkpoint. Successful shutdown and progress release are explicit.
+checkpoint. The same status follows a cleared candidate that no later pass rebuilt.
+Successful shutdown and progress release are explicit.
 
 ```bash
 bash scripts/verify_index_maintenance.sh
@@ -144,7 +149,7 @@ The native group covers symbol reconciliation and the existing source/index
 suite. The maintenance group executes the actual worker binary, progress codec,
 real symbol restart tests and retained lexical worker/restart tests. It covers
 source edits, stable no-op checkpoints, cross-profile refusal, lost activation
-acknowledgements, unpublished candidates remaining pending, stop controls and
+acknowledgements, unpublished candidates that are built again, stop controls and
 stale locks in real file-backed nodes. The process-death tests additionally kill
 a child owning the actual native node and durable progress, with neither node
 shutdown nor progress release. The unchanged operator is then exercised on

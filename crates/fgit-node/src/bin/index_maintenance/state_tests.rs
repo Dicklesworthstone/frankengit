@@ -475,3 +475,54 @@ fn v3_suppression_watermark_roundtrips_validates_and_clears_back_to_v2() {
     );
     assert!(State::decode(contradictory.as_bytes(), &state()).is_err());
 }
+
+#[test]
+#[cfg(unix)]
+fn only_the_candidate_of_an_earlier_owner_can_be_cleared_as_unpublished() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("checkpoint");
+    let mut file = ProgressFile::open(&scratch.0, true, state()).unwrap();
+    file.state.begin(REF).unwrap();
+    file.state.acknowledge(REF, pin(7, 4), None).unwrap();
+    file.state.begin_preparation(REF).unwrap();
+    file.arm(REF, [6; 32]).unwrap();
+    let armed = fs::read(&path).unwrap();
+    // The write of this owner may still be on its way.
+    assert!(!file.clear_unpublished(REF, [6; 32]).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), armed);
+    file.suspend();
+
+    let mut file = ProgressFile::open(&scratch.0, false, state()).unwrap();
+    assert!(!file.clear_unpublished(REF, [9; 32]).unwrap());
+    assert!(
+        !file
+            .clear_unpublished(b"refs/heads/z\xff", [6; 32])
+            .unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), armed);
+    assert!(file.clear_unpublished(REF, [6; 32]).unwrap());
+    let cleared = fs::read(&path).unwrap();
+    let row = &State::decode(&cleared, &state()).unwrap().rows[REF];
+    assert_eq!((row.floor.clone(), row.pending), (Some(pin(7, 4)), None));
+    assert!(!file.clear_unpublished(REF, [6; 32]).unwrap());
+
+    // An unchanged source gives the same candidate again. It is this owner's now.
+    file.state.begin_preparation(REF).unwrap();
+    file.arm(REF, [6; 32]).unwrap();
+    assert!(!file.clear_unpublished(REF, [6; 32]).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), armed);
+    file.release().unwrap();
+
+    // A failed save clears nothing, and the next owner can do it.
+    let mut file = ProgressFile::open(&scratch.0, false, state()).unwrap();
+    let next = scratch.0.join("checkpoint.next");
+    fs::create_dir(&next).unwrap();
+    assert!(file.clear_unpublished(REF, [6; 32]).is_err());
+    assert_eq!(fs::read(&path).unwrap(), armed);
+    file.suspend();
+    fs::remove_dir(&next).unwrap();
+    let mut file = ProgressFile::open(&scratch.0, false, state()).unwrap();
+    assert!(file.clear_unpublished(REF, [6; 32]).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), cleared);
+    file.release().unwrap();
+}

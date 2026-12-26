@@ -34,7 +34,7 @@ pub use service::{
 use state::{
     Pin as IndexPin, ProgressFile, State, SuppressedRefusalWatermark, decimal, hex, unhex,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
@@ -45,7 +45,7 @@ use std::task::Poll;
 use std::time::Duration;
 pub use supervision::{MaintenanceState, MaintenanceStatus, maintenance_notice, supervise_service};
 
-const USAGE: &str = "fg-index-maintain [--symbols | --token-profile PROFILE] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\n--token-profile pins ascii-word-postings-v1 or unicode-word-postings-v1. Repeat on resume. Default: ASCII genesis, inherit existing profile.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
+const USAGE: &str = "fg-index-maintain [--symbols | --token-profile PROFILE] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\n--token-profile pins ascii-word-postings-v1 or unicode-word-postings-v1. Repeat on resume. Default: ASCII genesis, inherit existing profile.\nResume never resets missing progress or takes over a live owner. It looks up a candidate that an earlier owner left behind: if it was not published, the next pass builds again.";
 const TICK: Duration = Duration::from_millis(250);
 const STOP_POLL_TICK: Duration = Duration::from_millis(25);
 const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
@@ -403,6 +403,8 @@ fn run_controlled_with_budget(
         ..Stop::default()
     };
     let mut healthy = true;
+    // References whose unpublished candidate was cleared and not yet rebuilt.
+    let mut unbuilt = BTreeSet::new();
     let cfg_digest = backend::config_digest(
         options.profile,
         options.token_profile,
@@ -417,6 +419,7 @@ fn run_controlled_with_budget(
         service::increment(&mut receipt.passes)?;
         let mut saw_transient = false;
         let mut saw_target_change = false;
+        let mut unsettled = false;
         let mut pass_head_id: Option<RepositoryAuthorityHeadId> = None;
         for reference in &options.refs {
             stop.observe(&options.directory);
@@ -488,13 +491,28 @@ fn run_controlled_with_budget(
                         GenerationRecovery::Uninitialized
                         | GenerationRecovery::NotInSelectedHistory { .. },
                     ) => {
-                        // Negative selected-history evidence is NOT cancellation
-                        // of an earlier write. Keep responsibility and do no build.
-                        healthy = false;
+                        // The owner of an inherited candidate has ended, so this
+                        // lookup saw its final result: it was not published. Even
+                        // a commit that the database restores later costs nothing.
+                        // The next build replaces an exact predecessor, so it
+                        // follows that generation or loses the race against it.
+                        // For a candidate of this owner the lookup proves nothing:
+                        // its write may still be on its way.
+                        let cleared =
+                            progress.clear_unpublished(reference.as_bytes(), candidate)?;
+                        let state = if cleared {
+                            service::increment(&mut receipt.cleared)?;
+                            unbuilt.insert(reference.as_bytes());
+                            "unpublished_candidate_cleared"
+                        } else {
+                            healthy = false;
+                            unsettled = true;
+                            "pending"
+                        };
                         emit(
                             options,
                             reference,
-                            "pending",
+                            state,
                             &format!(",\"candidate_token\":\"alg:2:{}\"", hex(&candidate)),
                         )?;
                     }
@@ -682,6 +700,7 @@ fn run_controlled_with_budget(
                         .state
                         .completed(reference.as_bytes(), pin.clone())?;
                     progress.save()?; // Durably retain the floor BEFORE acknowledging it.
+                    unbuilt.remove(reference.as_bytes());
                     session.announced_suppressions.remove(reference.as_bytes());
                     service::increment(&mut receipt.observed_current)?;
                     emit(
@@ -723,6 +742,7 @@ fn run_controlled_with_budget(
                     } else {
                         // Already durable BEFORE the first possible publication
                         // effect. A lost return path needs no second identity write.
+                        unsettled = true;
                         emit(
                             options,
                             reference,
@@ -787,6 +807,12 @@ fn run_controlled_with_budget(
                 }
             }
         }
+        stop.observe(&options.directory);
+        if unsettled && stop.control.is_some() && !stop.requested {
+            return Err(io::Error::other(
+                "The publication of an index candidate got no definite answer. The next run looks it up.",
+            ));
+        }
         if saw_transient {
             session.consecutive_transient = if saw_target_change {
                 1
@@ -815,6 +841,7 @@ fn run_controlled_with_budget(
         ));
     }
     Ok(healthy
+        && unbuilt.is_empty()
         && !stop.deadline_expired
         && progress
             .state

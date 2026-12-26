@@ -164,7 +164,8 @@ fn killed_effect_free_preparation_resumes_and_builds_without_operator_file_edits
 }
 
 #[test]
-fn killed_native_publications_recover_original_identity_and_unpublished_candidates_stay_pending() {
+fn killed_native_publications_recover_original_identity_and_unpublished_candidates_are_built_again()
+{
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for phase in ["published", "unpublished"] {
             let root = Scratch::new();
@@ -204,17 +205,27 @@ fn killed_native_publications_recover_original_identity_and_unpublished_candidat
                 assert_eq!(state.rows[REF].floor.as_ref().unwrap().digest, pending);
                 assert!(state.rows[REF].pending.is_none());
             } else {
-                assert!(body.contains("\"state\":\"pending\""));
+                assert!(body.contains("\"state\":\"unpublished_candidate_cleared\""));
                 assert!(matches!(selected(&node), Err(AccessError::Uninitialized)));
-                assert_eq!(checkpoint(&root.0), before);
+                let state = State::decode(&checkpoint(&root.0), &expected).unwrap();
+                assert!(state.rows[REF].pending.is_none() && state.rows[REF].floor.is_none());
             }
             assert_eq!(generation(&node), canonical);
             assert_no_lexical_index(&node);
             node.shutdown().unwrap();
             let saved = checkpoint(&root.0);
-            let again = worker(&root, format, "symbols", "resume", true);
-            assert_eq!(again.status.success(), phase == "published");
-            assert_eq!(checkpoint(&root.0), saved);
+            let again = successful(worker(&root, format, "symbols", "resume", true));
+            assert!(again.contains("\"state\":\"observed_current\""));
+            if phase == "published" {
+                assert_eq!(checkpoint(&root.0), saved);
+            } else {
+                let node = reopen(&config);
+                let report = selected(&node).unwrap();
+                assert_eq!(report.generation_number, 1);
+                assert_eq!(report.source.commit, commit);
+                assert_eq!(generation(&node), canonical);
+                node.shutdown().unwrap();
+            }
             assert!(!root.0.join("symbols/run.lock").exists());
             assert!(root.0.join("symbols/owner.lock").is_file());
         }

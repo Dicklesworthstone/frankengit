@@ -343,6 +343,7 @@ fn exact_work_bounds_include_the_independent_floor_and_have_permitted_twins() {
         max_generations: 3,
         max_body_bytes: *sizes.iter().max().unwrap(),
         max_total_bytes: sizes[2] + sizes.iter().sum::<usize>(),
+        ..Default::default()
     };
     let expected = &generations[1].1;
     let minimum = Some(&generations[0].1);

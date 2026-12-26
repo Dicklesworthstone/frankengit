@@ -325,13 +325,32 @@ matching candidate, preserving its floor. Other publication failures keep the
 already durable pending ID; they no longer depend on saving an ID after an
 error returns. Unexpected failures after candidate recording also retain it.
 
-Later pending passes perform original-candidate read-only recovery. Active or
-superseded membership permits checkpoint advancement and clearing Pending.
-Uninitialized or `NotInSelectedHistory` results do NOT prove cancellation of an
-earlier write: Pending remains and that ref receives no new build. Other refs
-can continue. Recovery and fresh native publication are separate attempts.
-A candidate recorded before an effect that never happened may consequently need
-operator intervention; this change does not promise all-crash automatic recovery.
+Later passes look the pending candidate up, read-only, in the history of the
+index. Active or superseded membership permits checkpoint advancement and clearing
+Pending. What a negative answer (uninitialized, or not in the selected history)
+means depends on who recorded the candidate:
+
+- **An earlier owner** recorded it, and this owner found it when it opened the
+  progress. It was not published. The worker clears it, reports
+  `unpublished_candidate_cleared`, and builds the index in the next pass. The
+  floor stays, so an index never goes back behind an acknowledged generation.
+- **This owner** recorded it. Its own write may still be on its way, so the answer
+  proves nothing: Pending remains and that ref receives no new build. Inside a
+  service the run then ends, and the next run opens the progress again as a new
+  owner. The finite command ends with a failing status; the next `resume` settles
+  the candidate.
+
+The first rule is safe because ownership changes hands only through the exclusive
+lock on `owner.lock`. The previous owner gives it up when its process ends, or
+after its native node has confirmed its shutdown. None of its work can publish
+after that, so a lookup made after opening sees the final result. If the database
+later restores a commit of a killed process, nothing is lost: every publication
+replaces an exact predecessor. The next build follows that generation or loses the
+race against it and is tried again.
+
+The lookup reads at most 4,096 generations and ends at the floor. Without a floor,
+a history longer than that gives `recovery_unavailable`, and the candidate stays.
+Recovery and fresh native publication are separate attempts.
 
 ## Ownership, freshness and remaining deployment limits
 
@@ -376,20 +395,27 @@ and use schema 2 for omissions. Partial observations include
 Read the corresponding generation for individual omission reasons.
 
 Output is bounded JSON per result, with raw reference hex and available source/
-index identities. `preparation_recovered` is not itself an index-freshness claim.
-The finite command yields nonzero exit status on refusal, unresolved candidate,
-controller or shutdown failure. The continuous service instead retains ordinary
+index identities. `preparation_recovered` and `unpublished_candidate_cleared` are
+not themselves index-freshness claims. The finite command yields nonzero exit
+status on refusal, unresolved candidate, a cleared candidate that no later pass
+rebuilt, controller or shutdown failure. The continuous service instead retains ordinary
 refusals for the next bounded pass and starts a failed run again.
 Holding a checkpoint does not pin source/index payloads against GC.
 
 ## Verification
+
+`scripts/e2e/suites/operator/index_kill_recovery.sh` pushes to eight real servers,
+kills each one with SIGKILL while it publishes both indexes, and starts it again,
+at least 200 times in all. Every index must answer for the new commit after every
+kill. The suite also requires that both cases occurred: a published candidate that
+was recovered and an unpublished one that was cleared.
 
 The standalone command executes the actual std-only production progress module:
 12 retained tests plus 8 new tests for v1 migration, guarded phases, exact
 candidate acknowledgement, all prefix truncations, synchronized arm/reopen,
 failed checkpoint writes and independent ref progress. Six native barrier tests
 and four new operator-restart tests cover native lost replies, restartable
-preparation, legacy refusal and pending-without-publication behavior. The latter
+preparation, legacy refusal and candidates that were never published. The latter
 reuse real node/TreeFS/Fsqlite and progress-file implementations; lost replies
 are explicit simulations, not a power-loss or hostile-filesystem campaign.
 

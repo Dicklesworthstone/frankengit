@@ -8,6 +8,7 @@ use super::{
 use super::{OsString, State, generation, parse};
 use fgit_forge::source_search::{SearchError, SearchLimits};
 use fgit_forge::source_symbols::index as symbols;
+use fgit_graph::GenerationReadLimits;
 use fgit_graph::lexical::{IndexError, LexicalError, LexicalTokenProfile};
 use fgit_node::source_retrieval::command_budget::{
     lexical_writer_diagnostic, symbol_writer_diagnostic,
@@ -384,24 +385,19 @@ impl IndexKind {
         candidate: GraphGenerationId,
         minimum: Option<&GenerationActivation>,
     ) -> Result<GenerationRecovery, String> {
+        // The worker hands its floor to every build, so the candidate follows it.
+        let limits = GenerationReadLimits {
+            stop_at_checkpoint: true,
+            ..GenerationReadLimits::default()
+        };
         match self {
             Self::Lexical => node
-                .recover_source_index_local_in(
-                    request,
-                    reference,
-                    candidate,
-                    minimum,
-                    Default::default(),
-                )
+                .recover_source_index_local_in(request, reference, candidate, minimum, limits)
                 .await
                 .map_err(|e| e.to_string()),
             Self::Symbols => node
                 .recover_source_symbol_index_local_in(
-                    request,
-                    reference,
-                    candidate,
-                    minimum,
-                    Default::default(),
+                    request, reference, candidate, minimum, limits,
                 )
                 .await
                 .map_err(|e| e.to_string()),

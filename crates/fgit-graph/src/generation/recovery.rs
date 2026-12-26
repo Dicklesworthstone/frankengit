@@ -23,6 +23,11 @@ pub struct GenerationReadLimits {
     pub max_generations: usize,
     pub max_body_bytes: usize,
     pub max_total_bytes: usize,
+    /// End the search for a candidate at the caller's checkpoint instead of at
+    /// genesis. Only for a candidate that was prepared on top of that checkpoint:
+    /// its position is higher, so nothing below can be the candidate. The answer
+    /// then stays within reach however long the history below has become.
+    pub stop_at_checkpoint: bool,
 }
 impl Default for GenerationReadLimits {
     fn default() -> Self {
@@ -30,6 +35,7 @@ impl Default for GenerationReadLimits {
             max_generations: 4096,
             max_body_bytes: 16 * 1024,
             max_total_bytes: 16 * 1024 * 1024,
+            stop_at_checkpoint: false,
         }
     }
 }
@@ -92,7 +98,8 @@ pub enum GenerationRecovery {
         activation: GenerationActivation,
         selected: SelectedGeneration,
     },
-    /// The complete verified chain reached genesis without the candidate.
+    /// The complete verified chain reached genesis without the candidate, or the
+    /// caller's checkpoint if the caller asked for `stop_at_checkpoint`.
     /// Concurrent publication after the selected head is outside this result.
     NotInSelectedHistory { selected: SelectedGeneration },
 }
@@ -275,7 +282,10 @@ impl Walk {
             self.found_body = Some(body.clone());
         }
         self.ended = body.predecessor_generation_id().is_none();
-        if self.minimum_seen && (self.target.is_none() || self.found.is_some() || self.ended) {
+        // Without a checkpoint there is nothing to stop at but genesis.
+        let bounded = self.budget.limits.stop_at_checkpoint && self.minimum.is_some();
+        let searched = self.ended || bounded;
+        if self.minimum_seen && (self.target.is_none() || self.found.is_some() || searched) {
             self.selected.generations_read = self.budget.generations;
             self.selected.bytes_read = self.budget.bytes;
             return Ok(true);
