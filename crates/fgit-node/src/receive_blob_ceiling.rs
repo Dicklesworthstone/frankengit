@@ -11,7 +11,8 @@
 //! The wire framing scan and the delta resolver see one per-object bound, so
 //! the node widens the receive pack bound to the ceiling when it opens
 //! ([`widened_receive_limits`]); the receive validator then applies the exact
-//! per-type bounds ([`ReceiveBlobCeiling`]).
+//! per-type bounds ([`ReceiveBlobCeiling`]). The decompression steps of one
+//! object grow with it (frankengit-j0cs5).
 
 use fgit_wire::receive::ReceiveLimits;
 
@@ -31,11 +32,12 @@ pub struct ReceiveBlobCeiling {
 }
 
 /// The receive limits a node serves: the configured envelope with its
-/// per-object pack bound widened to `blob`, when one is selected. Applied at
-/// open, so the result does not depend on the order of the receive setters.
+/// per-object pack bounds, bytes and decompression steps, widened to `blob`,
+/// when one is selected. Applied at open, so the result does not depend on the
+/// order of the receive setters.
 pub fn widened_receive_limits(mut limits: ReceiveLimits, blob: Option<usize>) -> ReceiveLimits {
     if let Some(blob) = blob {
-        limits.pack.max_object_bytes = limits.pack.max_object_bytes.max(blob);
+        limits.pack = limits.pack.raised_to_object(blob);
     }
     limits
 }
@@ -126,7 +128,7 @@ mod tests {
         }
     }
 
-    /// The node widens only the per-object pack bound, never below the
+    /// The node widens only the per-object pack bounds, never below the
     /// envelope's own, and the result is the same in either setter order.
     #[test]
     fn the_widened_receive_envelope_is_independent_of_setter_order() {
@@ -150,6 +152,8 @@ mod tests {
         assert_eq!(widened.pack.max_total_expanded_bytes, 4096 * MIB);
         let mut expected = before.git_daemon_receive_limits;
         expected.pack.max_object_bytes = 96 * MIB;
+        // 16 steps for each byte, as for the default of 32 MiB.
+        expected.pack.max_inflate_work = 16 * 96 * MIB as u64;
         assert_eq!(widened, expected);
 
         // A ceiling below the envelope's own bound narrows blobs in the

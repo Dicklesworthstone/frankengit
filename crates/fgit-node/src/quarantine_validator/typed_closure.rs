@@ -4,6 +4,8 @@
 //! requested uploaded closure is selected here; every native edge must resolve
 //! to its required kind, including edges ending in the authenticated frontier.
 //! Transport-only delta bases retain their existing closure responsibility.
+use fgit_git_object::MAX_GRAPH_EDGES;
+
 #[cfg(test)]
 use super::{
     AuthoritySelectedClosure, GitHashAlgorithm, OneNode, PackLimits, ParseLimits,
@@ -18,9 +20,10 @@ use super::{
 #[cfg(test)]
 use super::{QuarantineValidator, ReceiveQuarantineHandoff};
 
-// Bounds on additional verification state, independent of uploaded entry count.
-// A single new tree may legitimately reference many already-selected objects.
-const MAX_GRAPH_EDGES: usize = 4_000_000;
+// The edge limit is independent of the uploaded entry count, because a single new
+// tree may legitimately reference many already-selected objects. It bounds work
+// only: this closure keeps no list of edges. An edge takes at least 27 bytes of a
+// tree, so the expanded-byte envelope and the transfer time bound it as well.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ClosureProfile {
     Receive,
@@ -61,8 +64,8 @@ impl ProductionQuarantineValidator<'_> {
     ) -> Result<BTreeSet<GitOid>, RefusalCode> {
         let mut pending = BTreeSet::new();
         let mut originals = reused_targets::OriginalFrontier::new(self, external_bases)?;
-        // Every native edge occupies input bytes. The hard ceiling additionally
-        // bounds work when an operator admits a larger expanded-byte envelope.
+        // Every native edge occupies input bytes, so a small envelope admits no
+        // more edges than bytes. The common ceiling bounds the work of a large one.
         let mut edges_left = self
             .pack_limits
             .max_total_expanded_bytes

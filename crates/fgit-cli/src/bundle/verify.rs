@@ -27,12 +27,12 @@ use fgit_types::RefName;
 pub(super) const USAGE: &str = "usage: fg bundle verify <bundle-file> [OPTIONS]
   --file-backed          Keep resolved objects in an owned temporary scratch file
   --scratch-dir DIR      Existing private Unix directory; required with --file-backed
-  --max-input-mib N       Whole input ceiling, default 128; file-backed max 16384
-  --max-expanded-mib N    Expanded payload ceiling, default 128; file-backed max 16384
-  --max-blob-mib N        Streamed blob/base/result ceiling, 1..16384, default 32; file-backed only
-  --max-objects N         Included object count, 1..100000 (default 100000)
+  --max-input-mib N       Whole input ceiling, default 128; file-backed max 1048576
+  --max-expanded-mib N    Expanded payload ceiling, default 128; file-backed max 1048576
+  --max-blob-mib N        Streamed blob/base/result ceiling, 1..1048576, default 32; file-backed only
+  --max-objects N         Included object count, 1..1000000 (default 100000)
   --max-refs N            Direct refs plus optional HEAD, 1..4096 (default 4096)
-  --timeout-secs N        Whole read/verification deadline, 1..3600 (default 300)
+  --timeout-secs N        Whole read/verification deadline, 1..86400 (default 300)
   --expect-sha256 HEX     Separately trusted whole-bundle SHA-256 (64 lowercase hex)
   --expect-format FORMAT Explicit sha1|sha256 domain, required for reference pins
   --expect-ref REF=OID    Repeat for known full native branch/tag/reference tips
@@ -49,8 +49,9 @@ bundles only; prerequisites/filters/borrowed bases refuse. The default profile
 retains input and resolved payloads in memory with ceilings of 128 MiB.
 --file-backed explicitly selects seekable input and private disk-backed resolution.
 Input, total expanded and explicitly streamed blob ceilings may increase,
-to 16384 MiB each. Buffered metadata, delta programs, graph, delta depth
-and resolution-work caps remain independently bounded.
+to 1048576 MiB each. The work for deltas follows the expanded and object limits.
+Buffered metadata, delta programs and delta depth remain independently bounded.
+A bundle may have 134217728 links between its objects; no option changes that.
 Scratch can require up to twice the expanded ceiling; it must fit on local storage.
 No complete input or complete resolved-payload set is retained in memory in that
 profile. Ordinary blobs and large blob delta bases/results use bounded chunks.

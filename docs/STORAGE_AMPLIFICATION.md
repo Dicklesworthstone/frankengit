@@ -47,7 +47,7 @@ For each fresh or reused store the ladder checks that `fg refs` returns exactly 
 
 Use a quiescent, trusted local benchmark store. The ladder runs both native readers in network-disabled Bubblewrap sandboxes with disposable writable overlays (`--tmp-overlay`). The source directory supplies the measured bytes. Database recovery and reader locks stay in the overlays. The ladder rejects duplicate file inodes within a store and checks the file and directory identities, sizes and change times again after the audit. This detects concurrent changes without locking out writers. Native verification covers selected objects. Physical accounting includes all classified files, even unselected ones.
 
-The audit adds time to each measurement. The native limits include one million objects, 16 GiB of payload, eight million edges and at most 3,600 seconds for `fsck`. If verification or the overlay is unavailable, the run stops before emitting that row. Standalone `measure-root` remains a filesystem inspection and makes no source identity claim.
+The audit adds time to each measurement. The native limits are one million objects, 1 TiB of payload and 134,217,728 edges; the ladder gives `fsck` at most 3,600 seconds. If verification or the overlay is unavailable, the run stops before emitting that row. Standalone `measure-root` remains a filesystem inspection and makes no source identity claim.
 
 ### Reading index results
 

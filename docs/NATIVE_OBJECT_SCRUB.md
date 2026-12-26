@@ -35,23 +35,27 @@ than enumerating physical storage or rescanning the previous prefix.
 A cursor is an untrusted position hint, **not evidence of previous work**.
 Every page reports its start, checked/verified counts, findings and continuation.
 `page_complete` means that page finished and the node shut down successfully.
-`complete` requires starting at the beginning and exhausting the entire
-selection in that invocation. `all_selected_object_bytes_verified` additionally
-requires no findings. Even an empty resumed suffix cannot set either of those
+`complete` requires starting at the beginning, exhausting the entire
+selection in that invocation, and leaving no object out because of its size.
+`all_selected_object_bytes_verified` additionally requires no findings. Even an empty resumed suffix cannot set either of those
 whole-selection flags. A consumer aggregating pages must retain and inspect
 every page; the last page cannot certify pages the consumer did not observe.
 
 Exit 0 means all selected object bytes were verified in one fresh complete
-page; exit 3 means this page contains findings; exit 4 means a clean page
-without a whole-selection certificate. Exit 2 is a parse, authority, request,
-resource, shutdown or output failure. Findings take precedence over exit 4.
+page; exit 3 means this page contains findings; exit 5 means no findings, but
+at least one object above the size limit was not checked; exit 4 means a clean
+page without a whole-selection certificate. Exit 2 is a parse, authority,
+request, resource, shutdown or output failure. Findings take precedence over
+exit 5, and exit 5 over exit 4. `fg scrub --all` and `fg scrub lfs` use the same
+codes.
 
 ## Failure and resource boundaries
 
 An individual unreadable or invalid object becomes an `object_unverifiable`
 finding, carrying its native OID and the original typed node refusal in the
 library API. Diagnostics are not a claim of corruption: missing bytes,
-permissions, a configured object-size refusal and failed commitments differ.
+permissions and failed commitments differ. An object above the size limit is
+not a finding; see "Larger objects".
 The CLI bounds diagnostic text and marks truncation. Other selected objects
 continue until the page's object, finding or payload bound is reached.
 
@@ -86,7 +90,7 @@ existing complete, all-or-error graph audit without implicit fallback.
 ## Larger objects
 
 The default per-object ceiling remains 32 MiB. `--max-object-bytes` accepts
-an explicit positive byte count up to 16 GiB, matching the existing maximum
+an explicit positive byte count up to 1 TiB, matching the existing maximum
 page and whole-sweep payload allowances. This changes only the read-only
 scrub invocation's storage ceiling; it does not change serving, import or
 other node defaults, and it does not allocate a buffer of that size.
@@ -108,16 +112,35 @@ frankengit scrub ./fgit-data \
   --max-sweep-bytes 17179869184
 ```
 
-The original finding and receipt formats remain unchanged. A configured
-object-size refusal remains an unverifiable-object finding, while an
-insufficient page allowance remains a resource refusal or a page boundary.
-Neither is a corruption diagnosis.
+An object above `--max-object-bytes` is healthy as far as anyone knows: it was
+not read. It is not listed under `findings`. The receipt counts it in
+`objects_not_checked` and lists its ID, size and limit under `not_checked`;
+`not_checked_detail` names the first one and the options that would include
+all of them, for example:
+
+```text
+2 objects are above the size limit and were not checked; the first: object
+1192... has 52428800 bytes; the limit is 33554432; run again with
+--max-object-bytes 52428800 --max-bytes 125829478
+```
+
+The same text goes to standard error. Findings and unchecked objects share
+`--max-findings`. The limit applies to the size of the file in Git, so a file
+of exactly the limit is checked. An insufficient page allowance remains a page
+boundary, or a refusal that names `--max-bytes` or `--max-sweep-bytes` with a
+sufficient value.
+
+`fg fsck` and `fg backup export` certify the whole repository or nothing, so
+they refuse instead. Their message names the first object above the limit, its
+size, the limit, and options that are enough for the whole repository. When no
+accepted value is enough, for example for a commit, tree or tag above 256 MiB,
+the message says so and proposes no command.
 
 ## Complete graph audit with larger blobs
 
 `fg fsck` verifies the complete authority-selected object set and, by default,
 its local graph. It accepts an independent `--max-blob-bytes` allowance up to
-16 GiB. Omitting that option preserves the existing `--max-object-bytes`
+1 TiB. Omitting that option preserves the existing `--max-object-bytes`
 ceiling for every object. Explicitly allowing a larger blob does not raise the
 commit, tree or tag limit, the total `--max-bytes` allowance, object count,
 graph edge count, or timeout.
@@ -154,7 +177,7 @@ fields and the requirement to finish node shutdown before output are unchanged.
 `fg scrub ... --trusted-local --all` drives native pages in one process, under
 one request context and one exact authority head. `--max-page-objects`,
 `--max-findings` and `--max-bytes` remain per-page limits. `--max-pages` (default
-10,000, maximum 1,000,000) and `--max-sweep-bytes` (default and maximum 16 GiB)
+10,000, maximum 1,000,000) and `--max-sweep-bytes` (default 16 GiB, maximum 1 TiB)
 bound the whole operation. `--timeout-secs` is one cooperative sweep deadline,
 not a renewable per-page allowance. The same inherited runtime budget owns all
 materializations, object reads and final authentication.
@@ -281,11 +304,11 @@ The limits are independent; increasing one never increases another.
 | `--max-selected-objects` | 1,000,000 | 1,000,000 |
 | `--max-lfs-objects` | 4,096 | 1,000,000 |
 | `--max-findings` | 100 | 1,000 |
-| `--max-native-bytes` | 4 GiB | 16 GiB |
-| `--max-object-bytes` | 32 MiB | 16 GiB |
+| `--max-native-bytes` | 4 GiB | 1 TiB |
+| `--max-object-bytes` | 32 MiB | 1 TiB |
 | `--max-lfs-object-bytes` | 512 MiB | 512 MiB |
-| `--max-lfs-bytes` | 16 GiB | 16 GiB |
-| `--timeout-secs` | 300 seconds | 3,600 seconds |
+| `--max-lfs-bytes` | 16 GiB | 1 TiB |
+| `--timeout-secs` | 300 seconds | 86,400 seconds |
 
 Native payload accounting reserves a bounded object length before its body
 read, including reads that subsequently fail verification. LFS payload

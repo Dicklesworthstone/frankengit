@@ -2,6 +2,7 @@
 mod atp;
 mod fetch;
 mod incremental;
+mod intake_limits;
 mod recover;
 mod stream_export;
 mod stream_import;

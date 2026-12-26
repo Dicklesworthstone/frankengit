@@ -204,8 +204,41 @@ fn explicit_large_blob_export_preflight_and_interrupted_restore_roundtrip_in_bot
             "--object-format".into(),
             format.as_str().into(),
         ];
-        assert!(super::super::run(&export, &mut Vec::new()).is_err());
+        // The refusal itself says which command works.
+        let advice = format!(
+            "object {blob} has {LENGTH} bytes; the limit is {}; run again with --max-blob-bytes {LENGTH}",
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            super::super::run(&export, &mut Vec::new()).unwrap_err(),
+            advice
+        );
         assert!(!archive_path.exists());
+        let mut narrow = export.clone();
+        narrow.extend([
+            "--max-blob-bytes".into(),
+            (LENGTH - 1).to_string(),
+            "--max-archive-bytes".into(),
+            LENGTH.to_string(),
+        ]);
+        let refusal = super::super::run(&narrow, &mut Vec::new()).unwrap_err();
+        assert!(
+            refusal.contains(&format!(
+                "the limit is {}; run again with --max-blob-bytes {LENGTH} --max-archive-bytes ",
+                LENGTH - 1
+            )),
+            "{refusal}"
+        );
+        let words = refusal.split(' ').collect::<Vec<_>>();
+        narrow.truncate(export.len());
+        narrow.extend(words[words.len() - 4..].iter().map(|word| (*word).into()));
+        narrow[2] = scratch
+            .0
+            .join("as-proposed.fg")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        super::super::run(&narrow, &mut Vec::new()).unwrap();
         export.extend(["--max-blob-bytes".into(), LENGTH.to_string()]);
         super::super::run(&export, &mut Vec::new()).unwrap();
         let expected = pin(&archive_path);
@@ -221,7 +254,10 @@ fn explicit_large_blob_export_preflight_and_interrupted_restore_roundtrip_in_bot
             "--verification-instance".into(),
             "991".into(),
         ];
-        assert!(super::super::run(&verify, &mut Vec::new()).is_err());
+        assert_eq!(
+            super::super::run(&verify, &mut Vec::new()).unwrap_err(),
+            advice
+        );
         assert!(!verification_root.exists());
         verify.extend(["--max-blob-bytes".into(), LENGTH.to_string()]);
         super::super::run(&verify, &mut Vec::new()).unwrap();

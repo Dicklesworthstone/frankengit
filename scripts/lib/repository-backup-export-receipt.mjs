@@ -8,7 +8,7 @@ import { validateBackupDonorReceipt } from './repository-backup-donor.mjs';
 
 const IDENTITY = ['tenant_id', 'repository_id', 'incarnation_id', 'object_format'];
 const COUNTS = { objects: BigInt(BACKUP_LIMITS.maximumObjects), references: 100000n, payload_bytes: BigInt(BACKUP_LIMITS.maximumArchiveBytes),
-  local_edges: 1000000n, external_gitlinks: 1000000n };
+  local_edges: 134217728n, external_gitlinks: 134217728n };
 const TRUE = ['complete', 'object_graph_verified', 'original_payload_commitments_verified', 'source_head_revalidated', 'node_closed'];
 const FALSE = ['signature_verified', 'external_artifacts_included', 'physical_orphans_included'];
 const FIELDS = ['type', 'schema_version', 'sha256', 'bytes', ...IDENTITY, 'head_generation', ...Object.keys(COUNTS), ...TRUE, 'scope', ...FALSE, ...BACKUP_CHECKPOINT_FIELDS];

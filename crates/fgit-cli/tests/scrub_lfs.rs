@@ -289,4 +289,17 @@ fn real_cli_refuses_stale_fences_and_resource_exhaustion_without_a_success_recei
         assert_eq!(error.object().unwrap()["complete"], Value::Bool(false));
     }
     assert_eq!(report(fixture.audit(&[]), 0), before);
+
+    // A native object above its limit is neither a finding nor a refusal. It
+    // is listed, and the proposed options read it.
+    let partial = report(fixture.audit(&["--max-object-bytes", "1"]), 5);
+    assert_eq!(partial["finding_count"].unsigned(), Some(0));
+    assert_eq!(partial["objects_not_checked"].unsigned(), Some(4));
+    assert_eq!(partial["pointer_inventory_complete"], Value::Bool(false));
+    assert_eq!(partial["healthy"], Value::Bool(false));
+    let advice = partial["not_checked_detail"].text().unwrap();
+    let (_, options) = advice.split_once("; run again with ").unwrap();
+    let options = options.split(' ').collect::<Vec<_>>();
+    assert_eq!(options[0], "--max-object-bytes");
+    assert_eq!(report(fixture.audit(&options), 0), before);
 }

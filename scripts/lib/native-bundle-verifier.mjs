@@ -102,17 +102,17 @@ export function normalizeNativeBundleOptions(options) {
     || options.fg.length > 4096 || /[\0\r\n]/.test(options.fg)) throw fail('native_absolute_fg_path_required');
   const result = { ...NATIVE_BUNDLE_LIMITS, fileBacked: false, ...options };
   if (typeof result.fileBacked !== 'boolean') throw fail('native_invalid_file_profile');
-  const maximumMiB = result.fileBacked ? 16384 : 128;
+  const maximumMiB = result.fileBacked ? 1048576 : 128;
   integer(result.maxInputMiB, 1, maximumMiB, 'native_input_limit');
   integer(result.maxExpandedMiB, 1, maximumMiB, 'native_expanded_limit');
-  integer(result.maxBlobMiB, 1, result.fileBacked ? 16384 : 32, 'native_blob_limit');
+  integer(result.maxBlobMiB, 1, result.fileBacked ? 1048576 : 32, 'native_blob_limit');
   if (!result.fileBacked && options.maxBlobMiB !== undefined && options.maxBlobMiB !== 32) {
     throw fail('native_blob_limit_requires_file_profile');
   }
   if (result.expectedBytes !== undefined) integer(result.expectedBytes, 1, result.maxInputMiB * MIB, 'native_invalid_expected_bytes');
-  integer(result.maxObjects, 1, 100000, 'native_object_limit');
+  integer(result.maxObjects, 1, 1000000, 'native_object_limit');
   integer(result.maxRefs, 1, 4096, 'native_ref_limit');
-  integer(result.timeoutMs, 1, 3600000, 'native_timeout_limit');
+  integer(result.timeoutMs, 1, 86400000, 'native_timeout_limit');
   if (result.recoveryHead !== undefined) {
     normalizeNativeRecoveryHead(result.recoveryHead);
     // Recovery carries a bounded idx and metadata; ordinary reports keep their

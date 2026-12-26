@@ -164,14 +164,14 @@ fn file_backed_recovery_forwards_explicit_profiles_with_order_independent_larger
             "--scratch-dir",
             "private",
             "--max-input-mib",
-            "16385",
+            "1048577",
         ]),
         args(&[
             "--file-backed",
             "--scratch-dir",
             "private",
             "--max-expanded-mib",
-            "16385",
+            "1048577",
         ]),
     ] {
         let mut values = base();

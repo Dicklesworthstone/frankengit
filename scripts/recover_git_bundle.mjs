@@ -21,9 +21,9 @@ This is Git source recovery, not FrankenGit forge/authority/capsule restore.
   --native-fg PATH           Select an absolute-path trusted native Rust fg build
   --native-timeout-secs N    Whole native recovery (default 60; see limits below)
   --native-file-backed       Stream native verification and pack materialization
-  --native-max-input-mib N   File-backed input ceiling, 1..16384 (default 16)
-  --native-max-expanded-mib N File-backed expanded ceiling, 1..16384 (default 128)
-  --native-max-blob-mib N    Streamed blob/base/result ceiling, 1..16384 (default 32)
+  --native-max-input-mib N   File-backed input ceiling, 1..1048576 (default 16)
+  --native-max-expanded-mib N File-backed expanded ceiling, 1..1048576 (default 128)
+  --native-max-blob-mib N    Streamed blob/base/result ceiling, 1..1048576 (default 32)
   --resume                   Resume an exact interrupted recovery, never overwrite
   --head REF                 Explicit advertised refs/heads/... for HEAD
   --head-hex HEX             Byte-exact hexadecimal alternative to --head
@@ -36,8 +36,8 @@ ${ATTESTATION_HELP}  --                        Remaining arguments are literal p
   --help                    Print help without opening files
 
 Input defaults to 16 MiB; expanded object data to 128 MiB. Explicit native
-file-backed mode allows independently selected limits up to 16384 MiB and a
-1..3600-second deadline. Other native runs retain their 16/128 MiB limits and
+file-backed mode allows independently selected limits up to 1048576 MiB and a
+1..86400-second deadline. Other native runs retain their 16/128 MiB limits and
 1..300-second deadline. Object/ref/report and individual-object limits remain
 bounded. All three byte-limit flags require --native-file-backed. The blob
 allowance includes blob delta bases/results. Metadata, program, total expansion
@@ -92,7 +92,7 @@ async function parse(args) {
         if (seen.has(arg)) throw new Error('duplicate_option'); seen.add(arg);
         if (arg === '--native-fg') nativeFg = value;
         else if (arg === '--native-timeout-secs') {
-          if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 3600) throw new Error('native_timeout_limit');
+          if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 86400) throw new Error('native_timeout_limit');
           nativeTimeoutMs = Number(value) * 1000;
         } else if (['--native-max-input-mib', '--native-max-expanded-mib', '--native-max-blob-mib'].includes(arg)) {
           if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value))) {

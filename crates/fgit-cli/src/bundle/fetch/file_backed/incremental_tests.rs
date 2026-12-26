@@ -32,8 +32,8 @@ fn incremental_original_allowance_is_explicit_and_independent() {
     assert_eq!(full.profile, SourceProfile::Full);
     let default = parse(&args(&["--incremental"])).unwrap();
     assert_eq!(default.profile.original_byte_limit(), 128 * MIB);
-    let enlarged = parse(&args(&["--max-original-mib", "16384", "--incremental"])).unwrap();
-    assert_eq!(enlarged.profile.original_byte_limit(), 16_384 * MIB);
+    let enlarged = parse(&args(&["--max-original-mib", "1048576", "--incremental"])).unwrap();
+    assert_eq!(enlarged.profile.original_byte_limit(), 1_048_576 * MIB);
     assert_eq!(
         enlarged.query.limits.pack.max_total_expanded_bytes,
         full.query.limits.pack.max_total_expanded_bytes
@@ -120,7 +120,7 @@ fn incremental_ambiguities_and_unbounded_original_reads_refuse_before_io() {
         vec!["--incremental", "--incremental"],
         vec!["--incremental", "--max-original-mib", "0"],
         vec!["--incremental", "--max-original-mib", "01"],
-        vec!["--incremental", "--max-original-mib", "16385"],
+        vec!["--incremental", "--max-original-mib", "1048577"],
         vec![
             "--incremental",
             "--max-original-mib",

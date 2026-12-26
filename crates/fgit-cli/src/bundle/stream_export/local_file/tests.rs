@@ -215,7 +215,7 @@ fn final_directory_sync_error_retains_visible_file_truth() {
 #[test]
 fn no_empty_or_oversized_profile_is_accepted() {
     let directory = Directory::new();
-    for maximum in [0, 16 * 1024 * 1024 * 1024 + 1] {
+    for maximum in [0, fgit_node::MAX_IMPORT_EXPANDED_BYTES + 1] {
         assert!(OwnedExport::create(&directory.destination(), maximum).is_err());
     }
     let mut empty = OwnedExport::create(&directory.destination(), 1024).unwrap();

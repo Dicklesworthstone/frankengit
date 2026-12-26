@@ -171,7 +171,7 @@ fn export_profile_controls_total_bytes_without_widening_per_object_or_graph_limi
     assert_eq!(graph.max_payload_bytes, 2 << 30);
     assert_eq!(graph.max_object_bytes, 32 * 1024 * 1024);
     assert_eq!(graph.max_objects, 100_000);
-    assert_eq!(graph.max_edges, 1_000_000);
+    assert_eq!(graph.max_edges, fgit_git_object::MAX_GRAPH_EDGES);
     assert!(
         parse(&args(&[
             "--max-archive-bytes",
@@ -210,7 +210,7 @@ fn export_profile_accepts_explicit_independent_blob_and_inventory_budgets() {
     assert_eq!(graph.max_object_bytes, 32 * 1024 * 1024);
     assert_eq!(graph.max_objects, 1_000_000);
     assert_eq!(graph.max_references, 100_000);
-    assert_eq!(graph.max_edges, 1_000_000);
+    assert_eq!(graph.max_edges, fgit_git_object::MAX_GRAPH_EDGES);
     assert_eq!(graph.max_payload_bytes, 2 << 30);
     for extra in [
         vec!["--max-blob-bytes"],

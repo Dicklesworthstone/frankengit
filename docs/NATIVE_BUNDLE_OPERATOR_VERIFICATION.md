@@ -46,7 +46,7 @@ node scripts/verify_git_bundle_native.mjs ./large.bundle \
   --expect-sha256 "$KNOWN_BUNDLE_SHA256"
 ```
 
-This permits input, expanded-payload and streamed-blob limits up to 16,384
+This permits input, expanded-payload and streamed-blob limits up to 1,048,576
 MiB each. Selecting the mode alone leaves the input/expanded defaults at 128 MiB
 and the blob default at 32 MiB; each larger allowance must be requested explicitly.
 The blob allowance is independent: increasing it never increases total expansion,
@@ -233,7 +233,7 @@ native content-verification report.
 Signed and unsigned invocations default to a 16 MiB input allowance and 128 MiB
 expanded-payload allowance. `--native-max-input-mib` and
 `--native-max-expanded-mib` select explicit limits up to 128 MiB in memory, or
-up to 16,384 MiB with `--native-file-backed`. The mode alone does not raise the
+up to 1,048,576 MiB with `--native-file-backed`. The mode alone does not raise the
 defaults. For a large signed portable bundle:
 
 ```sh
@@ -253,7 +253,7 @@ blob delta bases/results. It never widens metadata, delta programs or total expa
 reference and report limits stay in force. The separate `verify_git_bundle_native.mjs` command defaults to 128 MiB
 input and does not consume detached approvals itself.
 
-`--native-timeout-secs` selects one 1..3600-second native operation deadline,
+`--native-timeout-secs` selects one 1..86400-second native operation deadline,
 including authentication, snapshot staging and child processing. Authentication
 time is subtracted from the child's allowance; it does not earn a fresh budget.
 Final approval checks share the same deadline. Native verification checks its

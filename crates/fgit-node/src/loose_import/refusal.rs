@@ -446,6 +446,15 @@ impl Display for LooseGitImportRefusal {
                 formatter,
                 "source object named {expected} re-identifies as {observed}"
             ),
+            // The objects read so far are sound; there are too many of these.
+            Self::ObjectGraph {
+                identity,
+                code: fgit_types::RefusalCode::ResourceBudgetExceeded,
+            } => write!(
+                formatter,
+                "the source repository has more than {} links between its objects (tree entries, parents and tag targets), the most that one import follows; reading stopped at object {identity}",
+                fgit_git_object::MAX_GRAPH_EDGES
+            ),
             Self::ObjectGraph { identity, code } => write!(
                 formatter,
                 "source object {identity} has an invalid native graph: {code:?}"

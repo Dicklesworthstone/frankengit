@@ -428,7 +428,7 @@ async function recover(input, destination, request, options, fileBacked) {
           ...(fileBacked ? ['nativeLimits', 'nativeArtifact'] : [])].includes(key))) failure('invalid_recovery_options');
     const { signal, onProgress = () => {}, timeoutMs = 60000, verificationLimits = {}, resume = false } = options;
     if (typeof resume !== 'boolean' || (signal !== undefined && !(signal instanceof AbortSignal)) || typeof onProgress !== 'function' ||
-        !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > (fileBacked ? 3600000 : 300000)) failure('invalid_recovery_options');
+        !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > (fileBacked ? 86400000 : 300000)) failure('invalid_recovery_options');
     if (typeof destination !== 'string' || !destination || destination.length > 4096 ||
         destination.includes('\0') || /[\uD800-\uDFFF]/u.test(destination)) failure('invalid_recovery_destination');
     if (constants.O_NOFOLLOW === undefined || constants.O_DIRECTORY === undefined) failure('recovery_filesystem_profile_unsupported');

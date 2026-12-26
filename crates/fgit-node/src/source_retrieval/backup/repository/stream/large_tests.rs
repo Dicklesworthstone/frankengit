@@ -241,24 +241,43 @@ fn streaming_limits_precede_payload_reads_and_do_not_widen_metadata_or_archive_b
         ..Default::default()
     };
     let mut decoder = StreamDecoder::new(metadata.as_slice(), limits, &mut || Ok(())).unwrap();
+    let refusal = decoder
+        .visit_record(&mut || Ok(()), |_, _| {
+            panic!("metadata bound before visitor")
+        })
+        .unwrap_err();
     assert!(
-        decoder
-            .visit_record(&mut || Ok(()), |_, _| panic!(
-                "metadata bound before visitor"
-            ))
-            .is_err()
+        refusal.contains(&format!(
+            "has {} bytes; the limit is {MAX_OBJECT_BYTES} for a commit, tree or tag",
+            MAX_OBJECT_BYTES + 1
+        )),
+        "{refusal}"
     );
+    // No option helps here, so none is named.
+    assert!(!refusal.contains("--max"), "{refusal}");
     let payload = b"binary\0payload\xff\n";
     let id = git_object_id(format, GitObjectKind::Blob, payload);
-    for denied in [
-        TransferLimits {
-            max_blob_bytes: payload.len() as u64 - 1,
-            ..Default::default()
-        },
-        TransferLimits {
-            max_archive_bytes: bytes.len() as u64 - 1,
-            ..Default::default()
-        },
+    let blob_text = format!(
+        "object {id} has {} bytes; the limit is {}; run again with --max-blob-bytes {}",
+        payload.len(),
+        payload.len() - 1,
+        payload.len()
+    );
+    for (denied, expected) in [
+        (
+            TransferLimits {
+                max_blob_bytes: payload.len() as u64 - 1,
+                ..Default::default()
+            },
+            blob_text.as_str(),
+        ),
+        (
+            TransferLimits {
+                max_archive_bytes: bytes.len() as u64 - 1,
+                ..Default::default()
+            },
+            "repository backup archive-byte limit exceeded",
+        ),
     ] {
         let mut encoder = StreamEncoder::new(
             io::sink(),
@@ -270,7 +289,7 @@ fn streaming_limits_precede_payload_reads_and_do_not_widen_metadata_or_archive_b
         )
         .unwrap();
         let mut unread = Cursor::new(payload);
-        assert!(
+        assert_eq!(
             encoder
                 .object_stream(
                     id,
@@ -280,15 +299,17 @@ fn streaming_limits_precede_payload_reads_and_do_not_widen_metadata_or_archive_b
                     &mut unread,
                     &mut || Ok(())
                 )
-                .is_err()
+                .unwrap_err(),
+            expected
         );
         assert_eq!(unread.position(), 0);
         assert!(encoder.finish(&mut || Ok(())).is_err());
         let mut decoder = StreamDecoder::new(bytes.as_slice(), denied, &mut || Ok(())).unwrap();
-        assert!(
+        assert_eq!(
             decoder
                 .visit_record(&mut || Ok(()), |_, _| panic!("limit before visitor"))
-                .is_err()
+                .unwrap_err(),
+            expected
         );
     }
     for max_blob_bytes in [0, (1 << 40) + 1] {

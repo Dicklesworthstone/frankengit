@@ -325,7 +325,7 @@ fn exact_graph_limits_and_invalid_timeouts_never_turn_into_partial_success() {
             .is_err()
         );
     }
-    for timeout in [Duration::ZERO, Duration::from_secs(3601)] {
+    for timeout in [Duration::ZERO, Duration::from_secs(86_401)] {
         assert!(matches!(
             run(
                 &node,
@@ -412,6 +412,80 @@ fn streaming_query() -> GraphAuditQuery {
     }
 }
 
+/// What a complete audit of these objects needs, from the payloads themselves.
+fn sizes_of(node: &OneNode, blob: GitOid, metadata: [GitOid; 2]) -> SelectionSizes {
+    let bytes = |oid| node.read_git_object(oid).unwrap().payload().len() as u64;
+    let metadata = metadata.map(bytes);
+    SelectionSizes {
+        largest_blob: bytes(blob),
+        largest_metadata: metadata[0].max(metadata[1]),
+        payload_bytes: bytes(blob) + metadata[0] + metadata[1],
+    }
+}
+
+/// The refusal names the object, its size, the limit in force, and what is
+/// enough for everything.
+fn assert_object_over_limit(
+    result: Result<(usize, u64), GraphAuditRefusal>,
+    is_blob: bool,
+    expected: ObjectOverLimit,
+    sizes: SelectionSizes,
+) {
+    let refusal = result.unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "object_over_limit: object {} has {} bytes; the limit is {}",
+            expected.oid, expected.payload_bytes, expected.maximum
+        )
+    );
+    let GraphAuditRefusal::ObjectOverLimit {
+        object,
+        blob,
+        selection,
+    } = refusal
+    else {
+        unreachable!("the text above belongs to this refusal");
+    };
+    assert_eq!((object, blob, selection), (expected, is_blob, Some(sizes)));
+}
+
+fn assert_payload_over_limit(
+    result: Result<(usize, u64), GraphAuditRefusal>,
+    maximum: u64,
+    sizes: SelectionSizes,
+) {
+    match result {
+        Err(GraphAuditRefusal::PayloadOverLimit {
+            maximum: observed,
+            selection,
+        }) => assert_eq!((observed, selection), (maximum, Some(sizes))),
+        result => panic!("expected the total allowance to refuse, got {result:?}"),
+    }
+}
+
+#[test]
+fn sizes_of_a_selection_are_complete_or_absent() {
+    let (_scratch, node) = setup(GitHashAlgorithm::Sha1);
+    let (blob, tree, root) = large_graph(&node, 100);
+    let mut objects = BTreeSet::from([blob, tree, root]);
+    assert_eq!(
+        node.selection_sizes(&objects, &mut || true),
+        Some(sizes_of(&node, blob, [tree, root]))
+    );
+    // A caller without time left gets no half answer.
+    let mut steps = 0;
+    let interrupted = node.selection_sizes(&objects, &mut || {
+        steps += 1;
+        steps < objects.len()
+    });
+    assert_eq!((interrupted, steps), (None, objects.len()));
+    // Neither does one whose selection has an object without an envelope.
+    objects.insert(GitOid::from_hex(GitHashAlgorithm::Sha1, &"ab".repeat(20)).unwrap());
+    assert_eq!(node.selection_sizes(&objects, &mut || true), None);
+    node.shutdown().unwrap();
+}
+
 // Test-only fault location. Production inspection uses exactly the selected
 // native IDs, never a filesystem scan as a membership or retention decision.
 fn body_path(root: &std::path::Path, oid: GitOid) -> PathBuf {
@@ -459,6 +533,7 @@ fn streamed_graph_and_object_receipts_keep_metadata_small_and_total_bytes_exact(
         let (blob, tree, root) = large_graph(&node, 0);
         publish(&node, root, BTreeSet::from([blob, tree, root]));
         let baseline = run(&node, GraphAuditQuery::default()).unwrap();
+        let sizes = sizes_of(&node, blob, [tree, root]);
         let before = node.runtime().block_on(node.read_authority_head()).unwrap();
         let path = body_path(&scratch.0, blob);
         let original = fs::read(&path).unwrap();
@@ -499,39 +574,40 @@ fn streamed_graph_and_object_receipts_keep_metadata_small_and_total_bytes_exact(
         assert_eq!(objects.references(), graph.graph().references);
         assert_eq!(objects.payload_bytes(), graph.graph().payload_bytes);
 
+        assert_eq!(sizes.payload_bytes, graph.graph().payload_bytes);
         for verify_graph in [false, true] {
-            for (limited, expected) in [
+            // Without an own allowance, a blob has the limit of every object.
+            for (max_blob_bytes, maximum) in [
+                (None, 2048),
                 (
-                    GraphAuditQuery {
-                        max_blob_bytes: None,
-                        ..query
-                    },
-                    "object bytes",
-                ),
-                (
-                    GraphAuditQuery {
-                        max_blob_bytes: Some(STREAMED_BLOB_BYTES as u64 - 1),
-                        ..query
-                    },
-                    "blob bytes",
-                ),
-                (
-                    GraphAuditQuery {
-                        limits: GraphLimits {
-                            max_payload_bytes: graph.graph().payload_bytes - 1,
-                            ..query.limits
-                        },
-                        ..query
-                    },
-                    "payload bytes",
+                    Some(STREAMED_BLOB_BYTES as u64 - 1),
+                    STREAMED_BLOB_BYTES as u64 - 1,
                 ),
             ] {
-                let result = run_mode(&node, limited, verify_graph);
-                assert!(
-                    matches!(result, Err(GraphAuditRefusal::Graph(GraphRefusal::Limit(name))) if name == expected),
-                    "{verify_graph}: {expected}: {result:?}"
+                let limited = GraphAuditQuery {
+                    max_blob_bytes,
+                    ..query
+                };
+                assert_object_over_limit(
+                    run_mode(&node, limited, verify_graph),
+                    true,
+                    ObjectOverLimit {
+                        oid: blob,
+                        payload_bytes: STREAMED_BLOB_BYTES as u64,
+                        maximum,
+                    },
+                    sizes,
                 );
             }
+            let maximum = sizes.payload_bytes - 1;
+            let limited = GraphAuditQuery {
+                limits: GraphLimits {
+                    max_payload_bytes: maximum,
+                    ..query.limits
+                },
+                ..query
+            };
+            assert_payload_over_limit(run_mode(&node, limited, verify_graph), maximum, sizes);
         }
         fn require_send(value: impl Send) {
             drop(value);
@@ -556,6 +632,13 @@ fn a_blob_allowance_never_widens_metadata_or_the_nodes_selected_blob_policy() {
         let (blob, tree, root) = large_graph(&node, 8192);
         publish(&node, root, BTreeSet::from([blob, tree, root]));
         let baseline = run(&node, GraphAuditQuery::default()).unwrap();
+        let sizes = sizes_of(&node, blob, [tree, root]);
+        // The commit is the only object above the narrow metadata limit.
+        let too_large = ObjectOverLimit {
+            oid: root,
+            payload_bytes: sizes.largest_metadata,
+            maximum: 2048,
+        };
         let before = node.runtime().block_on(node.read_authority_head()).unwrap();
         let config = node
             .service_config
@@ -573,12 +656,8 @@ fn a_blob_allowance_never_widens_metadata_or_the_nodes_selected_blob_policy() {
             ..streaming_query()
         };
         for verify_graph in [false, true] {
-            assert!(matches!(
-                run_mode(&node, query, verify_graph),
-                Err(GraphAuditRefusal::Graph(GraphRefusal::Limit(
-                    "object bytes"
-                )))
-            ));
+            let result = run_mode(&node, query, verify_graph);
+            assert_object_over_limit(result, false, too_large, sizes);
         }
         assert_eq!(
             node.runtime().block_on(node.read_authority_head()).unwrap(),
@@ -594,12 +673,8 @@ fn a_blob_allowance_never_widens_metadata_or_the_nodes_selected_blob_policy() {
                 run_mode(&node, query, verify_graph).unwrap(),
                 (3, baseline.graph().payload_bytes)
             );
-            assert!(matches!(
-                run_mode(&node, streaming_query(), verify_graph),
-                Err(GraphAuditRefusal::Graph(GraphRefusal::Limit(
-                    "object bytes"
-                )))
-            ));
+            let result = run_mode(&node, streaming_query(), verify_graph);
+            assert_object_over_limit(result, false, too_large, sizes);
         }
         node.shutdown().unwrap();
 
@@ -614,10 +689,16 @@ fn a_blob_allowance_never_widens_metadata_or_the_nodes_selected_blob_policy() {
         // is one byte above the node's selected-blob allowance.
         node.git_object_header(blob).unwrap();
         for verify_graph in [false, true] {
-            assert!(matches!(
+            assert_object_over_limit(
                 run_mode(&node, query, verify_graph),
-                Err(GraphAuditRefusal::Graph(GraphRefusal::Limit("blob bytes")))
-            ));
+                true,
+                ObjectOverLimit {
+                    oid: blob,
+                    payload_bytes: STREAMED_BLOB_BYTES as u64,
+                    maximum: STREAMED_BLOB_BYTES as u64 - 1,
+                },
+                sizes,
+            );
         }
         assert_eq!(
             node.runtime().block_on(node.read_authority_head()).unwrap(),
@@ -634,6 +715,7 @@ fn streaming_limits_precede_corrupt_body_work_and_exact_framing_still_refuses() 
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
         let (blob, tree, root) = large_graph(&node, 0);
         publish(&node, root, BTreeSet::from([blob, tree, root]));
+        let sizes = sizes_of(&node, blob, [tree, root]);
         let before = node.runtime().block_on(node.read_authority_head()).unwrap();
         let path = body_path(&scratch.0, blob);
         let original = fs::read(&path).unwrap();
@@ -650,31 +732,30 @@ fn streaming_limits_precede_corrupt_body_work_and_exact_framing_still_refuses() 
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&path, &damaged).unwrap();
         for verify_graph in [false, true] {
-            for (limited, expected) in [
-                (
-                    GraphAuditQuery {
-                        max_blob_bytes: Some(STREAMED_BLOB_BYTES as u64 - 1),
-                        ..streaming_query()
-                    },
-                    "blob bytes",
-                ),
-                (
-                    GraphAuditQuery {
-                        limits: GraphLimits {
-                            max_payload_bytes: STREAMED_BLOB_BYTES as u64 - 1,
-                            ..streaming_query().limits
-                        },
-                        ..streaming_query()
-                    },
-                    "payload bytes",
-                ),
-            ] {
-                let result = run_mode(&node, limited, verify_graph);
-                assert!(
-                    matches!(result, Err(GraphAuditRefusal::Graph(GraphRefusal::Limit(name))) if name == expected),
-                    "{verify_graph}: {expected}: {result:?}"
-                );
-            }
+            // The damaged body stays unread: both refusals come from its size.
+            let maximum = STREAMED_BLOB_BYTES as u64 - 1;
+            let limited = GraphAuditQuery {
+                max_blob_bytes: Some(maximum),
+                ..streaming_query()
+            };
+            assert_object_over_limit(
+                run_mode(&node, limited, verify_graph),
+                true,
+                ObjectOverLimit {
+                    oid: blob,
+                    payload_bytes: STREAMED_BLOB_BYTES as u64,
+                    maximum,
+                },
+                sizes,
+            );
+            let limited = GraphAuditQuery {
+                limits: GraphLimits {
+                    max_payload_bytes: maximum,
+                    ..streaming_query().limits
+                },
+                ..streaming_query()
+            };
+            assert_payload_over_limit(run_mode(&node, limited, verify_graph), maximum, sizes);
             assert_fabric_refusal(
                 run_mode(&node, streaming_query(), verify_graph),
                 blob,

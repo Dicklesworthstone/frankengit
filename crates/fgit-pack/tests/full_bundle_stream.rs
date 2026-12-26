@@ -432,6 +432,7 @@ fn independent_budgets_are_aggregate_and_the_exact_permitted_boundary_succeeds()
     exact.envelope.max_bundle_bytes = receipt.bundle_bytes();
     exact.envelope.max_header_bytes = receipt.header_bytes();
     exact.envelope.max_references = refs.len() + 1;
+    assert_eq!(exact.max_graph_edges, fgit_git_object::MAX_GRAPH_EDGES);
     exact.max_graph_edges = 3;
     exact.max_compression_work = receipt.compression_work();
     let (_, permitted) = export(&source, format, &refs, Some(commit), &ids, &exact).unwrap();

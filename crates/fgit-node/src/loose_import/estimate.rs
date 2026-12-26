@@ -71,7 +71,8 @@ pub const ESTIMATE_SCHEMA: &str = "frankengit.estimate.v1";
 ///   + `128 B` per tip file/omission + `96 B` per commit (ancestry graph).
 pub const ESTIMATE_MODEL_VERSION: &str = "fg-estimate-structural-v2";
 
-/// Largest `--max-expanded-mib` import profile (`16,384 MiB`).
+/// The largest `--max-expanded-mib` of every import, and of every file-backed
+/// bundle command (1 TiB).
 pub const MAX_IMPORT_EXPANDED_BYTES: u64 = graph::MAX_EXPLICIT_OBJECT_BYTES;
 /// Default `ReceivedPackCache` budget (`crates/fgit-node/src/lib.rs`).
 const RECEIVED_PACK_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -95,8 +96,8 @@ const DERIVED_INDEX_PER_COMMIT_BYTES: u64 = 96;
 const FGOB_PREFIX_BYTES: u64 = 8;
 /// Default authority metadata body bound matching `NodeConfig::new`.
 const DEFAULT_AUTHORITY_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Independent graph edge budget matching `loose_import::graph`.
-const MAX_ESTIMATE_GRAPH_EDGES: usize = 32_000_000;
+/// The same limit as the import, or the estimate would promise what it refuses.
+const MAX_ESTIMATE_GRAPH_EDGES: usize = fgit_git_object::MAX_GRAPH_EDGES;
 
 /// Typed refusal produced by `fg estimate` (CLI exits 3).
 #[derive(Debug)]
@@ -1038,7 +1039,8 @@ fn evaluate_import_admission(
             observed: expanded_bytes,
             limit: MAX_IMPORT_EXPANDED_BYTES,
             message: format!(
-                "expanded reachable object bytes ({expanded_bytes}) exceed largest fg import profile ({MAX_IMPORT_EXPANDED_BYTES} bytes / 16384 MiB)"
+                "expanded reachable object bytes ({expanded_bytes}) exceed largest fg import profile ({MAX_IMPORT_EXPANDED_BYTES} bytes / {} MiB)",
+                MAX_IMPORT_EXPANDED_BYTES / (1024 * 1024)
             ),
         });
     }

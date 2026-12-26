@@ -483,11 +483,15 @@ fn limits_and_cancelled_requests_are_not_object_findings_or_success_pages() {
             ..Default::default()
         },
         ScrubQuery {
+            max_payload_bytes: MAX_PAGE_BYTES + 1,
+            ..Default::default()
+        },
+        ScrubQuery {
             timeout: Duration::ZERO,
             ..Default::default()
         },
         ScrubQuery {
-            timeout: Duration::from_secs(3601),
+            timeout: Duration::from_secs(86_401),
             ..Default::default()
         },
     ] {
@@ -512,6 +516,7 @@ fn limits_and_cancelled_requests_are_not_object_findings_or_success_pages() {
                 max_selected_objects: objects.len(),
                 max_page_objects: objects.len(),
                 max_findings: objects.len(),
+                max_payload_bytes: MAX_PAGE_BYTES,
                 ..Default::default()
             }
         )

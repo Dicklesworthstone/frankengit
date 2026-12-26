@@ -337,8 +337,8 @@ class Campaign:
                         receipt["refused_transports"] == 0, "incomplete drain")
 
     def prepare(self, storage, source, base, fmt, depth):
-        # The import and receive lanes each bound a single incoming graph
-        # at four million edges. Admit the same linear history in batches.
+        # A single import could carry the whole graph since frankengit-p95tk.
+        # The batches stay, so that results remain comparable with older ones.
         self.step = "import"
         self.run(self.fg, "init", storage, TENANT, REPO, fmt)
         first = min(depth, 800)

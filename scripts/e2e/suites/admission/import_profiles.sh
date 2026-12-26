@@ -39,7 +39,7 @@ for fmt in ['sha1', 'sha256']:
     source, store = root / (fmt + '-source'), root / (fmt + '-node')
     key = 'profile-' + fmt
     import_args = [fg, 'import', store, tenant, repository, principal, key, source, '--json']
-    for number in ['0', '16385']:
+    for number in ['0', '1048577']:
         run(fmt + '-bad-' + number, import_args + ['--max-expanded-mib', number], 2)
         assert not store.exists(), 'malformed profile must fail before node creation'
     run(fmt + '-fixture-init', ['git', 'init', '-q', '--bare', '-b', 'main', '--object-format=' + fmt, '--template=', source])
@@ -59,7 +59,7 @@ for fmt in ['sha1', 'sha256']:
     assert accepted['state'] == 'committed' and accepted['atomic'] and accepted['node_closed']
     selected = json.loads(run(fmt + '-selected', refs)[0])
     assert selected['references'] == [{'reference_hex': b'refs/heads/main'.hex(), 'tip': tip}]
-    for number in ['8', '16384']:
+    for number in ['8', '1048576']:
         assert json.loads(run(fmt + '-retry-' + number, import_args + ['--max-expanded-mib', number])[0]) == accepted
     assert json.loads(run(fmt + '-legacy-retry', import_args)[0]) == accepted
     source.rename(root / (fmt + '-source-offline'))

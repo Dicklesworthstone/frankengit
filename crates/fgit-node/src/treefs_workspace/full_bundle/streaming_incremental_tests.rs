@@ -837,7 +837,7 @@ fn inherited_stop_causes_and_the_exact_start_head_fence_are_preserved() {
     }
     for timeout in [
         Duration::ZERO,
-        Duration::from_secs(3601),
+        Duration::from_secs(86_401),
         Duration::from_nanos(1),
     ] {
         let (result, bytes) = stream(

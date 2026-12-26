@@ -57,7 +57,7 @@ export function repositoryBackupReceipt(process, operation, statement, instance,
   const field = operation === 'verify' ? 'verification_instance' : 'destination_instance';
   if (!nativeInteger(v[field], 1n, 9223372036854775807n) || String(v[field]) !== instance) fail('backup_native_instance_mismatch');
   if (operation === 'verify') {
-    if (!nativeInteger(v.local_edges, 0n, 1000000n) || !nativeInteger(v.external_gitlinks, 0n, 1000000n)
+    if (!nativeInteger(v.local_edges, 0n, 134217728n) || !nativeInteger(v.external_gitlinks, 0n, 134217728n)
       || v.authority_import_verified !== true || v.scratch_removed !== true
       || ['git_payloads_written', 'destination_authority_published', 'destination_readback_verified', 'newest_checkpoint_verified', 'external_artifacts_verified'].some(k => v[k] !== false)) fail('backup_native_receipt_mismatch');
   } else if (v.source_tokens_preserved !== false || v.external_artifacts_restored !== false || v.reopened_and_verified !== true

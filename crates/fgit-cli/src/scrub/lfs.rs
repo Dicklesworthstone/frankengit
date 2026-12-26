@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 //! Whole-selection LFS damage inventory through the native authenticated reader.
 
-use super::{Diagnostic, MIB, head_token, parse_head, positive, quote};
+use super::{
+    Diagnostic, MAX_BYTES, MIB, SizeOption, Unchecked, head_token, not_checked_json, nullable_text,
+    parse_head, positive, quote, remark,
+};
 use fgit_node::source_retrieval::integrity::scrub::lfs::{LfsAuditQuery, SelectedLfsAudit};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_object_fabric::artifact::storage::lfs::MAX_OBJECT_BYTES;
@@ -12,15 +15,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-const MAX_BYTES: u64 = 16 * 1024 * MIB;
 const USAGE: &str = "usage: fg scrub lfs <storage-root> <tenant-id> <repository-id>
   --trusted-local --lfs-root <existing-private-directory>
   [--object-format sha1|sha256] [--expected-head <snapshot-token>]
   [--expected-generation <non-zero>] [--max-selected-objects <1..1000000>]
   [--max-lfs-objects <1..1000000>] [--max-findings <1..1000>]
-  [--max-native-bytes <1..17179869184>] [--max-object-bytes <1..17179869184>]
-  [--max-lfs-object-bytes <1..536870912>] [--max-lfs-bytes <1..17179869184>]
-  [--timeout-secs <1..3600>]
+  [--max-native-bytes <1..1099511627776>] [--max-object-bytes <1..1099511627776>]
+  [--max-lfs-object-bytes <1..536870912>] [--max-lfs-bytes <1..1099511627776>]
+  [--timeout-secs <1..86400>]
 
 Inventory missing, damaged and unsupported LFS custody referenced by the exact
 authenticated native selection, including hidden refs and retained history.
@@ -44,7 +46,11 @@ This command neither repairs nor deletes objects, verifies graph connectivity,
 changes authority, nor enumerates physical orphan payloads. fg lfs verify remains
 available for an audit that stops at the first failure.
 
+A native object above --max-object-bytes is not a finding. It is listed under
+not_checked, and not_checked_detail names the options that would include it.
+
 Exit 0: complete healthy inventory; 3: findings (possibly incomplete inventory);
+5: no findings, but native objects above the size limit were not checked;
 4: incomplete inventory without findings; 2: invalid input, systemic failure,
 limit exhaustion, cancellation, incomplete shutdown or output failure.";
 
@@ -117,7 +123,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 query.max_lfs_object_bytes = positive(value, MAX_OBJECT_BYTES, flag)?;
             }
             "--max-lfs-bytes" => query.max_lfs_payload_bytes = positive(value, MAX_BYTES, flag)?,
-            "--timeout-secs" => query.timeout = Duration::from_secs(positive(value, 3600, flag)?),
+            "--timeout-secs" => {
+                query.timeout = Duration::from_secs(positive(
+                    value,
+                    super::MAX_HISTORY_COMMAND_TIME.as_secs(),
+                    flag,
+                )?)
+            }
             _ => return Err(format!("unsupported LFS scrub option: {flag}")),
         }
     }
@@ -137,6 +149,27 @@ fn parse(args: &[String]) -> Result<Options, String> {
         object_bytes,
         query,
     })
+}
+
+/// What the audit would need to include the native objects it left unchecked.
+fn not_checked_text(options: &Options, report: &SelectedLfsAudit) -> Option<String> {
+    let unchecked = Unchecked::of(report.not_checked());
+    unchecked.text(&[
+        SizeOption {
+            flag: "--max-object-bytes",
+            set: options.object_bytes,
+            most: MAX_BYTES,
+            needed: unchecked.largest,
+        },
+        SizeOption {
+            flag: "--max-native-bytes",
+            set: options.query.max_native_payload_bytes,
+            most: MAX_BYTES,
+            needed: report
+                .native_payload_bytes()
+                .saturating_add(unchecked.bytes),
+        },
+    ])
 }
 
 fn receipt(options: &Options, report: &SelectedLfsAudit) -> String {
@@ -163,7 +196,9 @@ fn receipt(options: &Options, report: &SelectedLfsAudit) -> String {
             "\"native_objects_checked\":{},\"native_objects_verified\":{},\"native_payload_bytes_accounted\":{},",
             "\"pointer_blobs\":{},\"selected_lfs_objects\":{},\"lfs_objects_checked\":{},",
             "\"lfs_objects_verified\":{},\"lfs_payload_bytes_accounted\":{},",
-            "\"finding_count\":{},\"findings\":[{}],\"complete\":{},\"healthy\":{},",
+            "\"finding_count\":{},\"findings\":[{}],",
+            "\"objects_not_checked\":{},\"not_checked\":[{}],\"not_checked_detail\":{},",
+            "\"complete\":{},\"healthy\":{},",
             "\"pointer_inventory_complete\":{},",
             "\"scope\":\"authority_selected_native_pointers_and_lfs_custody\",",
             "\"all_referenced_lfs_payloads_verified\":{},\"head_revalidated\":true,",
@@ -188,6 +223,9 @@ fn receipt(options: &Options, report: &SelectedLfsAudit) -> String {
         report.lfs_payload_bytes(),
         report.findings().len(),
         findings,
+        report.not_checked().len(),
+        not_checked_json(report.not_checked()),
+        nullable_text(not_checked_text(options, report).as_deref()),
         report.complete(),
         report.healthy(),
         report.pointer_inventory_complete(),
@@ -213,6 +251,8 @@ fn finish(
     };
     let code = if !report.findings().is_empty() {
         3
+    } else if !report.not_checked().is_empty() {
+        5
     } else if report.healthy() {
         0
     } else {
@@ -236,7 +276,9 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
             .with_object_format(options.format)
-            .with_max_object_bytes(options.object_bytes),
+            .with_max_object_bytes(options.object_bytes)
+            // Payloads are compared with the ceiling above; stored files are larger.
+            .with_selected_pack_blob_limit(usize::try_from(MAX_BYTES).unwrap_or(usize::MAX)),
     )
     .map_err(|error| format!("cannot open LFS scrub node: {error}"))?;
     let result = node
@@ -254,7 +296,13 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                 .map_err(|error| error.to_string())
         });
     let cleanup = node.shutdown().err().map(|error| error.to_string());
-    finish(&mut std::io::stdout().lock(), &options, result, cleanup)
+    let note = result
+        .as_ref()
+        .ok()
+        .and_then(|report| not_checked_text(&options, report));
+    let code = finish(&mut std::io::stdout().lock(), &options, result, cleanup)?;
+    remark(note);
+    Ok(code)
 }
 
 #[cfg(test)]

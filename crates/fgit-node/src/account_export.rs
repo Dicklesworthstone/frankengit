@@ -196,7 +196,7 @@ impl Default for AccountExportBounds {
             max_git_bundle_bytes: 2 * 1024 * 1024 * 1024,
             max_git_content_bytes: 16 * 1024 * 1024 * 1024,
             max_git_objects: 1_000_000,
-            max_git_links: 16_000_000,
+            max_git_links: fgit_git_object::MAX_GRAPH_EDGES as u64,
             max_git_refs: 65_536,
             max_releases: 65_536,
             max_attachments: 262_144,

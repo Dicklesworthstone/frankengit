@@ -559,6 +559,21 @@ fn frontier_edges_and_retained_body_bytes_have_independent_inclusive_bounds() {
 }
 
 #[test]
+fn too_many_links_are_named_as_such_and_not_as_damage() {
+    assert_eq!(Limits::default().edges, fgit_git_object::MAX_GRAPH_EDGES);
+    let identity = git_object_id(GitHashAlgorithm::Sha1, ObjectType::Tree, b"");
+    let words = |code| LooseGitImportRefusal::ObjectGraph { identity, code }.to_string();
+    let many = words(RefusalCode::ResourceBudgetExceeded);
+    assert!(
+        many.starts_with("the source repository has more than 134217728 links between its objects"),
+        "{many}"
+    );
+    assert!(!many.contains("invalid"), "{many}");
+    let damaged = words(RefusalCode::ObjectHeaderInvalid);
+    assert!(damaged.contains("invalid native graph"), "{damaged}");
+}
+
+#[test]
 fn the_common_edge_reader_preserves_cancellation_and_requires_all_tag_target_types() {
     let format = GitHashAlgorithm::Sha1;
     let mut objects = Objects::default();

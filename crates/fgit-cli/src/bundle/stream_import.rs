@@ -10,7 +10,9 @@ use fgit_node::{
     TerminationSignals,
 };
 
+use super::intake_limits::{MAX_MIB, MAX_SECONDS};
 use super::verify::local_files::StableInput;
+use fgit_node::source_retrieval::integrity::MAX_GRAPH_EDGES;
 
 const MIB: u64 = 1024 * 1024;
 pub(super) const USAGE: &str =
@@ -29,13 +31,14 @@ Prerequisites, external bases, filtered bundles and implicit force are refused.
 Mapped fetch and incremental sync-import also accept --file-backed.
 Mapped incremental fetch additionally requires --incremental.
 
-Input and expanded-byte defaults are 128 MiB; each accepts 1..16384 MiB.
-The independent blob allowance defaults to 32 MiB and accepts 1..16384 MiB.
+Input and expanded-byte defaults are 128 MiB; each accepts 1..1048576 MiB.
+The independent blob allowance defaults to 32 MiB and accepts 1..1048576 MiB.
 The metadata/delta-program allocation limit defaults to 32 MiB, accepts 1..32,
 and does not grow when the blob allowance grows. Object count defaults to
 100000 (ceiling 1000000), ref headers to 4096 (including HEAD, ceiling 4096),
-and graph edges to 1000000 (ceiling 8000000). Independent work limits remain.
-Native processing timeout defaults to 300 seconds, accepts 1..3600, and is
+and graph edges to 134217728, which is also the ceiling. The work for deltas
+follows the expanded-byte and object limits; other work limits remain.
+Native processing timeout defaults to 300 seconds, accepts 1..86400, and is
 narrowed by an explicit global timeout. It begins after stdin credentials are
 collected. Cancellation is cooperative at native checkpoints.
 
@@ -105,17 +108,18 @@ pub(super) fn apply_limit(
 ) -> Result<bool, String> {
     match flag {
         "--max-input-mib" => {
-            let bytes = mib(flag, value, 16_384)?;
+            let bytes = mib(flag, value, MAX_MIB)?;
             query.limits.envelope.max_bundle_bytes = bytes;
             query.limits.pack.max_input_bytes = bytes;
         }
         "--max-expanded-mib" => {
-            let bytes = mib(flag, value, 16_384)?;
+            let bytes = mib(flag, value, MAX_MIB)?;
             query.limits.pack.max_total_expanded_bytes = bytes;
+            query.limits.pack.max_delta_work = query.limits.pack.ample_delta_work();
             query.limits.graph.max_payload_bytes = bytes as u64;
         }
         "--max-blob-mib" => {
-            query.limits.max_streamed_blob_bytes = mib(flag, value, 16_384)?;
+            query.limits.max_streamed_blob_bytes = mib(flag, value, MAX_MIB)?;
         }
         "--max-object-mib" => {
             let bytes = mib(flag, value, 32)?;
@@ -126,6 +130,7 @@ pub(super) fn apply_limit(
             let count = number(flag, value, 1_000_000)? as usize;
             query.limits.pack.max_entries = count as u32;
             query.limits.pack.max_index_entries = count;
+            query.limits.pack.max_delta_work = query.limits.pack.ample_delta_work();
             query.limits.graph.max_objects = count;
         }
         "--max-refs" => {
@@ -134,10 +139,10 @@ pub(super) fn apply_limit(
             query.limits.graph.max_references = count;
         }
         "--max-edges" => {
-            query.limits.graph.max_edges = number(flag, value, 8_000_000)? as usize;
+            query.limits.graph.max_edges = number(flag, value, MAX_GRAPH_EDGES as u64)? as usize;
         }
         "--timeout-secs" => {
-            query.timeout = Duration::from_secs(number(flag, value, 3600)?);
+            query.timeout = Duration::from_secs(number(flag, value, MAX_SECONDS)?);
         }
         _ => return Ok(false),
     }
@@ -291,6 +296,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
             }
             allowed
         };
+        let limits = options.query.limits.clone();
         // The node retains and drains the original pending admission future on
         // stop. Preserve a terminal decision if cancellation arrives after CAS.
         let result = node
@@ -303,7 +309,10 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
                 Default::default(),
                 &mut allow_work,
             ))
-            .map_err(|error| super::refusal_text(&error, error.is_overtaken()))?;
+            .map_err(|error| {
+                let text = super::intake_limits::import_text(&error, &limits);
+                super::refusal_text(&text, error.is_overtaken())
+            })?;
         let first = result
             .commands
             .first()
@@ -362,6 +371,23 @@ mod tests {
         ];
         args.extend(extra.iter().map(|value| (*value).into()));
         args
+    }
+
+    /// Both options decide how much work the deltas may cost, whichever comes last.
+    #[test]
+    fn the_delta_work_follows_the_content_and_object_limits_in_either_order() {
+        let default = parse(&args(&[])).unwrap().query.limits.pack;
+        assert_eq!(default.max_delta_work, default.ample_delta_work());
+        let content = ["--max-expanded-mib", "20480"];
+        let objects = ["--max-objects", "300000"];
+        for options in [[content, objects].concat(), [objects, content].concat()] {
+            let pack = parse(&args(&options)).unwrap().query.limits.pack;
+            assert_eq!(pack.max_total_expanded_bytes as u64, 20_480 * MIB);
+            assert_eq!(pack.max_entries, 300_000);
+            assert_eq!(pack.max_delta_work, pack.ample_delta_work());
+            // Four times 20 GiB, where a fixed 256 MiB used to end the import.
+            assert!(pack.max_delta_work as u64 > 80 * 1024 * MIB);
+        }
     }
 
     #[test]
@@ -434,13 +460,13 @@ mod tests {
         for extra in [
             vec!["--max-blob-mib", "0"],
             vec!["--max-blob-mib", "01"],
-            vec!["--max-blob-mib", "16385"],
+            vec!["--max-blob-mib", "1048577"],
             vec!["--max-object-mib", "33"],
             vec!["--max-expanded-mib", "18446744073709551615"],
             vec!["--max-objects", "1000001"],
             vec!["--max-refs", "4097"],
-            vec!["--max-edges", "8000001"],
-            vec!["--timeout-secs", "3601"],
+            vec!["--max-edges", "134217729"],
+            vec!["--timeout-secs", "86401"],
             vec!["--max-input-mib"],
             vec!["--force"],
             vec!["--scratch-dir", "elsewhere"],

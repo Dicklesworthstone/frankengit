@@ -68,7 +68,7 @@ node scripts/import_git_bundle_native.mjs import ./backup.bundle \
 | `--max-expanded-mib` | 128 MiB | Total expanded object data |
 | `--max-blob-mib` | 32 MiB | Individual streamed blobs and blob delta bases or results |
 
-Each limit accepts 1 through 16,384 MiB in this profile. Size the limits from
+Each limit accepts 1 through 1,048,576 MiB in this profile. Size the limits from
 the compressed input and its contents independently. Allow disk space for the
 recovery copy, the verifier's temporary snapshot, native verification scratch
 and destination staging. Native object-count, ref, metadata and work bounds also apply.
@@ -163,7 +163,7 @@ not overlap. Directory identity is not a native repository-incarnation proof:
 Same-user malicious namespace mutation and hostile executables are outside this
 profile; pathname checks are not a descriptor-relative sandbox.
 
-One cooperative deadline (default 300 seconds, selectable 1..3600) covers input,
+One cooperative deadline (default 300 seconds, selectable 1..86400) covers input,
 verification, persistence and native commands. Cancellation requests SIGTERM,
 escalates after 500 milliseconds, and waits for child/pipe closure. It owns the
 trusted native process, not an arbitrary hostile descendant tree. Filesystem

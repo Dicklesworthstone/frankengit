@@ -77,7 +77,11 @@ pub(super) fn require_fast_forwards<P: BundleImportObjectPlan>(
         .pack
         .max_total_expanded_bytes
         .saturating_add(usize::try_from(original_bytes).unwrap_or(usize::MAX));
-    let mut work = limits.graph.max_edges.min(work_bytes).min(4_000_000);
+    let mut work = limits
+        .graph
+        .max_edges
+        .min(work_bytes)
+        .min(fgit_git_object::MAX_GRAPH_EDGES);
     for command in commands {
         checkpoint(live)?;
         let name = command.name.as_bytes();

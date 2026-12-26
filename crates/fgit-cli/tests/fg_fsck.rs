@@ -114,7 +114,7 @@ fn help_and_invalid_requests_do_not_initialize_storage() {
         vec!["--max-bytes", "0"],
         vec!["--max-object-bytes", "0"],
         vec!["--expected-head", "unqualified"],
-        vec!["--timeout-secs", "3601"],
+        vec!["--timeout-secs", "86401"],
         vec!["--trusted-local"],
         vec!["--repair", "yes"],
     ] {
@@ -271,7 +271,30 @@ fn full_import_audit_counts_exact_payloads_and_never_truncates_to_a_budget() {
         ))
         .contains("max-bytes")
     );
-    refused(audit(&root, "sha1", &["--max-object-bytes", "1"]));
+    // The refusal proposes options, and with exactly these the audit succeeds.
+    let narrow = ["--max-object-bytes", "1", "--max-bytes", "1"];
+    let refusal = refused(audit(&root, "sha1", &narrow));
+    let (reason, proposed) = refusal.split_once("; run again with ").unwrap();
+    assert!(reason.contains("audit_limit_exceeded: max-"), "{refusal}");
+    assert!(reason.contains(" bytes; the limit is 1"), "{refusal}");
+    let (proposed, _) = proposed.split_once('"').unwrap();
+    let proposed = proposed.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(
+        proposed.iter().step_by(2).copied().collect::<Vec<_>>(),
+        ["--max-blob-bytes", "--max-object-bytes", "--max-bytes"]
+    );
+    assert_eq!(proposed[5], fixture.payload_bytes.to_string());
+    assert_eq!(success(audit(&root, "sha1", &proposed)), receipt);
+    // One byte less in any of the three is refused again.
+    for place in [1, 3, 5] {
+        let mut short = proposed
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        short[place] = (short[place].parse::<u64>().unwrap() - 1).to_string();
+        let short = short.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(refused(audit(&root, "sha1", &short)).contains("the limit is"));
+    }
     assert_eq!(success(audit(&root, "sha1", &[])), receipt);
 }
 

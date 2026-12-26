@@ -8,6 +8,7 @@ use fgit_node::source_retrieval::integrity::bundle_verify::{
 };
 use fgit_types::{GitHashAlgorithm, RefName};
 
+use super::super::intake_limits::{MAX_MIB, MAX_SECONDS};
 use super::{USAGE, anchors};
 
 #[derive(Debug)]
@@ -123,16 +124,16 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     expected_refs.push((value.as_str(), argument == "--expect-ref-hex"));
                 }
                 "--max-input-mib" => {
-                    input_mib = Some(number(value, 16_384)?);
+                    input_mib = Some(number(value, MAX_MIB as usize)?);
                 }
                 "--max-expanded-mib" => {
-                    expanded_mib = Some(number(value, 16_384)?);
+                    expanded_mib = Some(number(value, MAX_MIB as usize)?);
                 }
                 "--max-blob-mib" => {
-                    blob_mib = Some(number(value, 16_384)?);
+                    blob_mib = Some(number(value, MAX_MIB as usize)?);
                 }
                 "--max-objects" => {
-                    let count = number(value, 100_000)?;
+                    let count = number(value, 1_000_000)?;
                     limits.pack.max_entries =
                         u32::try_from(count).map_err(|_| "object count overflow")?;
                     limits.graph.max_objects = count;
@@ -142,7 +143,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     limits.envelope.max_references = count;
                     limits.graph.max_references = count;
                 }
-                "--timeout-secs" => timeout = Duration::from_secs(number(value, 3600)? as u64),
+                "--timeout-secs" => {
+                    timeout = Duration::from_secs(number(value, MAX_SECONDS as usize)? as u64);
+                }
                 _ => return Err("unknown bundle verify option".into()),
             }
         } else if argument.is_empty() || path.replace(PathBuf::from(argument)).is_some() {
@@ -155,7 +158,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     if blob_mib.is_some() && !file_backed {
         return Err("--max-blob-mib requires --file-backed and a private --scratch-dir".into());
     }
-    let maximum_mib = if file_backed { 16_384 } else { 128 };
+    let maximum_mib = if file_backed { MAX_MIB as usize } else { 128 };
     if input_mib.is_some_and(|value| value > maximum_mib)
         || expanded_mib.is_some_and(|value| value > maximum_mib)
     {
@@ -182,6 +185,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         limits.graph.max_object_bytes = limits.pack.max_object_bytes;
         limits.graph.max_payload_bytes = bytes as u64;
     }
+    limits.pack.max_delta_work = limits.pack.ample_delta_work();
     if let Some(mib) = blob_mib {
         limits.max_streamed_blob_bytes = mib
             .checked_mul(1024 * 1024)
@@ -269,6 +273,31 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_history_is_admitted_by_its_content_objects_and_time() {
+        for tail in [
+            ["--max-expanded-mib", "20480", "--max-objects", "1000000"],
+            ["--max-objects", "1000000", "--max-expanded-mib", "20480"],
+        ] {
+            let mut input = args(&["input", "--file-backed", "--scratch-dir", "private"]);
+            input.extend(args(&tail));
+            input.extend(args(&["--timeout-secs", "86400"]));
+            let options = parse(&input).unwrap();
+            let pack = &options.limits.pack;
+            assert_eq!(pack.max_entries, 1_000_000);
+            assert!(pack.max_index_entries >= 1_000_000);
+            assert_eq!(pack.max_delta_work, pack.ample_delta_work());
+            assert!(pack.max_delta_work > 80 << 30);
+            assert_eq!(options.limits.graph.max_edges, 134_217_728);
+            assert_eq!(options.timeout, Duration::from_secs(86_400));
+        }
+        for tail in [["--max-objects", "1000001"], ["--timeout-secs", "86401"]] {
+            let mut input = args(&["input"]);
+            input.extend(args(&tail));
+            assert!(parse(&input).is_err(), "{tail:?}");
+        }
+    }
+
+    #[test]
     fn file_backed_defaults_do_not_enlarge_limits_and_tighter_limits_still_apply() {
         let defaults = BundleVerifyLimits::default();
         let options = parse(&args(&[
@@ -325,7 +354,7 @@ mod tests {
                 "--scratch-dir",
                 "private",
                 "--max-input-mib",
-                "16385",
+                "1048577",
             ]),
             args(&[
                 "missing",
@@ -333,7 +362,7 @@ mod tests {
                 "--scratch-dir",
                 "private",
                 "--max-expanded-mib",
-                "16385",
+                "1048577",
             ]),
             args(&["missing", "--file-backed", "--scratch-dir", ""]),
             args(&[
@@ -362,7 +391,7 @@ mod tests {
         let defaults = BundleVerifyLimits::default();
         let ordinary = parse(&args(&["missing"])).unwrap();
         assert_eq!(ordinary.limits.max_streamed_blob_bytes, 32 * 1024 * 1024);
-        for value in ["1", "64", "16384"] {
+        for value in ["1", "64", "1048576"] {
             for first in [true, false] {
                 let mut input = args(&["missing", "--max-blob-mib", value]);
                 let profile = args(&["--file-backed", "--scratch-dir", "private"]);
@@ -405,7 +434,7 @@ mod tests {
                 );
             }
         }
-        for value in ["0", "01", "-1", "1.5", "16385", "18446744073709551616"] {
+        for value in ["0", "01", "-1", "1.5", "1048577", "18446744073709551616"] {
             assert!(
                 parse(&args(&[
                     "missing",

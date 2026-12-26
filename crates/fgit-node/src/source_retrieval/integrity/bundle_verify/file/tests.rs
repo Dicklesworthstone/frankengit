@@ -313,8 +313,26 @@ fn file_shared_base_fanout_counts_unique_objects_and_still_bounds_reuse_work() {
             }
         ))
     ));
-    limits.pack.max_delta_work = BundleVerifyLimits::default().pack.max_delta_work;
-    limits.pack.max_total_expanded_bytes = 30;
+    // Four times the content, the rule for ordinary history, covers this chain
+    // at its exact content limit.
+    limits.pack.max_entries = 4;
+    limits.pack.max_delta_work = 4 * limits.pack.max_total_expanded_bytes;
+    assert_eq!(limits.pack.max_delta_work, 4 * 31);
+    let ample = verify_git_bundle_reader(
+        &mut Cursor::new(&input),
+        &mut Cursor::new(Vec::new()),
+        &limits,
+        None,
+        &mut || true,
+    )
+    .unwrap();
+    assert_same(ample.verified(), &expected);
+    let defaults = BundleVerifyLimits::default().pack;
+    assert_eq!(defaults.max_delta_work, defaults.ample_delta_work());
+    limits.pack = fgit_pack::PackLimits {
+        max_total_expanded_bytes: 30,
+        ..defaults
+    };
     for refusal in [
         verify_git_bundle(&input, &limits, &mut || true).unwrap_err(),
         verify_git_bundle_reader(

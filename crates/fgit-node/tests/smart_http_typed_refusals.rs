@@ -116,10 +116,25 @@ fn push(
     key: &[u8],
     body: &[u8],
 ) -> (Result<AdmissionResult, NodeSmartHttpRefusal>, Vec<u8>) {
+    let framing = format!("Content-Length: {}", body.len());
+    push_framed(
+        node,
+        key,
+        &framing,
+        &mut Cursor::new(body),
+        HttpLimits::default(),
+    )
+}
+fn push_framed(
+    node: &OneNode,
+    key: &[u8],
+    framing: &str,
+    body: &mut Cursor<&[u8]>,
+    limits: HttpLimits,
+) -> (Result<AdmissionResult, NodeSmartHttpRefusal>, Vec<u8>) {
     let route = std::str::from_utf8(node.git_daemon_repository_path().as_bytes()).unwrap();
     let head = format!(
-        "POST {route}/git-receive-pack HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\r\n",
-        body.len()
+        "POST {route}/git-receive-pack HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-git-receive-pack-request\r\n{framing}\r\n\r\n",
     );
     let request = parse_head(head.as_bytes(), HttpLimits::default())
         .unwrap()
@@ -132,8 +147,8 @@ fn push(
     let outcome = node.smart_http_receive_stream_in(
         &request,
         &session,
-        &mut Cursor::new(body),
-        HttpLimits::default(),
+        body,
+        limits,
         AdmissionLimits::default(),
         &mut || true,
         &mut response,
@@ -188,6 +203,73 @@ fn a_push_option_past_the_sealable_bound_gets_a_typed_200_refusal() {
             result.unwrap().commands[0].terminal.outcome,
             DecisionOutcome::Committed { .. }
         ));
+        node.shutdown().unwrap();
+    }
+}
+
+/// Git sends a push in chunks when it is larger than `http.postBuffer`, and with
+/// its length otherwise. It reads an answer only after its last byte.
+#[test]
+fn a_push_above_the_input_limit_is_read_to_its_end_and_told_the_option() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = start(&scratch, format);
+        let (oid, zero, pack) = blob_pack(format);
+        let names = vec!["refs/tags/large".to_owned()];
+        let request = body(format, zero, oid, &names, None, &pack);
+        let mut chunked = Vec::new();
+        for piece in request.chunks(50) {
+            chunked.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            chunked.extend_from_slice(piece);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let length = format!("Content-Length: {}", request.len());
+        let exact = request.len() as u64;
+        let mut key = 0_u8;
+        for (framing, sent) in [
+            (length.as_str(), &request),
+            ("Transfer-Encoding: chunked", &chunked),
+        ] {
+            for limit in [exact - 1, 60] {
+                key += 1;
+                let limits = HttpLimits {
+                    max_body_bytes: limit,
+                    ..HttpLimits::default()
+                };
+                let mut arriving = Cursor::new(sent.as_slice());
+                let (result, response) =
+                    push_framed(&node, &[b'k', key], framing, &mut arriving, limits);
+                assert!(result.is_err());
+                assert_eq!(arriving.position(), sent.len() as u64, "{framing} {limit}");
+                assert_typed_refusal(
+                    &response,
+                    &format!(
+                        "push pack exceeds this server's receive limit of {limit} bytes \
+                         (fg serve --receive-max-input-mib)"
+                    ),
+                );
+                assert!(refs(&node).is_empty());
+            }
+        }
+        // One byte more, and the same push is accepted.
+        let limits = HttpLimits {
+            max_body_bytes: exact,
+            ..HttpLimits::default()
+        };
+        let mut arriving = Cursor::new(chunked.as_slice());
+        let (result, _) = push_framed(
+            &node,
+            b"fits",
+            "Transfer-Encoding: chunked",
+            &mut arriving,
+            limits,
+        );
+        assert!(matches!(
+            result.unwrap().commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(refs(&node).len(), 1);
         node.shutdown().unwrap();
     }
 }

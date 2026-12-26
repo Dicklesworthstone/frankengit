@@ -32,9 +32,9 @@ const USAGE = `Usage: node scripts/verify_git_bundle.mjs PATH.bundle [OPTIONS]
 
 Verify a complete local Git bundle without Git, network, or repository writes.
   --native-fg PATH          Use this absolute-path native Rust fg executable
-  --native-timeout-secs N    Whole native operation, 1..3600 (default 300)
+  --native-timeout-secs N    Whole native operation, 1..86400 (default 300)
   --native-file-backed       Stream a private snapshot to native file-backed verification
-  --native-max-input-mib N   Input ceiling (default 16; file-backed maximum 16384)
+  --native-max-input-mib N   Input ceiling (default 16; file-backed maximum 1048576)
   --native-max-expanded-mib N Expanded payload ceiling (default 128; same maximum)
   --native-max-blob-mib N    Streamed blob/base/result ceiling (default 32; file-backed only)
 Optional expectations must come from a separately trusted source:
@@ -56,7 +56,7 @@ approval is separate from Git author/signature, forge-state and gitlink checks.
 It does not load the JavaScript Git decoder and never falls back on failure.
 The executable is operator-trusted; its build is not authenticated here. Signed
 and unsigned native inputs default to a 16 MiB input ceiling. Explicit native
-limits may select up to 128 MiB in memory, or up to 16384 MiB with the explicit
+limits may select up to 128 MiB in memory, or up to 1048576 MiB with the explicit
 file-backed profile. File-backed mode owns its private snapshot and scratch; it
 does not raise object, reference, report or individual-object memory limits.
 --native-max-blob-mib permits larger blobs and blob delta bases/results in that
@@ -100,7 +100,7 @@ async function argumentsFor(args) {
         if (seen.has(arg)) throw new Error('duplicate_option'); seen.add(arg);
         if (arg === '--native-fg') nativeFg = value;
         else if (arg === '--native-timeout-secs') {
-          if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 3600) throw new Error('native_timeout_limit');
+          if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 86400) throw new Error('native_timeout_limit');
           nativeTimeoutMs = Number(value) * 1000;
         } else if (['--native-max-input-mib', '--native-max-expanded-mib', '--native-max-blob-mib'].includes(arg)) {
           if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value))) {

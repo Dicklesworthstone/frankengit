@@ -25,12 +25,12 @@ pub(super) const USAGE: &str =
   --file-backed          Verify with bounded memory and replay the original pack
   --scratch-dir DIR      Existing private directory outside the destination;
                          required exactly with --file-backed
-  --max-input-mib N       1..128, or 1..16384 with --file-backed; default 128
-  --max-expanded-mib N    1..128, or 1..16384 with --file-backed; default 128
-  --max-blob-mib N        Streamed blobs/base/results, 1..16384; default 32; file-backed only
-  --max-objects N         1..100000, default 100000
+  --max-input-mib N       1..128, or 1..1048576 with --file-backed; default 128
+  --max-expanded-mib N    1..128, or 1..1048576 with --file-backed; default 128
+  --max-blob-mib N        Streamed blobs/base/results, 1..1048576; default 32; file-backed only
+  --max-objects N         1..1000000, default 100000
   --max-refs N            1..4096, default 4096
-  --timeout-secs N        Whole read, verification and filesystem deadline, 1..3600
+  --timeout-secs N        Whole read, verification and filesystem deadline, 1..86400
   --expect-sha256 HEX     Independently trusted whole-bundle SHA-256
   --expect-format FORMAT Explicit sha1|sha256 domain, required for reference pins
   --expect-ref REF=OID    Repeat independent full native reference pins
@@ -63,12 +63,13 @@ recursively removed. Completed recovery retains its identity record for replay.
 This restores ordinary bare Git SOURCE, not forge events, authority, credentials,
 signatures, gitlink targets or a complete capsule. It does not attest freshness.
 The in-memory profile retains its 128 MiB ceilings. Explicit file-backed mode
-allows input and expanded limits up to 16 GiB without holding complete pack or
+allows input and expanded limits up to 1 TiB without holding complete pack or
 expanded payloads in memory. --max-blob-mib independently permits larger blobs
 and blob delta bases/results without buffering their complete bodies.
 Metadata and delta programs keep their memory bounds. Verified base-block indexes
-and authenticated random reads share the resolution-work budget. Count, total
-expanded, graph and work limits remain independently enforced.
+and authenticated random reads share the resolution-work budget. The work
+limit follows the expanded and object limits; the graph limit is fixed at
+134217728 links between objects.
 Scratch may use twice the expanded limit; it is removed before destination writes.
 Read-only path separation precedes verification. Source paths and scratch parents
 must not contain symlinks. Every pack replay checks length, SHA-256 and the opened

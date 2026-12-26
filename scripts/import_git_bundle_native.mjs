@@ -17,7 +17,7 @@ const USAGE = `Usage:
   node scripts/import_git_bundle_native.mjs retry /recovery-directory --trusted-local
     --fg /absolute/path/to/fg [--intent-sha256 HEX]
 
-All commands accept --timeout-secs 1..3600 (default 300).
+All commands accept --timeout-secs 1..86400 (default 300).
 Import restores portable Git SOURCE into an already initialized node through
 native verification and one atomic absent-ref import. It never initializes,
 replaces, force-updates or restores forge/capsule state. The native executable
@@ -25,7 +25,7 @@ is explicitly operator-trusted; no shell, upstream Git or decoder fallback.
 The input limit defaults to 16 MiB and accepts 1..128 MiB in buffered mode.
 Use --file-backed to stream a full bundle into durable recovery custody. Its
 input, expanded-data and single-blob limits default to 16, 128 and 32 MiB
-respectively. Each accepts 1..16384 MiB. Retry uses the saved limits.
+respectively. Each accepts 1..1048576 MiB. Retry uses the saved limits.
 Both profiles accept up to ${NATIVE_SOURCE_IMPORT_MAX_REFS} direct references.
 Independent 1 MiB argument and saved-intent limits also apply.
 
@@ -69,10 +69,10 @@ export function parseImportArguments(args) {
     if (Object.hasOwn(signed, flag)) approval[signed[flag]] = value;
     else if (Object.hasOwn(limits, flag)) {
       const [name, error] = limits[flag];
-      if (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 16384) throw new Error(error);
+      if (!/^[1-9][0-9]{0,6}$/.test(value) || Number(value) > 1048576) throw new Error(error);
       options[name] = Number(value);
     } else if (flag === '--timeout-secs') {
-      if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 3600) throw new Error('invalid_import_timeout');
+      if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 86400) throw new Error('invalid_import_timeout');
       options.timeoutMs = Number(value) * 1000;
     } else if (flag === '--expect-sha256') expected.sha256 = value;
     else if (flag === '--intent-sha256') options.intentSha256 = value;

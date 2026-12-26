@@ -10,6 +10,7 @@ use fgit_node::{
     StreamIncrementalBundleImportQuery, TerminationSignals,
 };
 
+use super::super::intake_limits::MAX_MIB;
 use super::super::stream_import::{apply_limit, mib};
 use super::super::verify::local_files::StableInput;
 
@@ -33,18 +34,18 @@ Uploaded objects cannot repair incomplete original history. Native SHA-1/SHA-256
 internal OFS/REF deltas and forward bases are supported. A full bundle has no
 borrowed originals. Filtered bundles are refused.
 
-Input and uploaded expansion defaults are 128 MiB, independently 1..16384 MiB.
-Original-source reads have their own 128 MiB default and 1..16384 MiB allowance,
+Input and uploaded expansion defaults are 128 MiB, independently 1..1048576 MiB.
+Original-source reads have their own 128 MiB default and 1..1048576 MiB allowance,
 covering metadata discovery and complete body capture. This allowance does not
-increase uploaded expansion. Blobs default to 32 MiB, independently 1..16384 MiB.
+increase uploaded expansion. Blobs default to 32 MiB, independently 1..1048576 MiB.
 Metadata and delta programs default to 32 MiB, accept 1..32 MiB, and remain
 bounded in memory even when blob limits grow. Object inventory defaults to
-100000 (ceiling 1000000); graph edges to 1000000 (ceiling 8000000).
+100000 (ceiling 1000000); graph edges to 134217728, also the ceiling.
 The --max-refs header allowance accepts 1..4096 and is also bounded by the
 atomic command capacity. Original visible-root discovery has a separate finite
 inventory bound. Native work limits remain in force.
 
-Native processing timeout defaults to 300 seconds, accepts 1..3600, and is
+Native processing timeout defaults to 300 seconds, accepts 1..86400, and is
 narrowed by an explicit global timeout. It starts after exact stdin credentials
 are collected. Cancellation is cooperative and pending authority work drains.
 The Unix input must be an ordinary non-symlink regular file whose components
@@ -129,7 +130,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     return Err(format!("duplicate file-backed sync option {flag}"));
                 }
                 if flag == "--max-original-mib" {
-                    query.max_original_bytes = mib(flag, value, 16_384)?;
+                    query.max_original_bytes = mib(flag, value, MAX_MIB)?;
                 } else if !apply_limit(flag, value, &mut query.bundle)? {
                     return Err(format!("unsupported file-backed sync option {flag}"));
                 }
@@ -245,6 +246,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
             }
             allowed
         };
+        let limits = options.query.bundle.limits.clone();
         // The node retains and drains the original pending admission future on
         // stop. Preserve a terminal decision if cancellation arrives after CAS.
         let result = node
@@ -258,7 +260,10 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
                 Default::default(),
                 &mut allow_work,
             ))
-            .map_err(|error| super::super::refusal_text(&error, error.is_overtaken()))?;
+            .map_err(|error| {
+                let text = super::super::intake_limits::import_text(&error, &limits);
+                super::super::refusal_text(&text, error.is_overtaken())
+            })?;
         let first = result
             .commands
             .first()
@@ -476,15 +481,15 @@ mod tests {
         for extra in [
             vec!["--max-original-mib", "0"],
             vec!["--max-original-mib", "01"],
-            vec!["--max-original-mib", "16385"],
+            vec!["--max-original-mib", "1048577"],
             vec!["--max-original-mib", "18446744073709551615"],
             vec!["--max-original-mib"],
-            vec!["--max-blob-mib", "16385"],
+            vec!["--max-blob-mib", "1048577"],
             vec!["--max-object-mib", "33"],
             vec!["--max-objects", "1000001"],
             vec!["--max-refs", "4097"],
-            vec!["--max-edges", "8000001"],
-            vec!["--timeout-secs", "3601"],
+            vec!["--max-edges", "134217729"],
+            vec!["--timeout-secs", "86401"],
             vec!["--file-backed"],
             vec!["--max-original-mib", "64", "--max-original-mib", "64"],
             vec!["--allow-ref-updates"],
@@ -496,6 +501,7 @@ mod tests {
         ] {
             assert!(parse(&args(&extra)).is_err(), "accepted {extra:?}");
         }
+        super::super::super::intake_limits::names_the_limits_in_force(USAGE);
         let mut no_expectations = args(&[]);
         no_expectations.truncate(12);
         assert!(parse(&no_expectations).is_err());

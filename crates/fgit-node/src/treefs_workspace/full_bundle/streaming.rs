@@ -74,7 +74,7 @@ impl fmt::Display for StreamBundleExportRefusal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTimeout => {
-                out.write_str("bundle export timeout must be in (0, 3600 seconds]")
+                out.write_str("bundle export timeout must be in (0, 86400 seconds]")
             }
             Self::ExpectedHead => out.write_str("bundle_export_source_head_mismatch"),
             Self::Deadline => out.write_str("bundle_export_deadline_exceeded"),
@@ -373,7 +373,9 @@ impl OneNode {
         output: &mut (impl Write + ?Sized),
         allow_work: &mut impl FnMut() -> bool,
     ) -> Result<SelectedStreamBundleExport, StreamBundleExportRefusal> {
-        if query.timeout.is_zero() || query.timeout > Duration::from_secs(3600) {
+        if query.timeout.is_zero()
+            || query.timeout > crate::source_retrieval::integrity::MAX_HISTORY_COMMAND_TIME
+        {
             return Err(StreamBundleExportRefusal::InvalidTimeout);
         }
         admits_read(self.cell_state(), ReadMode::Current).map_err(NodeWorkspaceRefusal::Cell)?;

@@ -445,10 +445,10 @@ fn binary_collision_and_global_timeout_never_publish_a_partial_file() {
 fn explicit_profile_and_bound_validation_precede_source_access() {
     let fixture = Fixture::new();
     for extra in [
-        vec!["--max-output-mib", "16385"],
+        vec!["--max-output-mib", "1048577"],
         vec!["--max-object-mib", "33"],
         vec!["--max-objects", "0"],
-        vec!["--timeout-secs", "3601"],
+        vec!["--timeout-secs", "86401"],
         vec!["--max-refs", "1", "--max-refs", "2"],
     ] {
         refused(fixture.export("sha1", "invalid.bundle", &extra));

@@ -61,7 +61,8 @@ allowance.
 `Deflater::work_units()` exposes the exact deterministic work already charged by
 each member. The stream subtracts it before starting the next member; neither a
 new object nor a retry within an encoder replenishes that operation's budget.
-The default graph allowance is 1,000,000 edges. The default compression
+The default graph allowance is 134,217,728 edges, which is also the ceiling; each
+takes 8 bytes of memory once it is found. The default compression
 allowance is `StreamFullBundleLimits::ample_compression_work()`: 195 work units
 for each byte of the expanded-byte limit and 3 for each permitted object. The
 frozen encoder cannot charge more than that for any content, so with this
@@ -176,15 +177,15 @@ an idempotency key. Canonical hidden-ref policy still applies.
 | Option | Default | Accepted values |
 | --- | ---: | --- |
 | `--object-format` | `sha1` | `sha1` or `sha256` |
-| `--max-output-mib` | 128 | 1 through 16384 MiB |
-| `--max-expanded-mib` | 128 | 1 through 16384 MiB |
+| `--max-output-mib` | 128 | 1 through 1048576 MiB |
+| `--max-expanded-mib` | 128 | 1 through 1048576 MiB |
 | `--max-object-mib` | 32 | 1 through 32 MiB |
-| `--max-blob-mib` | 32 | 1 through 16384 MiB |
+| `--max-blob-mib` | 32 | 1 through 1048576 MiB |
 | `--max-objects` | 100000 | 1 through 1000000 |
 | `--max-refs` | 4096 | 1 through 1000000, including advertised HEAD |
-| `--max-edges` | 1000000 | 1 through 8000000 |
-| `--max-compression-work` | follows `--max-expanded-mib` and `--max-objects` (26172756960 for their defaults) | 1 through 10000000000000 |
-| Leaf `--timeout-secs` | 300 | 1 through 3600 seconds |
+| `--max-edges` | 134217728 | 1 through 134217728 |
+| `--max-compression-work` | follows `--max-expanded-mib` and `--max-objects` (26172756960 for their defaults) | 1 through 300000000000000 |
+| Leaf `--timeout-secs` | 300 | 1 through 86400 seconds; an export takes about 100 seconds for each GiB of content |
 
 Numeric leaf options require positive canonical decimal integers; duplicate and
 unknown options refuse. The independent header-byte limit remains 1 MiB and is

@@ -157,13 +157,13 @@ try {
       // File-backed blobs retain their separate 32 MiB default allowance.
       // The 17 MiB blob fits that allowance but exceeds the 1 MiB total.
       refused(await command('expanded', artifact, approval, ['--native-max-input-mib', '18', '--native-max-expanded-mib', '1']),
-        'native_verification_refused', /^bundle_pack: TotalExpandedLimit \{ actual: 17825792, limit: 1048576 \}$/);
+        'native_verification_refused', /^bundle_pack: the objects need at least 17825792 bytes, more than the 1 MiB that --max-expanded-mib allows$/);
     });
     await check(`${format}.blob_limit`, async () => {
       // Keep the aggregate allowance sufficient so this isolates the blob cap.
       refused(await command('blob-limit', artifact, approval, ['--native-max-input-mib', '18',
         '--native-max-expanded-mib', '18', '--native-max-blob-mib', '1']),
-        'native_verification_refused', /^bundle_pack: ObjectSizeLimit \{ actual: 17825792, limit: 1048576 \}$/);
+        'native_verification_refused', /^bundle_pack: a file of 17825792 bytes is larger than the 1 MiB that --max-blob-mib allows; it needs --max-blob-mib 17$/);
     });
     const badBytes = Buffer.from(bytes); badBytes[badBytes.length - 1] ^= 1;
     const invalid = join(directory, 'invalid.bundle'); await writeFile(invalid, badBytes, { flag: 'wx', mode: 0o600 });

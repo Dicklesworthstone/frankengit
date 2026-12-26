@@ -53,7 +53,7 @@ fn of_graph(
         // This walk has one code for all of its limits.
         NodePackMaterializationRefusal::DisclosureGraph(RefusalCode::ResourceBudgetExceeded) => {
             Some(format!(
-                "reading the history needs more than one of these limits allows: --max-objects ({}), --max-edges ({}, at most 4000000 count in sync-export), --max-expanded-mib ({}), --max-object-mib ({})",
+                "reading the history needs more than one of these limits allows: --max-objects ({}), --max-edges ({}), --max-expanded-mib ({}), --max-object-mib ({})",
                 limits.pack.max_entries,
                 limits.max_graph_edges,
                 mebibytes(limits.pack.max_total_expanded_bytes),

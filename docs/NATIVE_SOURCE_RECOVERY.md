@@ -34,7 +34,7 @@ set constraints, input/expanded/object/reference limits, and one cooperative
 read/verification/publication deadline. `--` introduces the two literal paths.
 An explicitly selected global `fg --timeout-secs` policy also applies; the
 shorter of that policy and the command's local limit bounds the whole operation,
-including resume. Without a global override, the local 1..3600-second selection
+including resume. Without a global override, the local 1..86400-second selection
 applies directly (300 seconds by default).
 The default profile keeps the existing 128 MiB input and expanded-payload
 ceilings. An explicit file-backed profile accepts larger independently selected
@@ -52,12 +52,13 @@ frankengit bundle recover backup.bundle recovered.git \
 ```
 
 `--file-backed` and `--scratch-dir` must be selected together. Both byte limits
-still default to 128 MiB; either may be raised independently up to 16,384 MiB
-(16 GiB) in this profile. Selection is independent of argument order. The
+still default to 128 MiB; either may be raised independently up to 1,048,576 MiB
+(1 TiB) in this profile. Selection is independent of argument order. The
 per-object limit stays at 32 MiB, with at most 100,000 objects and 4,096 refs by
-default. Existing envelope, index-entry, delta depth/fanout and aggregate work
-limits still apply. Increasing input or expanded capacity does not grant more
-delta work or admit an oversized individual object.
+default; `--max-objects` accepts up to 1,000,000. The work for deltas follows the
+expanded and object limits. Existing envelope, delta depth and fanout limits still
+apply, and increasing input or expanded capacity does not admit an oversized
+individual object.
 
 The native reader keeps inflated entry data and resolved graph payloads in one
 new private scratch file. It does not collect the complete input pack or total

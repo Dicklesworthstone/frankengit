@@ -225,7 +225,7 @@ fn byte_limit_refusals_name_the_profile_flag_and_only_admission_failures_are_unc
     );
 
     // Past the largest profile there is no flag value to suggest.
-    let largest = 16_384 * MIB;
+    let largest = 1_048_576 * MIB;
     let Failure::Refused(text) = failure(&limit_refusal(largest, largest + 1), Some(largest))
     else {
         panic!("a staging refusal precedes sealing");

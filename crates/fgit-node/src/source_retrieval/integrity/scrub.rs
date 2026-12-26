@@ -11,7 +11,7 @@ use std::fmt;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 
-use super::{GraphAuditRefusal, checkpoint, revalidate_head};
+use super::{GraphAuditRefusal, ObjectOverLimit, checkpoint, revalidate_head};
 use crate::{MaterializedAdmission, NodeRefusal, NodeRequestContext, OneNode};
 use fgit_object_fabric::ObjectKind;
 use fgit_object_fabric::fabric::StoreRefusal;
@@ -31,7 +31,7 @@ pub mod lfs;
 const MAX_SELECTED_OBJECTS: usize = 1_000_000;
 const MAX_PAGE_OBJECTS: usize = 100_000;
 const MAX_FINDINGS: usize = 1_000;
-const MAX_PAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_PAGE_BYTES: u64 = super::MAX_AUDIT_BYTES;
 
 /// An untrusted continuation hint. The node checks the exact head and membership
 /// before using it; it never accepts prior-page counts or health claims.
@@ -62,6 +62,7 @@ pub struct ScrubQuery {
     pub cursor: Option<ScrubCursor>,
     pub max_selected_objects: usize,
     pub max_page_objects: usize,
+    /// Bounds the findings and the objects left unchecked together.
     pub max_findings: usize,
     /// Accounted, verified payload bytes in this page, not physical I/O. A
     /// boundary object's bounded envelope may be inspected, but its payload is
@@ -104,7 +105,7 @@ impl ScrubQuery {
         if self.max_payload_bytes == 0 || self.max_payload_bytes > MAX_PAGE_BYTES {
             return Err(ScrubRefusal::InvalidLimit("max-bytes"));
         }
-        if self.timeout.is_zero() || self.timeout > Duration::from_secs(3600) {
+        if self.timeout.is_zero() || self.timeout > super::MAX_HISTORY_COMMAND_TIME {
             return Err(ScrubRefusal::Audit(GraphAuditRefusal::InvalidTimeout));
         }
         if let (Some(head), Some(cursor)) = (self.expected_head, self.cursor)
@@ -176,7 +177,8 @@ impl From<GraphAuditRefusal> for ScrubRefusal {
 }
 
 /// Unverifiable is deliberately not synonymous with corrupt: a filesystem
-/// permission error or a configured per-object ceiling is also a read refusal.
+/// permission error is also a read refusal. An object above the node's object
+/// ceiling is no finding at all; see [`SelectedObjectScrub::not_checked`].
 #[derive(Debug)]
 pub enum ScrubFindingCause {
     ObjectRead(Box<NodeRefusal>),
@@ -220,6 +222,7 @@ pub struct SelectedObjectScrub {
     read_attempts: usize,
     payload_bytes: u64,
     findings: Vec<ScrubFinding>,
+    not_checked: Vec<ObjectOverLimit>,
     next: Option<ScrubCursor>,
     stop: ScrubStop,
 }
@@ -272,6 +275,17 @@ impl SelectedObjectScrub {
     pub fn findings(&self) -> &[ScrubFinding] {
         &self.findings
     }
+    /// Objects of this page above the node's object ceiling. Their payloads
+    /// have not been read. They count neither as checked nor as findings.
+    #[must_use]
+    pub fn not_checked(&self) -> &[ObjectOverLimit] {
+        &self.not_checked
+    }
+    /// All objects this page has dealt with, checked or left unchecked.
+    #[must_use]
+    pub const fn visited_objects(&self) -> usize {
+        self.checked_objects + self.not_checked.len()
+    }
     #[must_use]
     pub const fn next_cursor(&self) -> Option<ScrubCursor> {
         self.next
@@ -282,7 +296,7 @@ impl SelectedObjectScrub {
     }
     #[must_use]
     pub const fn entire_selection_checked(&self) -> bool {
-        self.start_after.is_none() && self.next.is_none()
+        self.start_after.is_none() && self.next.is_none() && self.not_checked.is_empty()
     }
     #[must_use]
     pub const fn entire_selection_verified(&self) -> bool {
@@ -389,17 +403,18 @@ impl OneNode {
             read_attempts: 0,
             payload_bytes: 0,
             findings: Vec::new(),
+            not_checked: Vec::new(),
             next: None,
             stop: ScrubStop::SelectionExhausted,
         };
         let mut last = start_after;
         while let Some(&oid) = remaining.peek() {
             checkpoint(request, started, query.timeout)?;
-            if report.checked_objects == query.max_page_objects {
+            if report.visited_objects() == query.max_page_objects {
                 report.stop = ScrubStop::ObjectLimit;
                 break;
             }
-            if report.findings.len() == query.max_findings {
+            if report.findings.len() + report.not_checked.len() == query.max_findings {
                 report.stop = ScrubStop::FindingLimit;
                 break;
             }
@@ -432,13 +447,28 @@ impl OneNode {
             }
             checkpoint(request, started, query.timeout)?;
             let finding = match read {
-                // Preserve the node's independent per-object policy: exceeding
-                // it remains a read finding. Only the tighter page envelope
+                // The node's per-object policy is independent of the page. A
+                // larger object is listed as not checked, because its size says
+                // nothing about its health. Only the tighter page envelope
                 // produces a continuation or a zero-progress page refusal.
                 Err(StoreRefusal::StreamingBudgetExceeded { offered, .. })
-                    if offered <= self.max_object_bytes =>
+                    if offered > self.max_object_bytes =>
                 {
-                    if report.checked_objects == 0 {
+                    report
+                        .not_checked
+                        .try_reserve(1)
+                        .map_err(|_| ScrubRefusal::Allocation)?;
+                    report.not_checked.push(ObjectOverLimit {
+                        oid,
+                        payload_bytes: offered,
+                        maximum: self.max_object_bytes,
+                    });
+                    last = Some(oid);
+                    remaining.next();
+                    continue;
+                }
+                Err(StoreRefusal::StreamingBudgetExceeded { offered, .. }) => {
+                    if report.visited_objects() == 0 {
                         return Err(ScrubRefusal::ObjectExceedsPage {
                             oid,
                             payload_bytes: offered,

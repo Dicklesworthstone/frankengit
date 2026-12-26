@@ -85,7 +85,7 @@ fn parser_accepts_defaults_and_every_explicit_option_together() {
     assert_eq!(defaults.limits.blob_bytes, None);
     assert_eq!(defaults.limits.seconds, 300);
     assert!(!defaults.objects_only);
-    assert_eq!(defaults.max_edges, 1_000_000);
+    assert_eq!(defaults.max_edges, 134_217_728);
     assert!(defaults.expected_head.is_none());
     let token = head_token(head(2));
     let all = args(&[
@@ -175,7 +175,7 @@ fn parser_enforces_all_numeric_and_argument_bounds() {
         ("--max-bytes", MAX_BYTES),
         ("--max-object-bytes", 256 * MIB),
         ("--max-blob-bytes", MAX_BYTES),
-        ("--timeout-secs", 3600),
+        ("--timeout-secs", 86_400),
         ("--max-edges", MAX_EDGES as u64),
     ] {
         assert!(parse(&args(&[flag, &maximum.to_string()])).is_ok());
@@ -366,18 +366,27 @@ fn absent_or_inconsistent_graph_evidence_cannot_claim_complete_default_fsck() {
 
 #[test]
 fn node_graph_refusals_preserve_budget_snapshot_and_graph_causes_without_fallback() {
+    let limits = parse(&args(&[])).unwrap().limits;
+    let graph_error = |error| super::graph_error(error, &limits);
     for (name, flag) in [
         ("objects", "max-objects"),
         ("object bytes", "max-object-bytes"),
         ("blob bytes", "max-blob-bytes"),
         ("payload bytes", "max-bytes"),
-        ("edges", "max-edges"),
     ] {
         assert_eq!(
             graph_error(GraphAuditRefusal::Graph(GraphRefusal::Limit(name))),
             Refusal::Limit(flag)
         );
     }
+    // Too many links also say what a link is (frankengit-p95tk).
+    let links = graph_error(GraphAuditRefusal::Graph(GraphRefusal::Limit("edges")));
+    let Refusal::Size { limit, detail } = &links else {
+        panic!("{links}");
+    };
+    assert_eq!(*limit, "max-edges");
+    assert!(detail.contains("too many links"), "{detail}");
+    assert!(detail.contains("--max-edges"), "{detail}");
     assert_eq!(
         graph_error(GraphAuditRefusal::ExpectedHead),
         Refusal::ExpectedHead
@@ -416,6 +425,137 @@ fn node_graph_refusals_preserve_budget_snapshot_and_graph_causes_without_fallbac
     assert!(output.is_empty());
 }
 
+/// Every row: the options of a refused run, what was too large, and the end of
+/// the message. A proposed command is parsed and must allow what is needed.
+#[test]
+fn a_size_refusal_names_what_is_too_large_and_every_option_that_must_grow() {
+    use fgit_node::source_retrieval::integrity::ObjectOverLimit;
+    const TOTAL: u64 = 120 * MIB + 1_000;
+    let sizes = SelectionSizes {
+        largest_blob: 50 * MIB,
+        largest_metadata: 900,
+        payload_bytes: TOTAL,
+    };
+    let id = oid(9, GitHashAlgorithm::Sha1);
+    let object = |payload_bytes, maximum, blob, selection| GraphAuditRefusal::ObjectOverLimit {
+        object: ObjectOverLimit {
+            oid: id,
+            payload_bytes,
+            maximum,
+        },
+        blob,
+        selection,
+    };
+    let blob_text = |maximum: u64, end: &str| {
+        format!("max-blob-bytes: object {id} has 52428800 bytes; the limit is {maximum}; {end}")
+    };
+    let rows = [
+        (
+            vec![],
+            object(50 * MIB, 32 * MIB, true, Some(sizes)),
+            blob_text(32 * MIB, "run again with --max-blob-bytes 52428800"),
+        ),
+        (
+            vec!["--max-blob-bytes", "41943040"],
+            object(50 * MIB, 40 * MIB, true, Some(sizes)),
+            blob_text(40 * MIB, "run again with --max-blob-bytes 52428800"),
+        ),
+        (
+            vec!["--max-bytes", "104857600"],
+            object(50 * MIB, 32 * MIB, true, Some(sizes)),
+            blob_text(
+                32 * MIB,
+                &format!("run again with --max-blob-bytes 52428800 --max-bytes {TOTAL}"),
+            ),
+        ),
+        // The first file above the limit is not the largest one.
+        (
+            vec![],
+            object(33 * MIB, 32 * MIB, true, Some(sizes)),
+            format!(
+                "max-blob-bytes: object {id} has 34603008 bytes; the limit is 33554432; run again with --max-blob-bytes 52428800"
+            ),
+        ),
+        // The sizes of the other objects are not known.
+        (
+            vec![],
+            object(50 * MIB, 32 * MIB, true, None),
+            blob_text(32 * MIB, "run again with --max-blob-bytes 52428800"),
+        ),
+        (
+            vec!["--max-blob-bytes", "52428800"],
+            object(
+                40 * MIB,
+                32 * MIB,
+                false,
+                Some(SelectionSizes {
+                    largest_metadata: 40 * MIB,
+                    ..sizes
+                }),
+            ),
+            format!(
+                "max-object-bytes: object {id} has 41943040 bytes; the limit is 33554432; run again with --max-object-bytes 41943040"
+            ),
+        ),
+        // No accepted value is enough, so no command is proposed.
+        (
+            vec![],
+            object(257 * MIB, 32 * MIB, false, None),
+            format!(
+                "max-object-bytes: object {id} has 269484032 bytes; the limit is 33554432; --max-object-bytes would have to be 269484032, but at most 268435456 is accepted"
+            ),
+        ),
+        (
+            vec!["--max-blob-bytes", "52428800", "--max-bytes", "104857600"],
+            GraphAuditRefusal::PayloadOverLimit {
+                maximum: 100 * MIB,
+                selection: Some(sizes),
+            },
+            format!(
+                "max-bytes: the selected objects have {TOTAL} bytes in total; the limit is 104857600; run again with --max-bytes {TOTAL}"
+            ),
+        ),
+        (
+            vec!["--max-blob-bytes", "52428800"],
+            GraphAuditRefusal::PayloadOverLimit {
+                maximum: 512 * MIB,
+                selection: Some(SelectionSizes {
+                    payload_bytes: MAX_BYTES + 1,
+                    ..sizes
+                }),
+            },
+            format!(
+                "max-bytes: the selected objects have {} bytes in total; the limit is 536870912; --max-bytes would have to be {0}, but at most {MAX_BYTES} is accepted",
+                MAX_BYTES + 1
+            ),
+        ),
+        (
+            vec![],
+            GraphAuditRefusal::PayloadOverLimit {
+                maximum: 512 * MIB,
+                selection: None,
+            },
+            "max-bytes".to_owned(),
+        ),
+    ];
+    for (given, refusal, expected) in rows {
+        let limits = parse(&args(&given)).unwrap().limits;
+        let text = graph_error(refusal, &limits).to_string();
+        assert_eq!(text, format!("audit_limit_exceeded: {expected}"));
+        assert!(!text.contains("receive"), "an option of fg serve: {text}");
+        if let Some((_, proposed)) = text.split_once("run again with ") {
+            let words = proposed.split(' ').collect::<Vec<_>>();
+            let allowed = parse(&args(&words)).unwrap().limits;
+            if proposed.contains("--max-blob-bytes") {
+                assert_eq!(allowed.blob_bytes, Some(50 * MIB));
+            }
+            if proposed.contains("--max-bytes") {
+                assert_eq!(allowed.bytes, TOTAL);
+            }
+        }
+    }
+}
+
 #[test]
 fn default_and_explicit_blob_limits_reach_both_query_modes_without_widening_metadata() {
     for objects_only in [false, true] {
@@ -426,9 +566,12 @@ fn default_and_explicit_blob_limits_reach_both_query_modes_without_widening_meta
         };
         let defaults = parse(&args(&mode)).unwrap();
         assert_eq!(audit_query(&defaults).unwrap().max_blob_bytes, None);
+        // The query decides which payloads are read. The node opens every
+        // stored file that some option could allow, so that it can name it.
+        let widest = Some(MAX_BYTES as usize);
         assert_eq!(
             node_config(&defaults).unwrap().selected_pack_blob_limit(),
-            None
+            widest
         );
         for (metadata, blob) in [(2048_u64, 4096_u64), (4096, 2048)] {
             let metadata_text = metadata.to_string();
@@ -448,10 +591,10 @@ fn default_and_explicit_blob_limits_reach_both_query_modes_without_widening_meta
             assert_eq!(query.max_blob_bytes, Some(blob));
             assert_eq!(query.limits.max_payload_bytes, 8192);
             assert_eq!(query.limits.max_objects, 100_000);
-            assert_eq!(query.limits.max_edges, 1_000_000);
+            assert_eq!(query.limits.max_edges, MAX_EDGES);
             assert_eq!(
                 node_config(&options).unwrap().selected_pack_blob_limit(),
-                Some(blob as usize)
+                widest
             );
         }
     }
@@ -483,6 +626,29 @@ fn both_audit_modes_preserve_source_fences_and_timeout_in_the_shared_query() {
     }
 }
 
+/// The history of this project has more than 16 GiB of uncompressed objects. The
+/// refusal used to name an option that no accepted value could satisfy.
+#[test]
+fn a_selection_above_16_gib_gets_a_command_that_the_parser_accepts() {
+    let sizes = SelectionSizes {
+        largest_blob: 17 * MIB,
+        largest_metadata: MIB,
+        payload_bytes: 18_360_000_000,
+    };
+    let refusal = GraphAuditRefusal::PayloadOverLimit {
+        maximum: 512 * MIB,
+        selection: Some(sizes),
+    };
+    let text = graph_error(refusal, &Limits::default()).to_string();
+    let (_, proposed) = text.split_once("run again with ").unwrap();
+    assert_eq!(proposed, "--max-bytes 18360000000");
+    let words = proposed.split(' ').collect::<Vec<_>>();
+    assert_eq!(parse(&args(&words)).unwrap().limits.bytes, 18_360_000_000);
+    // The ceiling is an option, never the default, and the help names it.
+    assert_eq!(Limits::default().bytes, 512 * MIB);
+    assert_eq!(USAGE.matches(&format!("<1..{MAX_BYTES}>")).count(), 2);
+}
+
 #[test]
 fn blob_limits_reject_malformed_decimals_without_changing_existing_limits() {
     for value in ["-1", "+1", "1.0", " 1", "1 ", "18446744073709551616"] {
@@ -491,7 +657,7 @@ fn blob_limits_reject_malformed_decimals_without_changing_existing_limits() {
             "{value}"
         );
     }
-    let options = parse(&args(&["--max-blob-bytes", "17179869184"])).unwrap();
+    let options = parse(&args(&["--max-blob-bytes", "1099511627776"])).unwrap();
     assert_eq!(options.limits.blob_bytes, Some(MAX_BYTES));
     assert_eq!(options.limits.object_bytes, 32 * MIB);
     assert_eq!(options.limits.bytes, 512 * MIB);
@@ -502,11 +668,15 @@ fn shared_node_object_failure_preserves_the_offending_identity() {
     let id = oid(9, GitHashAlgorithm::Sha256);
     let cause = fgit_node::NodeRefusal::ResourceContainment;
     let detail = cause.to_string();
+    let limits = parse(&args(&[])).unwrap().limits;
     assert_eq!(
-        graph_error(GraphAuditRefusal::Object {
-            oid: id,
-            cause: Box::new(cause)
-        }),
+        graph_error(
+            GraphAuditRefusal::Object {
+                oid: id,
+                cause: Box::new(cause)
+            },
+            &limits
+        ),
         Refusal::Object { oid: id, detail }
     );
 }

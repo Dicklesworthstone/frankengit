@@ -21,6 +21,7 @@ use super::super::checkpoint::{CheckpointEvidence, MAX_EVIDENCE_BYTES};
 #[cfg(test)]
 use super::Record;
 use super::{Identity, MAGIC, MAX_OBJECT_BYTES, MAX_OBJECTS, kind, kind_byte};
+use crate::source_retrieval::integrity::{ObjectOverLimit, SizeOption, sufficient_options};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FGSRC002";
 
@@ -29,6 +30,7 @@ const CHUNK_BYTES: usize = 64 * 1024;
 // payload budget must not silently widen that separate allocation boundary.
 const MAX_AUTHORITY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INVENTORY_OBJECTS: usize = 1_000_000;
+const MAX_TRANSFER_BYTES: u64 = 1 << 40;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferLimits {
@@ -50,10 +52,10 @@ impl Default for TransferLimits {
 }
 impl TransferLimits {
     pub fn validate(self) -> Result<(), String> {
-        if self.max_archive_bytes == 0 || self.max_archive_bytes > (1_u64 << 40) {
+        if self.max_archive_bytes == 0 || self.max_archive_bytes > MAX_TRANSFER_BYTES {
             return Err("archive byte budget must be in 1..=1099511627776".into());
         }
-        if self.max_blob_bytes == 0 || self.max_blob_bytes > (1_u64 << 40) {
+        if self.max_blob_bytes == 0 || self.max_blob_bytes > MAX_TRANSFER_BYTES {
             return Err("blob byte budget must be in 1..=1099511627776".into());
         }
         if self.max_objects == 0 || self.max_objects > MAX_INVENTORY_OBJECTS {
@@ -65,6 +67,52 @@ impl TransferLimits {
         match kind {
             GitObjectKind::Blob => self.max_blob_bytes,
             _ => MAX_OBJECT_BYTES as u64,
+        }
+    }
+    /// Check one record against the limit for its kind. The selection is known
+    /// only where the source repository is open; without it, the advice covers
+    /// this record alone.
+    pub fn admits(
+        self,
+        oid: GitOid,
+        kind: GitObjectKind,
+        payload_bytes: u64,
+        selection: impl FnOnce() -> Vec<SizeOption>,
+    ) -> Result<(), String> {
+        let maximum = self.object_limit(kind);
+        if payload_bytes <= maximum {
+            return Ok(());
+        }
+        let object = ObjectOverLimit {
+            oid,
+            payload_bytes,
+            maximum,
+        };
+        if kind != GitObjectKind::Blob {
+            return Err(format!(
+                "{object} for a commit, tree or tag in a backup, and no option raises it"
+            ));
+        }
+        let mut options = selection();
+        if options.is_empty() {
+            options.push(self.blob_option(payload_bytes));
+        }
+        Err(format!("{object}; {}", sufficient_options(&options)))
+    }
+    pub const fn blob_option(self, needed: u64) -> SizeOption {
+        SizeOption {
+            flag: "--max-blob-bytes",
+            set: self.max_blob_bytes,
+            most: MAX_TRANSFER_BYTES,
+            needed,
+        }
+    }
+    pub const fn archive_option(self, needed: u64) -> SizeOption {
+        SizeOption {
+            flag: "--max-archive-bytes",
+            set: self.max_archive_bytes,
+            most: MAX_TRANSFER_BYTES,
+            needed,
         }
     }
 }
@@ -224,9 +272,7 @@ impl<W: Write> StreamEncoder<W> {
         {
             return Err("repository backup object order/domain mismatch".into());
         }
-        if length > self.limits.object_limit(kind) {
-            return Err("repository backup object-byte limit".into());
-        }
+        self.limits.admits(oid, kind, length, Vec::new)?;
         let record_bytes = (self.format.digest_len() + 1 + 8 + 32) as u64 + length;
         check_room(self.bytes, record_bytes, self.limits)?;
         let header = RecordHeader {
@@ -596,9 +642,7 @@ impl<R: Read> StreamDecoder<R> {
         }
         let kind = kind(self.input.array::<1>(live)?[0])?;
         let length = u64::from_be_bytes(self.input.array(live)?);
-        if length > self.input.limits.object_limit(kind) {
-            return Err("repository backup declared length/count exceeds its limit".into());
-        }
+        self.input.limits.admits(oid, kind, length, Vec::new)?;
         let commitment = self.input.array::<32>(live)?;
         check_room(self.input.bytes, length, self.input.limits)?;
         let header = RecordHeader {

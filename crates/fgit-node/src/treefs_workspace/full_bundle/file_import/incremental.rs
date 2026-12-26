@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Seek};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use fgit_admission::{
     AdmissionContext, AdmissionLimits, AdmissionResult, CanonicalRefState, CommandOutcome,
@@ -230,9 +230,11 @@ impl OneNode {
         caller_live: &mut impl FnMut() -> bool,
     ) -> Result<AdmissionResult, StreamBundleImportRefusal> {
         let timeout = query.bundle.timeout;
-        if timeout.is_zero() || timeout > Duration::from_secs(3600) {
+        if timeout.is_zero()
+            || timeout > crate::source_retrieval::integrity::MAX_HISTORY_COMMAND_TIME
+        {
             return Err(StreamBundleImportRefusal::InvalidQuery(
-                "timeout must be in (0,3600 seconds]",
+                "timeout must be in (0,86400 seconds]",
             ));
         }
         let started = Instant::now();
@@ -282,7 +284,7 @@ impl OneNode {
             .ok_or_else(|| receive_error(NodeReceiveTransportRefusal::Unauthenticated))?;
         if query.max_original_bytes == 0 || query.max_original_bytes as u64 > MAX_BYTES {
             return Err(StreamBundleImportRefusal::InvalidQuery(
-                "original-byte allowance must be in 1..=16 GiB",
+                "original-byte allowance must be in 1..=1 TiB",
             ));
         }
         let maximum_original_bytes = query.max_original_bytes;

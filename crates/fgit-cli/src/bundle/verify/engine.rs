@@ -193,7 +193,7 @@ fn execute_file_backed(
                 head,
                 live,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| super::super::intake_limits::recovery_text(&error, &options.limits))?;
             input.recheck(live)?;
             scratch.recheck()?;
             let output = recovery::format_layout(
@@ -218,7 +218,7 @@ fn execute_file_backed(
                 options.expectations.as_ref(),
                 live,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| super::super::intake_limits::verify_text(&error, &options.limits))?;
             input.recheck(live)?;
             scratch.recheck()?;
             let output = match options.expectations.as_ref() {

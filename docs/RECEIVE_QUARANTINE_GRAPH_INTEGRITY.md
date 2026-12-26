@@ -62,9 +62,12 @@ checks without rereading or charging it twice. Other frontier bodies are read
 once; only their verified kinds are retained in a per-call cache. This cache
 cannot grant membership or survive into another authority basis.
 
-Additional graph verification is bounded by four million edges and one million
+Additional graph verification is bounded by 134,217,728 edges and one million
 cached frontier kinds. The edge ceiling is also narrowed by the admitted
-expanded-byte envelope. Allocation/work bounds and caller-owned cancellation
+expanded-byte envelope: an edge takes at least 27 bytes of a tree. The edges are
+counted and not kept. The trees are: until the push is decided the server holds
+every tree of the pack in memory, six to eight times their size, whatever the
+edge limit is (frankengit-gzwgf). Allocation/work bounds and caller-owned cancellation
 are retained. The fabric still owns its bounded initial read allocation; this
 change does not promise that no backend buffer is allocated before quarantine
 checks, or that these counters represent total process RSS.

@@ -57,14 +57,16 @@ pub struct BundleVerifyLimits {
 }
 impl Default for BundleVerifyLimits {
     fn default() -> Self {
+        let mut pack = PackLimits {
+            max_input_bytes: 128 * 1024 * 1024,
+            max_entries: 100_000,
+            ..PackLimits::default()
+        };
+        pack.max_delta_work = pack.ample_delta_work();
         Self {
             envelope: FullBundleLimits::default(),
             max_streamed_blob_bytes: 32 * 1024 * 1024,
-            pack: PackLimits {
-                max_input_bytes: 128 * 1024 * 1024,
-                max_entries: 100_000,
-                ..PackLimits::default()
-            },
+            pack,
             graph: GraphLimits {
                 max_references: 4096,
                 max_payload_bytes: 128 * 1024 * 1024,

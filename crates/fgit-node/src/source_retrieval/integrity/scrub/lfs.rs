@@ -23,13 +23,15 @@ use fgit_types::{
 };
 
 use super::super::{
-    AuditCheckpoints, GraphAuditRefusal, checkpoint, read_audit_blob, revalidate_head,
+    AuditCheckpoints, GraphAuditRefusal, ObjectOverLimit, checkpoint, read_audit_blob,
+    revalidate_head,
 };
 use super::{ScrubQuery, ScrubRefusal};
 use crate::{NodeRequestContext, OneNode};
 
 const MAX_OBJECTS: usize = 1_000_000;
-const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_BYTES: u64 = super::super::MAX_AUDIT_BYTES;
+const DEFAULT_LFS_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_FINDINGS: usize = 1_000;
 const POINTER_BYTES: usize = 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -47,6 +49,7 @@ pub struct LfsAuditQuery {
     pub max_lfs_object_bytes: u64,
     /// Declared bytes of unique supported pointers, including missing custody.
     pub max_lfs_payload_bytes: u64,
+    /// Bounds the findings and the native objects left unchecked together.
     pub max_findings: usize,
     /// One whole-operation deadline, including selection and head revalidation.
     pub timeout: Duration,
@@ -61,7 +64,7 @@ impl Default for LfsAuditQuery {
             max_lfs_objects: 4096,
             max_native_payload_bytes: 4 * 1024 * 1024 * 1024,
             max_lfs_object_bytes: MAX_OBJECT_BYTES,
-            max_lfs_payload_bytes: MAX_BYTES,
+            max_lfs_payload_bytes: DEFAULT_LFS_PAYLOAD_BYTES,
             max_findings: 100,
             timeout: Duration::from_secs(300),
         }
@@ -106,7 +109,7 @@ impl LfsAuditQuery {
                 return Err(LfsAuditRefusal::InvalidLimit(name));
             }
         }
-        if self.timeout.is_zero() || self.timeout > Duration::from_secs(3600) {
+        if self.timeout.is_zero() || self.timeout > super::super::MAX_HISTORY_COMMAND_TIME {
             return Err(LfsAuditRefusal::InvalidLimit("timeout"));
         }
         Ok(())
@@ -161,8 +164,9 @@ impl From<ScrubRefusal> for LfsAuditRefusal {
     }
 }
 
-/// Unverifiable is not synonymous with corrupt. In particular, a configured
-/// native size ceiling or filesystem permissions can prevent pointer discovery.
+/// Unverifiable is not synonymous with corrupt. In particular, filesystem
+/// permissions can prevent pointer discovery. A native object above the node's
+/// object ceiling is no finding; see [`SelectedLfsAudit::not_checked`].
 #[derive(Debug)]
 pub enum LfsAuditFindingCause {
     NativeObject(StoreRefusal),
@@ -235,6 +239,7 @@ pub struct SelectedLfsAudit {
     verified_lfs_objects: usize,
     lfs_payload_bytes: u64,
     findings: Vec<LfsAuditFinding>,
+    not_checked: Vec<ObjectOverLimit>,
     pointer_inventory_complete: bool,
     complete: bool,
 }
@@ -303,6 +308,12 @@ impl SelectedLfsAudit {
     pub fn findings(&self) -> &[LfsAuditFinding] {
         &self.findings
     }
+    /// Native objects above the node's object ceiling. Their bytes have not
+    /// been read, so the pointer inventory is not complete without them.
+    #[must_use]
+    pub fn not_checked(&self) -> &[ObjectOverLimit] {
+        &self.not_checked
+    }
     /// Every selected native object was verified and every candidate pointer
     /// decoded without conflicting declarations. Payload findings are separate.
     #[must_use]
@@ -325,6 +336,10 @@ impl SelectedLfsAudit {
             .map_err(|_| LfsAuditRefusal::Allocation)?;
         self.findings.push(finding);
         Ok(())
+    }
+
+    const fn listed(&self) -> usize {
+        self.findings.len() + self.not_checked.len()
     }
 }
 
@@ -402,6 +417,7 @@ impl OneNode {
             verified_lfs_objects: 0,
             lfs_payload_bytes: 0,
             findings: Vec::new(),
+            not_checked: Vec::new(),
             pointer_inventory_complete: true,
             complete: true,
         };
@@ -412,13 +428,35 @@ impl OneNode {
             if oid.algorithm() != self.object_format || oid.is_zero() {
                 return Err(ScrubRefusal::ObjectFormat(oid).into());
             }
-            if report.findings.len() == query.max_findings {
+            if report.listed() == query.max_findings {
                 report.complete = false;
                 report.pointer_inventory_complete = false;
                 break;
             }
+            let inspected = self.audit_lfs_source_object(oid, &checks, &query, &mut report)?;
+            if let Err(LfsAuditFindingCause::NativeObject(StoreRefusal::StreamingBudgetExceeded {
+                offered,
+                maximum,
+            })) = &inspected
+                && *maximum == self.max_object_bytes
+                && *offered > *maximum
+            {
+                // The size of a healthy object is no damage. Its bytes stay
+                // unread, so nothing here is certified complete either.
+                report
+                    .not_checked
+                    .try_reserve(1)
+                    .map_err(|_| LfsAuditRefusal::Allocation)?;
+                report.not_checked.push(ObjectOverLimit {
+                    oid,
+                    payload_bytes: *offered,
+                    maximum: *maximum,
+                });
+                report.pointer_inventory_complete = false;
+                continue;
+            }
             report.checked_native_objects += 1;
-            match self.audit_lfs_source_object(oid, &checks, &query, &mut report)? {
+            match inspected {
                 Ok(None) => report.verified_native_objects += 1,
                 Ok(Some((prefix, length))) => {
                     report.verified_native_objects += 1;
@@ -466,7 +504,7 @@ impl OneNode {
                     .map_err(LfsAuditRefusal::Store)?;
             for pointer in pointers.into_values() {
                 checks.check()?;
-                if report.findings.len() == query.max_findings {
+                if report.listed() == query.max_findings {
                     report.complete = false;
                     break;
                 }

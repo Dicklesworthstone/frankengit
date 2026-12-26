@@ -12,12 +12,14 @@ use fgit_node::{GitDaemonSessionTimeout, NodeConfig, OneNode, TerminationSignals
 use fgit_node::{SelectedStreamBundleExport, StreamBundleExportQuery, StreamBundleReuse};
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 
+use super::intake_limits::{MAX_MIB, MAX_SECONDS};
 use super::quote;
+use fgit_node::source_retrieval::integrity::MAX_GRAPH_EDGES;
 use local_file::OwnedExport;
 
 const MIB: u64 = 1024 * 1024;
 /// Above the allowance that the largest byte and object limits lead to.
-const MAX_WORK: u64 = 10_000_000_000_000;
+const MAX_WORK: u64 = 300_000_000_000_000;
 pub(super) const USAGE: &str =
     "usage: fg bundle export <storage-root> <tenant-id> <repository-id> <new-bundle-file>
   --streaming --trusted-local [--object-format sha1|sha256]
@@ -38,17 +40,17 @@ bounded and revalidated against canonical objects after restart; its bytes need
 not be identical across different available representations. Default bytes do
 not change. The same selection, output and expanded-byte limits still apply.
 
-Output and expanded-byte defaults are 128 MiB; each can be set to 1..16384 MiB.
+Output and expanded-byte defaults are 128 MiB; each can be set to 1..1048576 MiB.
 The buffered object-byte default and ceiling are 32 MiB. The independent blob
-allowance defaults to 32 MiB and accepts 1..16384 MiB. A larger blob allowance
+allowance defaults to 32 MiB and accepts 1..1048576 MiB. A larger blob allowance
 does not widen metadata allocation or aggregate expanded bytes. Object count defaults to 100000,
 and ref-header count to 4096 (including HEAD); both have a ceiling of 1000000.
-Graph edges default to 1000000 (ceiling 8000000). Limits are independent; raising
+Graph edges default to 134217728, which is also the ceiling. Limits are independent; raising
 a byte limit does not raise object, header or graph limits. Without
 --max-compression-work the work allowance follows --max-expanded-mib and never
-ends an export before the byte limit does; an explicit N (1..10000000000000) is
+ends an export before the byte limit does; an explicit N (1..300000000000000) is
 exact and bounds processor time. A refusal names the option that was too small.
-Timeout defaults to 300 seconds, accepts 1..3600, and is narrowed by an explicit
+Timeout defaults to 300 seconds, accepts 1..86400, and is narrowed by an explicit
 global timeout.
 
 The Unix output parent must already exist, use ordinary non-symlink components,
@@ -155,18 +157,18 @@ fn parse_full(args: &[String]) -> Result<Options, String> {
                 };
             }
             "--max-output-mib" => {
-                let bytes = mib(flag, value, 16_384)?;
+                let bytes = mib(flag, value, MAX_MIB)?;
                 query.limits.envelope.max_bundle_bytes = bytes;
                 query.limits.pack.max_input_bytes = bytes;
             }
             "--max-expanded-mib" => {
-                query.limits.pack.max_total_expanded_bytes = mib(flag, value, 16_384)?;
+                query.limits.pack.max_total_expanded_bytes = mib(flag, value, MAX_MIB)?;
             }
             "--max-object-mib" => {
                 query.limits.pack.max_object_bytes = mib(flag, value, 32)?;
             }
             "--max-blob-mib" => {
-                query.limits.max_streamed_blob_bytes = mib(flag, value, 16_384)?;
+                query.limits.max_streamed_blob_bytes = mib(flag, value, MAX_MIB)?;
             }
             "--max-objects" => {
                 let count = number(flag, value, 1_000_000)? as u32;
@@ -177,13 +179,14 @@ fn parse_full(args: &[String]) -> Result<Options, String> {
                 query.limits.envelope.max_references = number(flag, value, 1_000_000)? as usize;
             }
             "--max-edges" => {
-                query.limits.max_graph_edges = number(flag, value, 8_000_000)? as usize;
+                query.limits.max_graph_edges =
+                    number(flag, value, MAX_GRAPH_EDGES as u64)? as usize;
             }
             "--max-compression-work" => {
                 query.limits.max_compression_work = number(flag, value, MAX_WORK)?;
             }
             "--timeout-secs" => {
-                query.timeout = Duration::from_secs(number(flag, value, 3600)?);
+                query.timeout = Duration::from_secs(number(flag, value, MAX_SECONDS)?);
             }
             _ => return Err(format!("unknown streaming export option {flag}")),
         }

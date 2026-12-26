@@ -232,8 +232,8 @@ fn receive_cause(error: &ReceiveError) -> Option<String> {
         ReceiveError::Pack(error) => return pack_cause(error),
         ReceiveError::AuthoritativeRefusal(RefusalCode::ResourceBudgetExceeded) => {
             "push exceeds a receive resource limit of this server (pack size, expanded \
-             content, object count or work; fg serve --receive-max-input-mib, \
-             --receive-max-expanded-mib)"
+             content, object count, links between objects, or work; fg serve \
+             --receive-max-input-mib, --receive-max-expanded-mib)"
                 .to_owned()
         }
         ReceiveError::AuthoritativeRefusal(RefusalCode::DeltaBudgetExceeded) => {
@@ -250,6 +250,13 @@ fn receive_cause(error: &ReceiveError) -> Option<String> {
 /// with the flag that raises it (frankengit-88fk). A malformed pack keeps the
 /// generic line.
 fn pack_cause(error: &PackError) -> Option<String> {
+    // The steps follow the object limit, so the same flag raises both.
+    if let Some(limit) = error.inflate_work_limit() {
+        return Some(format!(
+            "push carries an object that needs more than {limit} decompression steps, this \
+             server's receive limit (fg serve --receive-max-blob-mib raises it for blobs)"
+        ));
+    }
     Some(match error {
         PackError::InputLimit { limit, .. } => format!(
             "push pack exceeds this server's receive limit of {limit} bytes \
@@ -462,7 +469,30 @@ mod tests {
                     .is_some_and(|text| text.contains("--receive-max-expanded-mib"))
             );
         }
-        for malformed in [PackError::DeltaCycle, PackError::TrailerChecksumMismatch] {
+        // Too many decompression steps are told apart from a damaged stream,
+        // which the client learns nothing about (frankengit-j0cs5).
+        let steps = |resource| {
+            PackError::Inflate(fgit_deflate::InflateRefusal::ResourceLimit {
+                resource,
+                limit: 536_870_912,
+                observed: 536_870_913,
+            })
+        };
+        let work = steps(fgit_deflate::Resource::WorkUnits);
+        let text = "push carries an object that needs more than 536870912 decompression steps, \
+                    this server's receive limit (fg serve --receive-max-blob-mib raises it for \
+                    blobs)";
+        assert_eq!(client_cause(&framing(work.clone())).as_deref(), Some(text));
+        assert_eq!(
+            request_cause(&receive(ReceiveError::Pack(work))).as_deref(),
+            Some(text)
+        );
+        for malformed in [
+            PackError::DeltaCycle,
+            PackError::TrailerChecksumMismatch,
+            steps(fgit_deflate::Resource::OutputBytes),
+            PackError::Inflate(fgit_deflate::InflateRefusal::UnexpectedEnd),
+        ] {
             assert_eq!(client_cause(&framing(malformed.clone())), None);
             assert_eq!(request_cause(&receive(ReceiveError::Pack(malformed))), None);
         }

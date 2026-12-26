@@ -56,7 +56,10 @@ pub const DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES: usize = 4_000_000;
 /// The largest ceiling an operator may select. Each edge costs one verified
 /// typed read step in the walk; this keeps one proof's work finite.
 pub const MAX_UPLOAD_VISIBLE_GRAPH_EDGES: usize = 256 * 1024 * 1024;
-const MAX_DISCLOSURE_EDGES: usize = DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES;
+/// The ceiling of the walks that belong to one local command or transfer and not
+/// to a served fetch. The walk keeps each edge as a whole object ID with its kind,
+/// path hint and name, about 60 bytes, so its memory grows with the history.
+const MAX_DISCLOSURE_EDGES: usize = fgit_git_object::MAX_GRAPH_EDGES;
 const DISCLOSURE_OPERATION: &str = "verify visible upload-pack graph";
 const VISIBLE_PROJECTION_CACHE_SCOPE: &[u8] = b"node/upload-visibility-cache/v1";
 

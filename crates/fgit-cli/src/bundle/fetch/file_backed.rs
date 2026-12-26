@@ -10,6 +10,7 @@ use fgit_node::{
     StreamIncrementalBundleImportQuery, TerminationSignals,
 };
 
+use super::super::intake_limits::MAX_MIB;
 use super::super::stream_import::{apply_limit, mib};
 use super::super::verify::local_files::StableInput;
 
@@ -37,18 +38,18 @@ OFS/REF deltas and forward REF bases are supported in both native hash domains.
 Filtered bundles are refused. The ordinary profile refuses prerequisites and
 external delta bases.
 
-Input and expanded-byte defaults are 128 MiB; each accepts 1..16384 MiB.
+Input and expanded-byte defaults are 128 MiB; each accepts 1..1048576 MiB.
 Incremental original reads independently default to 128 MiB and accept
-1..16384 MiB via --max-original-mib; visible metadata discovery and complete
+1..1048576 MiB via --max-original-mib; visible metadata discovery and complete
 original capture share that allowance. Raising it does not raise uploaded
 expansion, metadata allocation, or per-blob limits.
-The independent blob allowance defaults to 32 MiB and accepts 1..16384 MiB.
+The independent blob allowance defaults to 32 MiB and accepts 1..1048576 MiB.
 Metadata and delta programs default to 32 MiB and accept 1..32 MiB; raising the
 blob allowance does not raise their allocation limit. Object count defaults to
 100000 (ceiling 1000000), ref headers to 4096 (including HEAD, ceiling 4096),
-and graph edges to 1000000 (ceiling 8000000). Header records and destination
+and graph edges to 134217728, also the ceiling. Header records and destination
 commands have independent limits. Native work limits remain in force.
-Native processing timeout defaults to 300 seconds, accepts 1..3600, and is
+Native processing timeout defaults to 300 seconds, accepts 1..86400, and is
 narrowed by an explicit global timeout. It begins after stdin credentials are
 collected. Cancellation is cooperative at native checkpoints.
 
@@ -167,7 +168,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     return Err(format!("duplicate file-backed fetch option {flag}"));
                 }
                 if flag == "--max-original-mib" {
-                    max_original_bytes = mib(flag, value, 16_384)?;
+                    max_original_bytes = mib(flag, value, MAX_MIB)?;
                 } else if !apply_limit(flag, value, &mut query)? {
                     return Err(format!("unsupported file-backed fetch option {flag}"));
                 }
@@ -280,6 +281,7 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
             }
             allowed
         };
+        let limits = options.query.limits.clone();
         // Keep the original pending admission future until it drains; a stop
         // after its CAS cannot erase the completed terminal decision.
         let result = match options.profile {
@@ -311,7 +313,10 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
                     ))
             }
         }
-        .map_err(|error| super::refusal_text(&error, error.is_overtaken()))?;
+        .map_err(|error| {
+            let text = super::super::intake_limits::import_text(&error, &limits);
+            super::refusal_text(&text, error.is_overtaken())
+        })?;
         let first = result
             .commands
             .first()
@@ -531,13 +536,13 @@ mod tests {
         for extra in [
             vec!["--max-input-mib", "0"],
             vec!["--max-input-mib", "01"],
-            vec!["--max-blob-mib", "16385"],
+            vec!["--max-blob-mib", "1048577"],
             vec!["--max-object-mib", "33"],
             vec!["--max-expanded-mib", "18446744073709551615"],
             vec!["--max-objects", "1000001"],
             vec!["--max-refs", "4097"],
-            vec!["--max-edges", "8000001"],
-            vec!["--timeout-secs", "3601"],
+            vec!["--max-edges", "134217729"],
+            vec!["--timeout-secs", "86401"],
             vec!["--max-input-mib"],
             vec!["--file-backed"],
             vec!["--max-blob-mib", "40", "--max-blob-mib", "40"],
@@ -551,6 +556,7 @@ mod tests {
         ] {
             assert!(parse(&args(&extra)).is_err(), "accepted {extra:?}");
         }
+        super::super::super::intake_limits::names_the_limits_in_force(USAGE);
         for missing in ["--file-backed", "--trusted-local"] {
             let mut absent = args(&[]);
             absent.retain(|arg| arg != missing);

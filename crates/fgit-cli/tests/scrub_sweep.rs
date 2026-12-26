@@ -240,6 +240,92 @@ fn earlier_corruption_and_missing_objects_survive_a_clean_final_sweep_page() {
     }
 }
 
+/// The options after "run again with" in the receipt's own advice.
+fn proposed(receipt: &str) -> Vec<&str> {
+    let advice = text(receipt, "not_checked_detail");
+    let (_, options) = advice.split_once("; run again with ").unwrap();
+    options.split(' ').collect()
+}
+
+#[test]
+fn an_object_above_the_limit_is_not_checked_not_damaged_and_the_advice_works_as_written() {
+    for format in ["sha1", "sha256"] {
+        let fixture = Fixture::new(format);
+        let before = checked(fixture.scrub(&[]), 0);
+        let total = number(&before, "payload_bytes_accounted");
+        assert_eq!(number(&before, "objects_not_checked"), 0);
+        assert!(before.contains("\"not_checked\":[],\"not_checked_detail\":null"));
+
+        // Everything but the smallest object is above some limit below it.
+        let mut limit = 1;
+        let page = loop {
+            let limit_text = limit.to_string();
+            let args = [
+                "--max-object-bytes",
+                &limit_text,
+                "--max-bytes",
+                &limit_text,
+            ];
+            let output = fixture.scrub(&args);
+            if output.status.code() != Some(5) {
+                panic!("limit {limit}: {output:?}");
+            }
+            let page = checked(output, 5);
+            if number(&page, "objects_verified") > 0 {
+                break page;
+            }
+            assert_eq!(number(&page, "objects_not_checked"), 5);
+            limit += 1;
+            assert!(limit <= total, "no object fits its own size");
+        };
+        let unchecked = number(&page, "objects_not_checked");
+        assert_eq!(unchecked + number(&page, "objects_checked"), 5);
+        assert!(page.contains("\"findings\":[]"));
+        assert!(page.contains("\"complete\":false"));
+        assert!(page.contains("\"all_selected_object_bytes_verified\":false"));
+        assert_eq!(page.matches("\"limit_bytes\":").count() as u64, unchecked);
+        assert!(page.contains(&format!("\"limit_bytes\":{limit}}}")));
+
+        // Exactly the proposed options verify everything.
+        let whole = checked(fixture.scrub(&proposed(&page)), 0);
+        assert_eq!(number(&whole, "payload_bytes_accounted"), total);
+
+        let limit_text = limit.to_string();
+        let narrow = [
+            "--all",
+            "--max-page-objects",
+            "1",
+            "--max-object-bytes",
+            &limit_text,
+        ];
+        let swept = checked(fixture.scrub(&narrow), 5);
+        let summary = swept.lines().last().unwrap();
+        assert_eq!(text(summary, "type"), "repository_scrub_sweep");
+        assert_eq!(number(summary, "objects_not_checked"), unchecked);
+        assert_eq!(number(summary, "finding_count"), 0);
+        assert!(summary.contains("\"complete\":false"));
+        assert!(summary.contains("\"claim_rank\":null"));
+        let mut again = vec!["--all"];
+        again.extend(proposed(summary));
+        let output = checked(fixture.scrub(&again), 0);
+        let summary = output.lines().last().unwrap();
+        assert_eq!(number(summary, "objects_verified"), 5);
+        assert!(summary.contains("\"complete\":true"));
+
+        // Damage counts more than an object that was left out.
+        let bodies = fixture.bodies();
+        let smallest = bodies
+            .iter()
+            .min_by_key(|path| fs::metadata(path).unwrap().len())
+            .unwrap();
+        fs::remove_file(smallest).unwrap();
+        let both = checked(fixture.scrub(&["--max-object-bytes", &limit_text]), 3);
+        assert_eq!(number(&both, "objects_not_checked"), unchecked);
+        assert!(both.contains("\"code\":\"object_unverifiable\""));
+        checked(fixture.scrub(&narrow), 3);
+    }
+}
+
 #[test]
 fn sweep_page_and_cumulative_byte_limits_never_reset_or_emit_a_certificate() {
     let fixture = Fixture::new("sha256");

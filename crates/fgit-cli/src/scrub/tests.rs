@@ -134,9 +134,9 @@ fn numeric_bounds_and_overflow_refuse_without_silent_clamping() {
         ("--max-selected-objects", 1_000_000_u64),
         ("--max-page-objects", 100_000),
         ("--max-findings", 1_000),
-        ("--max-bytes", 16 * 1024 * MIB),
-        ("--max-object-bytes", 16 * 1024 * MIB),
-        ("--timeout-secs", 3_600),
+        ("--max-bytes", 1024 * 1024 * MIB),
+        ("--max-object-bytes", 1024 * 1024 * MIB),
+        ("--timeout-secs", 86_400),
     ] {
         assert!(parse(&args(&[flag, &maximum.to_string()])).is_ok());
         assert!(parse(&args(&[flag, &(maximum + 1).to_string()])).is_err());
@@ -191,6 +191,92 @@ fn streaming_object_opt_in_keeps_page_and_sweep_budgets_independent() {
     assert_eq!(permitted.object_bytes, large);
     assert_eq!(permitted.query.max_payload_bytes, large);
     assert_eq!(permitted.sweep.unwrap().payload_bytes, large);
+}
+
+#[test]
+fn unchecked_objects_are_counted_and_the_text_names_the_first_one() {
+    let object = |digit: &str, payload_bytes| ObjectOverLimit {
+        oid: GitOid::from_hex(GitHashAlgorithm::Sha1, &digit.repeat(40)).unwrap(),
+        payload_bytes,
+        maximum: 32 * MIB,
+    };
+    let options = parse(&args(&[])).unwrap();
+    assert_eq!(
+        Unchecked::of(&[]).text(&[options.object_option(50 * MIB)]),
+        None
+    );
+    let one = Unchecked::of(&[object("a", 50 * MIB)]);
+    assert_eq!(
+        one.text(&[options.object_option(one.largest)]).unwrap(),
+        format!(
+            "1 object is above the size limit and was not checked: object {} has 52428800 bytes; the limit is 33554432; run again with --max-object-bytes 52428800",
+            "a".repeat(40)
+        )
+    );
+    let mut two = Unchecked::of(&[object("b", 33 * MIB)]);
+    two.add(&[object("a", 50 * MIB)]);
+    assert_eq!((two.count, two.bytes, two.largest), (2, 83 * MIB, 50 * MIB));
+    assert_eq!(
+        two.text(&[
+            options.object_option(two.largest),
+            options.page_option(two.bytes)
+        ])
+        .unwrap(),
+        format!(
+            "2 objects are above the size limit and were not checked; the first: object {} has 34603008 bytes; the limit is 33554432; run again with --max-object-bytes 52428800 --max-bytes 87031808",
+            "b".repeat(40)
+        )
+    );
+}
+
+#[test]
+fn an_object_above_the_page_names_the_allowance_that_is_really_too_small() {
+    let refusal = |payload_bytes, maximum| ScrubRefusal::ObjectExceedsPage {
+        oid: GitOid::from_hex(GitHashAlgorithm::Sha1, &"a".repeat(40)).unwrap(),
+        payload_bytes,
+        maximum,
+    };
+    let page = parse(&args(&["--max-bytes", "1000"])).unwrap();
+    let text = page.refusal(&refusal(1_500, 1_000));
+    assert!(
+        text.ends_with("; run again with --max-bytes 1500"),
+        "{text}"
+    );
+    // A sweep had 5000 bytes, of which 300 were left for this object.
+    let sweep = parse(&args(&["--all", "--max-sweep-bytes", "5000"])).unwrap();
+    let text = sweep.refusal(&refusal(1_500, 300));
+    assert!(
+        text.ends_with("; run again with --max-sweep-bytes 6200"),
+        "{text}"
+    );
+    // With both too small, both are named.
+    let both = parse(&args(&[
+        "--all",
+        "--max-bytes",
+        "1000",
+        "--max-sweep-bytes",
+        "5000",
+    ]))
+    .unwrap();
+    let text = both.refusal(&refusal(1_500, 300));
+    assert!(
+        text.ends_with("; run again with --max-bytes 1500 --max-sweep-bytes 6200"),
+        "{text}"
+    );
+    // Other refusals keep their words.
+    let other = ScrubRefusal::Allocation;
+    assert_eq!(page.refusal(&other), other.to_string());
+}
+
+#[test]
+fn the_node_can_open_every_stored_file_that_an_option_could_allow() {
+    for extra in [vec![], vec!["--max-object-bytes", "1024"]] {
+        let options = parse(&args(&extra)).unwrap();
+        assert_eq!(
+            options.node_config().selected_pack_blob_limit(),
+            Some(MAX_BYTES as usize)
+        );
+    }
 }
 
 #[test]

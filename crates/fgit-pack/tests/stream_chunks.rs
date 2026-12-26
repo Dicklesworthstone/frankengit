@@ -3,8 +3,8 @@
 //! evidence remains tentative through native trailer and exact EOF checks.
 use fgit_deflate::{DeflateLimits, DeflateProfile, deflate_zlib};
 use fgit_pack::{
-    EntryKind, NativeChecksumVerifier, ObjectFormat, PackError, PackLimits,
-    STREAM_PACK_CHUNK_BYTES, StreamPackError, StreamPackEvent, read_streamed_pack,
+    EntryKind, NativeChecksumVerifier, ObjectFormat, PackBoundaryScanner, PackError, PackLimits,
+    STREAM_PACK_CHUNK_BYTES, ScanStatus, StreamPackError, StreamPackEvent, read_streamed_pack,
     read_streamed_pack_chunks, read_verified_pack,
 };
 use std::cell::Cell;
@@ -334,20 +334,353 @@ fn aggregate_blob_work_sink_and_cancellation_bounds_are_independent() {
     assert_eq!(begin, 1);
 }
 
-/// The deadline of a command reads a clock and looks for signals. Asked for
-/// every Huffman bit, it cost more than the decoding (frankengit-uin3l).
-#[test]
-fn decoding_asks_the_deadline_far_less_than_once_per_bit() {
-    // Letters without repetition: Huffman codes, hardly a match, no stored block.
+/// Letters without repetition: Huffman codes, hardly a match, no stored block.
+fn letters(size: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_u32;
-    let body: Vec<u8> = (0..64 * 1024)
+    (0..size)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
             b'0' + (state >> 24) as u8 % 48
         })
-        .collect();
+        .collect()
+}
+
+/// A larger object allowance that leaves the decompression steps as they were
+/// allows less than it says: base64 text above about 73 MiB was refused with an
+/// allowance of 1 GiB (frankengit-j0cs5). The same proportions, 256 times
+/// smaller: 128 KiB for an object with 16 steps for each byte.
+#[test]
+fn a_larger_object_allowance_includes_the_steps_to_decompress_it() {
+    let small = PackLimits {
+        max_object_bytes: 128 * 1024,
+        max_inflate_work: 16 * 128 * 1024,
+        ..PackLimits::default()
+    };
+    let body = letters(512 * 1024);
+    let raised = small.clone().raised_to_object(body.len());
+    assert_eq!(raised.max_object_bytes, body.len());
+    assert_eq!(raised.max_inflate_work, 16 * body.len() as u64);
+    // The object limit alone, as it was before.
+    let only_bytes = PackLimits {
+        max_object_bytes: body.len(),
+        ..small.clone()
+    };
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let bytes = pack(format, &[member(3, &body)]);
+        let stream = |limits: &PackLimits, blob: usize| {
+            let mut size = 0;
+            read_streamed_pack_chunks(
+                &mut Cursor::new(&bytes),
+                format,
+                limits,
+                blob,
+                &mut || true,
+                |event| {
+                    if let StreamPackEvent::Data(data) = event {
+                        size += data.len();
+                    }
+                    Ok::<_, Infallible>(())
+                },
+            )
+            .map(|_| size)
+        };
+        let scan = |limits: &PackLimits| {
+            let mut scanner = PackBoundaryScanner::new(format, limits.clone());
+            scanner.push(&bytes, &mut || true)
+        };
+        let whole = |limits: &PackLimits| {
+            read_streamed_pack(
+                &mut Cursor::new(&bytes),
+                format,
+                limits,
+                &mut || true,
+                |_| Ok::<_, Infallible>(()),
+            )
+        };
+        // The blob allowance of the streaming reader is enough by itself.
+        assert_eq!(stream(&small, body.len()).unwrap(), body.len());
+        assert!(matches!(
+            scan(&raised).unwrap(),
+            ScanStatus::Finished { .. }
+        ));
+        assert!(whole(&raised).is_ok());
+
+        let steps = Some(small.max_inflate_work);
+        for refused in [
+            scan(&only_bytes).unwrap_err(),
+            match whole(&only_bytes).unwrap_err() {
+                StreamPackError::Pack(error) => error,
+                other => panic!("{other:?}"),
+            },
+            match stream(&only_bytes, body.len()).unwrap_err() {
+                StreamPackError::Pack(error) => error,
+                other => panic!("{other:?}"),
+            },
+        ] {
+            assert_eq!(refused.inflate_work_limit(), steps);
+            assert_eq!(
+                refused.to_string(),
+                "one object needs more than 2097152 decompression steps"
+            );
+        }
+        // The allowance is for blobs. A tree of that size stays refused.
+        let tree = pack(format, &[member(2, &body)]);
+        assert!(matches!(
+            read_streamed_pack_chunks(
+                &mut Cursor::new(&tree),
+                format,
+                &small,
+                body.len(),
+                &mut || true,
+                |_| Ok::<_, Infallible>(()),
+            ),
+            Err(StreamPackError::Pack(PackError::ObjectSizeLimit { .. }))
+        ));
+    }
+}
+
+#[test]
+fn raising_the_object_limit_keeps_a_deliberately_tight_step_limit_and_every_total() {
+    let default = PackLimits::default();
+    for bytes in [0, 1, default.max_object_bytes] {
+        assert_eq!(default.clone().raised_to_object(bytes), default);
+    }
+    let one_byte_more = default
+        .clone()
+        .raised_to_object(default.max_object_bytes + 1);
+    assert_eq!(
+        one_byte_more.max_inflate_work,
+        default.max_inflate_work + 16
+    );
+    // Two steps for each byte stay two steps for each byte.
+    let tight = PackLimits {
+        max_object_bytes: 1_000,
+        max_inflate_work: 2_000,
+        ..default.clone()
+    };
+    assert_eq!(
+        tight.clone().raised_to_object(5_000),
+        PackLimits {
+            max_object_bytes: 5_000,
+            max_inflate_work: 10_000,
+            ..tight
+        }
+    );
+    // The end of the number range is a limit, not an overflow. Even an object
+    // limit above every total leaves the totals as they were.
+    assert_eq!(
+        default.clone().raised_to_object(usize::MAX),
+        PackLimits {
+            max_object_bytes: usize::MAX,
+            max_inflate_work: u64::MAX,
+            ..default
+        }
+    );
+    let nothing = PackLimits {
+        max_object_bytes: 0,
+        ..PackLimits::default()
+    };
+    assert!(nothing.raised_to_object(1).max_inflate_work >= 16);
+}
+
+/// The measured cost of real histories is up to 1.99 times their content, plus the
+/// second reading of trees, commits and tags. The fixed default was 256 MiB
+/// whatever the content (frankengit-48u0z).
+#[test]
+fn the_ample_delta_work_follows_the_content_and_the_object_count() {
+    let limits = PackLimits {
+        max_total_expanded_bytes: 1 << 30,
+        max_entries: 10,
+        max_delta_depth: 3,
+        ..PackLimits::default()
+    };
+    assert_eq!(limits.ample_delta_work(), (4 << 30) + 10 * (3 + 2));
+    // A small pack can build on a large file that the repository has already.
+    let small = PackLimits {
+        max_total_expanded_bytes: 1 << 20,
+        ..limits
+    };
+    assert_eq!(
+        small.ample_delta_work(),
+        PackLimits::default().max_delta_work
+    );
+    let history = PackLimits {
+        max_total_expanded_bytes: 187 << 30,
+        max_entries: 214_283,
+        ..PackLimits::default()
+    };
+    assert!(history.ample_delta_work() > 2 * (187 << 30) + 214_283);
+    // A hostile pack cannot make the work grow faster than what was allowed.
+    assert!(history.ample_delta_work() < 5 * (187 << 30));
+    let widest = PackLimits {
+        max_total_expanded_bytes: usize::MAX,
+        max_entries: u32::MAX,
+        max_delta_depth: usize::MAX,
+        ..PackLimits::default()
+    };
+    assert_eq!(widest.ample_delta_work(), usize::MAX);
+}
+
+/// Writes DEFLATE bits by hand: streams that no ordinary encoder produces.
+#[derive(Default)]
+struct Bits {
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl Bits {
+    /// A number, lowest bit first.
+    fn number(&mut self, value: u32, width: usize) {
+        for at in 0..width {
+            if self.used % 8 == 0 {
+                self.bytes.push(0);
+            }
+            *self.bytes.last_mut().unwrap() |= (((value >> at) & 1) as u8) << (self.used % 8);
+            self.used += 1;
+        }
+    }
+
+    /// A Huffman code, highest bit first.
+    fn code(&mut self, code: u32, width: usize) {
+        for at in (0..width).rev() {
+            self.number(code >> at, 1);
+        }
+    }
+
+    fn member(self, body: &[u8]) -> Vec<u8> {
+        let (mut a, mut b) = (1_u32, 0_u32);
+        for byte in body {
+            a = (a + u32::from(*byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        let mut entry = header(3, body.len());
+        entry.extend([0x78, 0x01]);
+        entry.extend(self.bytes);
+        entry.extend(((b << 16) | a).to_be_bytes());
+        entry
+    }
+}
+
+/// `size` letters, each with a code of 15 bits, the longest there is.
+fn longest_codes(size: usize) -> Vec<u8> {
+    let mut bits = Bits::default();
+    bits.number(1, 1); // the last block
+    bits.number(2, 2); // with its own codes
+    bits.number(0, 5); // 257 literal codes
+    bits.number(0, 5); // 1 distance code
+    bits.number(15, 4); // 19 code length codes
+    for at in 0..19 {
+        bits.number(if at < 3 { 0 } else { 4 }, 3);
+    }
+    // The end takes 1 bit, 13 unused bytes take 2 to 14, "a" and "b" take 15.
+    for symbol in 0..=256_u32 {
+        let length = match symbol {
+            0..=12 => symbol + 2,
+            97 | 98 => 15,
+            256 => 1,
+            _ => 0,
+        };
+        bits.code(length, 4);
+    }
+    bits.code(0, 4);
+    let body: Vec<u8> = (0..size).map(|at| 97 + (at % 2) as u8).collect();
+    for byte in &body {
+        bits.code(0x7ffe + u32::from(*byte - 97), 15);
+    }
+    bits.code(0, 1);
+    bits.member(&body)
+}
+
+/// 16 steps for each byte are enough for every byte with the longest code, but
+/// not for the description of the codes besides. Such a stream is almost twice
+/// as long as its content, and an ordinary encoder stores that content as it is.
+#[test]
+fn a_file_with_the_longest_codes_is_refused_only_within_one_percent_of_the_limit() {
+    const ALLOWED: usize = 200_000;
+    let limits = PackLimits {
+        max_object_bytes: 1024,
+        max_inflate_work: 16 * 1024,
+        ..PackLimits::default()
+    };
+    let read = |size: usize| {
+        read_streamed_pack_chunks(
+            &mut Cursor::new(pack(ObjectFormat::Sha1, &[longest_codes(size)])),
+            ObjectFormat::Sha1,
+            &limits,
+            ALLOWED,
+            &mut || true,
+            |_| Ok::<_, Infallible>(()),
+        )
+    };
+    assert!(read(ALLOWED - ALLOWED / 100).is_ok());
+    match read(ALLOWED) {
+        Err(StreamPackError::Pack(error)) => {
+            assert_eq!(error.inflate_work_limit(), Some(16 * ALLOWED as u64));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The step limit counts for one object. What bounds a whole pack is its
+/// length: no stream takes more than three steps for each bit.
+#[test]
+fn hostile_streams_take_at_most_three_steps_for_each_bit_of_input() {
+    const BLOCKS: usize = 20_000;
+    let mut empty_codes = Bits::default();
+    let mut empty_stored = Bits::default();
+    for at in 0..BLOCKS {
+        let last = u32::from(at + 1 == BLOCKS);
+        empty_codes.number(last, 1);
+        empty_codes.number(1, 2);
+        empty_codes.code(0, 7);
+        empty_stored.number(last, 1);
+        empty_stored.number(0, 2);
+        while empty_stored.used % 8 != 0 {
+            empty_stored.number(0, 1);
+        }
+        empty_stored.number(0, 16);
+        empty_stored.number(0xffff, 16);
+    }
+    for (name, entry) in [
+        ("empty blocks with codes", empty_codes.member(b"")),
+        ("empty stored blocks", empty_stored.member(b"")),
+        ("longest codes", longest_codes(BLOCKS)),
+    ] {
+        let bits = entry.len() as u64 * 8;
+        let read = |steps: u64| {
+            let limits = PackLimits {
+                max_inflate_work: steps,
+                ..PackLimits::default()
+            };
+            read_streamed_pack_chunks(
+                &mut Cursor::new(pack(ObjectFormat::Sha1, std::slice::from_ref(&entry))),
+                ObjectFormat::Sha1,
+                &limits,
+                BLOCKS,
+                &mut || true,
+                |_| Ok::<_, Infallible>(()),
+            )
+        };
+        assert!(
+            read(3 * bits).is_ok(),
+            "{name}: more than 3 steps for a bit"
+        );
+        match read(bits / 16) {
+            Err(StreamPackError::Pack(error)) => {
+                assert_eq!(error.inflate_work_limit(), Some(bits / 16), "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+/// The deadline of a command reads a clock and looks for signals. Asked for
+/// every Huffman bit, it cost more than the decoding (frankengit-uin3l).
+#[test]
+fn decoding_asks_the_deadline_far_less_than_once_per_bit() {
+    let body = letters(64 * 1024);
     let entry = member(3, &body);
     let bits = entry.len() * 8;
     assert!(bits > 4 * body.len(), "the body must not collapse");

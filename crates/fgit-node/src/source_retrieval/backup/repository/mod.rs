@@ -20,10 +20,12 @@ mod replication;
 mod restore;
 mod selection;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+use crate::source_retrieval::integrity::SizeOption;
 use crate::{NodeConfig, NodeRequestContext, OneNode};
 use fgit_authority::{HeadReadReceipt, StoreInstanceId};
 use fgit_authority_fsqlite::{ExportBundle, PortableStoreLimits, export_bundle};
@@ -32,6 +34,7 @@ use fgit_object_fabric::ObjectKind as FabricKind;
 use fgit_treefs::integrity::{GraphLimits, GraphReport, ObjectGraphAudit};
 use fgit_types::{GitHashAlgorithm, GitOid, RepositoryId, TenantId};
 
+use super::installation_receipt::{MAX_DERIVED_BLOB_BYTES, derive_export_limits};
 use super::{emit, hex, publish_streamed, quote, regular, require_absent, with_store};
 use archive::stream::{Seal, StreamDecoder, StreamEncoder, StreamHeader, TransferLimits};
 use archive::{Identity, MAX_OBJECT_BYTES};
@@ -115,7 +118,7 @@ An explicit leading fg --timeout-secs cap narrows the selected leaf timeout.
 The complete Git inventory defaults to 100000 objects; --max-objects selects
 an explicit allowance through 1000000. It never truncates the selected set.
 Independent bounds: 32 MiB per metadata object, 100000 refs and
-1000000 inspected edges. Authority metadata retains its separate 64 MiB bound.
+134217728 inspected edges. Authority metadata retains its separate 64 MiB bound.
 Retained checkpoint transport is separately bounded at 32 MiB; its existing
 16 MiB reconstructed segment and 8 MiB manifest limits cannot be widened here.
 Codec/runtime limits may refuse earlier. The deadline covers all passes, is
@@ -354,8 +357,10 @@ fn export(
     let result = with_node(
         NodeConfig::new(options.root.clone(), options.tenant, options.repository)
             .with_object_format(options.format)
+            // The transfer limits decide which payloads are read. With the same
+            // limit on stored files, a larger file could not even be named.
             .with_selected_pack_blob_limit(
-                usize::try_from(options.profile.transfer.max_blob_bytes)
+                usize::try_from(MAX_DERIVED_BLOB_BYTES)
                     .map_err(|_| "backup blob limit is not representable on this host")?,
             )
             .with_runtime_budgets(options.profile.node_budgets()?),
@@ -375,6 +380,14 @@ fn export(
             if objects.len() > options.profile.transfer.max_objects {
                 return Err("repository backup object-count limit".into());
             }
+            let source = LocalSource {
+                node,
+                request: &request,
+                objects,
+                authority_bytes: encoded.len() as u64,
+                transfer: options.profile.transfer,
+                deadline,
+            };
             let retained =
                 checkpoint::CheckpointEvidence::capture(node, &request, &selected, deadline)?;
             let identity = Identity {
@@ -403,27 +416,11 @@ fn export(
                     },
                     &mut output,
                     deadline,
-                    |oid, output| {
-                        encode_local_object(
-                            node,
-                            &request,
-                            oid,
-                            options.profile.transfer,
-                            deadline,
-                            output,
-                        )
-                    },
+                    |oid, output| source.encode(oid, output),
                 )?)
             } else {
                 for &oid in objects {
-                    encode_local_object(
-                        node,
-                        &request,
-                        oid,
-                        options.profile.transfer,
-                        deadline,
-                        &mut output,
-                    )?;
+                    source.encode(oid, &mut output)?;
                 }
                 None
             };
@@ -514,48 +511,73 @@ fn export(
     deadline.check()?;
     Ok(result)
 }
-fn encode_local_object<W: Write>(
-    node: &OneNode,
-    request: &NodeRequestContext,
-    oid: GitOid,
+/// The selected objects of one open repository, read for one export.
+#[derive(Clone, Copy)]
+struct LocalSource<'a> {
+    node: &'a OneNode,
+    request: &'a NodeRequestContext,
+    objects: &'a BTreeSet<GitOid>,
+    authority_bytes: u64,
     transfer: TransferLimits,
     deadline: Deadline,
-    output: &mut StreamEncoder<W>,
-) -> Result<(), String> {
-    let mut live = || deadline.in_request(request);
-    live()?;
-    // Header reads select the bounded path only; they establish no payload
-    // authenticity. Both paths still verify the actual body through exact EOF.
-    let header = node
-        .git_object_header(oid)
-        .map_err(|error| error.to_string())?;
-    if header.kind == FabricKind::Blob {
-        let mut body =
-            blob_io::BlobReader::open(node, oid, transfer.max_blob_bytes, deadline, request)?;
-        output.object_stream(
-            oid,
-            GitObjectKind::Blob,
-            body.length(),
-            &body.commitment(),
-            &mut body,
-            &mut live,
-        )
-    } else {
-        if header.payload_length > MAX_OBJECT_BYTES as u64 {
-            return Err("repository backup metadata object-byte limit".into());
+}
+impl LocalSource<'_> {
+    /// What the whole selection needs, so that one repetition is enough. Empty
+    /// when the sizes of all objects cannot be read in time.
+    fn sufficient(self) -> Vec<SizeOption> {
+        let mut live = || self.deadline.in_request(self.request).is_ok();
+        let Some(sizes) = self.node.selection_sizes(self.objects, &mut live) else {
+            return Vec::new();
+        };
+        let limits = derive_export_limits(
+            self.objects.len(),
+            sizes.payload_bytes,
+            sizes.largest_blob,
+            self.authority_bytes,
+        );
+        vec![
+            self.transfer.blob_option(sizes.largest_blob),
+            self.transfer.archive_option(limits.max_archive_bytes),
+        ]
+    }
+
+    fn encode<W: Write>(self, oid: GitOid, output: &mut StreamEncoder<W>) -> Result<(), String> {
+        let mut live = || self.deadline.in_request(self.request);
+        live()?;
+        // Header reads select the bounded path only; they establish no payload
+        // authenticity. Both paths still verify the actual body through exact EOF.
+        let header = self
+            .node
+            .git_object_header(oid)
+            .map_err(|error| error.to_string())?;
+        let kind = git_kind(header.kind).ok_or("selected backup object has no Git kind")?;
+        self.transfer
+            .admits(oid, kind, header.payload_length, || self.sufficient())?;
+        if kind == GitObjectKind::Blob {
+            let mut body = blob_io::BlobReader::open(
+                self.node,
+                oid,
+                self.transfer.max_blob_bytes,
+                self.deadline,
+                self.request,
+            )?;
+            return output.object_stream(
+                oid,
+                kind,
+                body.length(),
+                &body.commitment(),
+                &mut body,
+                &mut live,
+            );
         }
-        let object = node
+        let object = self
+            .node
             .read_git_object(oid)
             .map_err(|error| format!("backup object {oid}: {error}"))?;
         live()?;
-        let kind = match object.envelope().object_kind() {
-            FabricKind::Commit => GitObjectKind::Commit,
-            FabricKind::Tree => GitObjectKind::Tree,
-            FabricKind::Tag => GitObjectKind::Tag,
-            FabricKind::Blob | FabricKind::Internal => {
-                return Err("selected backup object changed its Git kind".into());
-            }
-        };
+        if git_kind(object.envelope().object_kind()) != Some(kind) {
+            return Err("selected backup object changed its Git kind".into());
+        }
         output.object(
             oid,
             kind,
@@ -563,6 +585,16 @@ fn encode_local_object<W: Write>(
             &object.envelope().payload_commitment(),
             &mut live,
         )
+    }
+}
+
+const fn git_kind(kind: FabricKind) -> Option<GitObjectKind> {
+    match kind {
+        FabricKind::Commit => Some(GitObjectKind::Commit),
+        FabricKind::Tree => Some(GitObjectKind::Tree),
+        FabricKind::Blob => Some(GitObjectKind::Blob),
+        FabricKind::Tag => Some(GitObjectKind::Tag),
+        FabricKind::Internal => None,
     }
 }
 

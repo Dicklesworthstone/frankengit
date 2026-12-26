@@ -161,9 +161,9 @@ function validateIntent(intent) {
     : intent?.schema_version === 2 ? [...FIELDS, 'approval'] : FIELDS;
   const maxInputMiB = (fileBacked || intent?.schema_version === 3) ? intent.max_input_mib : DEFAULT_INPUT_MIB;
   if (!exactKeys(intent, fields) || !Number.isSafeInteger(maxInputMiB)
-    || maxInputMiB < 1 || maxInputMiB > (fileBacked ? 16384 : NATIVE_BUNDLE_LIMITS.maxInputMiB)
+    || maxInputMiB < 1 || maxInputMiB > (fileBacked ? 1048576 : NATIVE_BUNDLE_LIMITS.maxInputMiB)
     || (fileBacked && (intent.storage_profile !== FILE_PROFILE || [intent.max_expanded_mib, intent.max_blob_mib]
-      .some(limit => !Number.isSafeInteger(limit) || limit < 1 || limit > 16384)))
+      .some(limit => !Number.isSafeInteger(limit) || limit < 1 || limit > 1048576)))
     || intent.type !== 'native-source-import-intent' || ![1, 2, 3, 4].includes(intent.schema_version)
     || ![intent.tenant_id, intent.repository_id, intent.principal_id].every(id)
     || !['sha1', 'sha256'].includes(intent.object_format) || !nativeKeyDigest(intent.key_digest)

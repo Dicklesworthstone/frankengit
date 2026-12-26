@@ -45,7 +45,7 @@ mod incremental;
 pub(super) mod originals;
 pub use incremental::StreamIncrementalBundleImportQuery;
 
-const MAX_BYTES: u64 = 16_384 * 1024 * 1024;
+const MAX_BYTES: u64 = crate::MAX_IMPORT_EXPANDED_BYTES;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// As many objects as an ordinary receive puts into one group.
 const BATCH_OBJECTS: usize = 1024;
@@ -168,7 +168,7 @@ fn bounded_query(
     ] {
         if allowance == 0 || allowance as u64 > MAX_BYTES {
             return Err(StreamBundleImportRefusal::InvalidQuery(
-                "byte allowances must be in 1..=16 GiB",
+                "byte allowances must be in 1..=1 TiB",
             ));
         }
     }
@@ -325,9 +325,11 @@ impl OneNode {
         limits: AdmissionLimits,
         caller_live: &mut impl FnMut() -> bool,
     ) -> Result<AdmissionResult, StreamBundleImportRefusal> {
-        if query.timeout.is_zero() || query.timeout > Duration::from_secs(3600) {
+        if query.timeout.is_zero()
+            || query.timeout > crate::source_retrieval::integrity::MAX_HISTORY_COMMAND_TIME
+        {
             return Err(StreamBundleImportRefusal::InvalidQuery(
-                "timeout must be in (0,3600 seconds]",
+                "timeout must be in (0,86400 seconds]",
             ));
         }
         let started = Instant::now();

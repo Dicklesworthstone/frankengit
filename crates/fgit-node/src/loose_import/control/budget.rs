@@ -62,7 +62,7 @@ impl OneNode {
     }
 
     /// Reserve a single explicitly bounded disk-backed import before source I/O.
-    /// `maximum_bytes` must be in 1..=16 GiB and fit this platform. Pass the same
+    /// `maximum_bytes` must be in 1..=1 TiB and fit this platform. Pass the same
     /// ceiling to `import_loose_git_directory_with_byte_limit_durable_in`.
     /// An explicit timeout remains a strict ceiling, not a renewable allowance.
     pub fn import_request_context_with_byte_limit(

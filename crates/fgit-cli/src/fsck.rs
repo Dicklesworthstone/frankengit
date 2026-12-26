@@ -17,7 +17,8 @@ use fgit_evidence::{
     ReplayCompleteness,
 };
 use fgit_node::source_retrieval::integrity::{
-    GraphAuditQuery, GraphAuditRefusal, GraphLimits, GraphRefusal, GraphReport,
+    GraphAuditQuery, GraphAuditRefusal, GraphLimits, GraphRefusal, GraphReport, MAX_AUDIT_BYTES,
+    MAX_GRAPH_EDGES, MAX_HISTORY_COMMAND_TIME, SelectionSizes, SizeOption, sufficient_options,
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::hash::{Digest, DigestAlgorithmId, DigestBytes};
@@ -31,15 +32,16 @@ use super::publication_support::{quote, set_once};
 const MIB: u64 = 1024 * 1024;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_REFERENCES: usize = 1_000_000;
-const MAX_EDGES: usize = 8_000_000;
-const MAX_BYTES: u64 = 16 * 1024 * MIB;
+const MAX_EDGES: usize = MAX_GRAPH_EDGES;
+const MAX_BYTES: u64 = MAX_AUDIT_BYTES;
+const MAX_METADATA_BYTES: u64 = 256 * MIB;
 const USAGE: &str = "usage: fg fsck <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--expected-generation <non-zero>]
   [--expected-head <algorithm-qualified-snapshot-token>]
-  [--max-objects <1..1000000>] [--max-bytes <1..17179869184>]
-  [--max-object-bytes <1..268435456>] [--max-blob-bytes <1..17179869184>]
-  [--timeout-secs <1..3600>]
-  [--max-edges <1..8000000> | --objects-only]
+  [--max-objects <1..1000000>] [--max-bytes <1..1099511627776>]
+  [--max-object-bytes <1..268435456>] [--max-blob-bytes <1..1099511627776>]
+  [--timeout-secs <1..86400>]
+  [--max-edges <1..134217728> | --objects-only]
 
 Verify EVERY object in the authenticated authority-selected closure, including
 admitted history no longer reachable from current refs. Native Git identity and
@@ -58,8 +60,10 @@ a previous receipt's snapshot_token as --expected-head; both fences must match.
 This local operator command can inspect hidden refs and requires explicit
 whole-repository authorization via --trusted-local. It does not discover orphan
 files, repair storage, change refs, follow symlinks/submodules, or run external Git.
-Defaults: 100000 objects, 1000000 inspected edges, 512 MiB total payload,
+Defaults: 100000 objects, 134217728 inspected edges, 512 MiB total payload,
 32 MiB per object, 300 seconds; at most 1000000 references in graph mode.
+An object above its limit is not damage. The refusal names it, its size, the
+limit, and the options that are enough for the whole repository.
 --max-blob-bytes explicitly selects a separate streamed blob ceiling in either
 mode; omitted, blobs keep --max-object-bytes. Metadata objects retain
 --max-object-bytes. Native identity and the independent payload commitment are
@@ -112,10 +116,21 @@ impl Default for Limits {
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     Limit(&'static str),
+    /// A size above one of the limits, in words, with the options that suffice.
+    Size {
+        limit: &'static str,
+        detail: String,
+    },
     Deadline,
     Source(String),
-    Object { oid: GitOid, detail: String },
-    Generation { expected: u64, observed: u64 },
+    Object {
+        oid: GitOid,
+        detail: String,
+    },
+    Generation {
+        expected: u64,
+        observed: u64,
+    },
     ExpectedHead,
     SnapshotChanged,
     Graph(GraphRefusal),
@@ -126,6 +141,9 @@ impl Display for Refusal {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Limit(field) => write!(out, "audit_limit_exceeded: {field}"),
+            Self::Size { limit, detail } => {
+                write!(out, "audit_limit_exceeded: {limit}: {detail}")
+            }
             Self::Deadline => out.write_str("audit_deadline_exceeded"),
             Self::Source(detail) => write!(out, "authority_read_failed: {detail}"),
             Self::Object { oid, detail } => write!(out, "object_read_failed: {oid}: {detail}"),
@@ -275,12 +293,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
             )?,
             "--max-bytes" => set_once(&mut bytes, positive(value, MAX_BYTES, flag)?, flag)?,
             "--max-object-bytes" => {
-                set_once(&mut object_bytes, positive(value, 256 * MIB, flag)?, flag)?;
+                set_once(
+                    &mut object_bytes,
+                    positive(value, MAX_METADATA_BYTES, flag)?,
+                    flag,
+                )?;
             }
             "--max-blob-bytes" => {
                 set_once(&mut blob_bytes, positive(value, MAX_BYTES, flag)?, flag)?;
             }
-            "--timeout-secs" => set_once(&mut seconds, positive(value, 3600, flag)?, flag)?,
+            "--timeout-secs" => set_once(
+                &mut seconds,
+                positive(value, MAX_HISTORY_COMMAND_TIME.as_secs(), flag)?,
+                flag,
+            )?,
             "--max-edges" => set_once(
                 &mut edges,
                 positive(value, MAX_EDGES as u64, flag)? as usize,
@@ -318,8 +344,68 @@ fn parse(args: &[String]) -> Result<Options, String> {
     })
 }
 
-fn graph_error(error: GraphAuditRefusal) -> Refusal {
+impl Limits {
+    /// The options that a complete audit of objects with these sizes needs.
+    fn sufficient(&self, sizes: &SelectionSizes) -> String {
+        sufficient_options(&[
+            SizeOption {
+                flag: "--max-blob-bytes",
+                set: self.blob_bytes.unwrap_or(self.object_bytes),
+                most: MAX_BYTES,
+                needed: sizes.largest_blob,
+            },
+            SizeOption {
+                flag: "--max-object-bytes",
+                set: self.object_bytes,
+                most: MAX_METADATA_BYTES,
+                needed: sizes.largest_metadata,
+            },
+            SizeOption {
+                flag: "--max-bytes",
+                set: self.bytes,
+                most: MAX_BYTES,
+                needed: sizes.payload_bytes,
+            },
+        ])
+    }
+}
+
+fn graph_error(error: GraphAuditRefusal, limits: &Limits) -> Refusal {
     match error {
+        GraphAuditRefusal::ObjectOverLimit {
+            object,
+            blob,
+            selection,
+        } => {
+            // Without the sizes of all objects, this object is all that is known.
+            let sizes = selection.unwrap_or_else(|| {
+                let mut sizes = SelectionSizes::default();
+                if blob {
+                    sizes.largest_blob = object.payload_bytes;
+                } else {
+                    sizes.largest_metadata = object.payload_bytes;
+                }
+                sizes
+            });
+            Refusal::Size {
+                limit: if blob {
+                    "max-blob-bytes"
+                } else {
+                    "max-object-bytes"
+                },
+                detail: format!("{object}; {}", limits.sufficient(&sizes)),
+            }
+        }
+        GraphAuditRefusal::PayloadOverLimit { maximum, selection } => {
+            selection.map_or(Refusal::Limit("max-bytes"), |sizes| Refusal::Size {
+                limit: "max-bytes",
+                detail: format!(
+                    "the selected objects have {} bytes in total; the limit is {maximum}; {}",
+                    sizes.payload_bytes,
+                    limits.sufficient(&sizes)
+                ),
+            })
+        }
         GraphAuditRefusal::Graph(GraphRefusal::Limit("objects")) => Refusal::Limit("max-objects"),
         GraphAuditRefusal::Graph(GraphRefusal::Limit("object bytes")) => {
             Refusal::Limit("max-object-bytes")
@@ -330,7 +416,12 @@ fn graph_error(error: GraphAuditRefusal) -> Refusal {
         GraphAuditRefusal::Graph(GraphRefusal::Limit("payload bytes")) => {
             Refusal::Limit("max-bytes")
         }
-        GraphAuditRefusal::Graph(GraphRefusal::Limit("edges")) => Refusal::Limit("max-edges"),
+        GraphAuditRefusal::Graph(GraphRefusal::Limit("edges")) => Refusal::Size {
+            limit: "max-edges",
+            detail: format!(
+                "there are too many links between the objects (tree entries, parents and tag targets); --max-edges sets this limit, at most {MAX_EDGES}"
+            ),
+        },
         GraphAuditRefusal::Graph(error) => Refusal::Graph(error),
         GraphAuditRefusal::ExpectedHead => Refusal::ExpectedHead,
         GraphAuditRefusal::ExpectedGeneration { expected, observed } => {
@@ -374,7 +465,7 @@ fn inspect(node: &OneNode, options: &Options) -> Result<Report, Refusal> {
         let report = node
             .runtime()
             .block_on(node.audit_selected_object_integrity_local_in(&request, query))
-            .map_err(graph_error)?;
+            .map_err(|error| graph_error(error, &options.limits))?;
         return Ok(Report {
             head: report.head(),
             generation: report.generation().get(),
@@ -388,7 +479,7 @@ fn inspect(node: &OneNode, options: &Options) -> Result<Report, Refusal> {
     let report = node
         .runtime()
         .block_on(node.audit_selected_object_graph_local_in(&request, query))
-        .map_err(graph_error)?;
+        .map_err(|error| graph_error(error, &options.limits))?;
     let graph = *report.graph();
     Ok(Report {
         head: report.head(),
@@ -402,15 +493,18 @@ fn inspect(node: &OneNode, options: &Options) -> Result<Report, Refusal> {
 }
 
 fn node_config(options: &Options) -> Result<NodeConfig, String> {
-    let mut config = NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-        .with_object_format(options.format)
-        .with_max_object_bytes(options.limits.object_bytes);
-    if let Some(bytes) = options.limits.blob_bytes {
-        let bytes = usize::try_from(bytes)
-            .map_err(|_| "--max-blob-bytes exceeds this target's address space")?;
-        config = config.with_selected_pack_blob_limit(bytes);
-    }
-    Ok(config)
+    Ok(
+        NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
+            .with_object_format(options.format)
+            .with_max_object_bytes(options.limits.object_bytes)
+            // The query's limits decide which payloads are read. A stored file is a
+            // little larger than its payload, so the same limit on files would
+            // refuse a payload of exactly the allowed size, and could not name it.
+            .with_selected_pack_blob_limit(
+                usize::try_from(MAX_BYTES)
+                    .map_err(|_| "fsck needs a target with 64-bit addresses")?,
+            ),
+    )
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {

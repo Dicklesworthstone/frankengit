@@ -54,9 +54,9 @@ frankengit bundle sync-export "$SOURCE" "$TENANT" "$REPOSITORY" change.bundle \
 The streaming path keeps bounded native metadata, a blob input chunk and
 compressor state plus bounded object, edge and header metadata. Output and
 expanded-body allowances each default to 128 MiB and can be raised independently
-through 16384 MiB. The
+through 1048576 MiB. The
 buffered object default and ceiling remain 32 MiB. The independent
-`--max-blob-mib` allowance defaults to 32 MiB and accepts 1 through 16384 MiB;
+`--max-blob-mib` allowance defaults to 32 MiB and accepts 1 through 1048576 MiB;
 large selected blobs use the checked native streaming reader. This does not
 widen metadata, aggregate expanded-byte, output or work limits. It accepts the
 same byte, object, reference, graph, compression-work and timeout options as
@@ -72,7 +72,8 @@ against that visible graph and requires commit targets. The existing native
 graph reader supplies the verified metadata and typed closure facts for the
 omitted history. The prerequisite and wanted walks reuse those facts rather
 than rereading omitted bodies; all graph discovery remains independently
-bounded and retains the native reader's 4,000,000-edge ceiling. Selected payload
+bounded, with the same ceiling of 134,217,728 edges as `--max-edges`. It keeps
+every edge of the visible history in memory, about 60 bytes for each. Selected payload
 sizes are bounded before emission, and the codec
 checks each emitted object's native identity and actual typed edges.
 
@@ -136,15 +137,15 @@ variant. They take `StreamIncrementalBundleImportQuery`: an ordinary file-backed
 bundle query plus an independent `max_original_bytes` allowance.
 
 The input and uploaded expansion defaults remain 128 MiB and may each be raised
-through 16384 MiB. `--max-original-mib` independently defaults to 128 MiB and
-accepts 1 through 16384 MiB. It counts successful body reads while discovering
+through 1048576 MiB. `--max-original-mib` independently defaults to 128 MiB and
+accepts 1 through 1048576 MiB. It counts successful body reads while discovering
 visible native metadata and capturing every object in the declared prerequisite
 closure. Discovery reads and later capture share one ledger; revisiting a body
 does not reset it. A larger original allowance does not increase uploaded pack
 expansion, input, metadata allocation, or blob size limits.
 
 Blob bodies default to 32 MiB and can independently be raised through
-16384 MiB with `--max-blob-mib`. Metadata and delta programs default to 32 MiB
+1048576 MiB with `--max-blob-mib`. Metadata and delta programs default to 32 MiB
 and remain capped there; `--max-object-mib` can narrow that allocation limit.
 The object, ref-header, graph-edge, and timeout controls are shared with
 [file-backed full import](NATIVE_GIT_BUNDLE_FILE_IMPORT.md). The CLI still
@@ -275,7 +276,7 @@ enter publication staging. Original spans retain their separate provenance and
 are never counted as uploaded pack entries.
 
 `--max-original-mib` requires `--incremental`; it independently defaults to
-128 MiB and accepts 1 through 16384 MiB. The other file-backed limits are
+128 MiB and accepts 1 through 1048576 MiB. The other file-backed limits are
 unchanged. A zero-entry pack may reuse a large original blob with a small
 uploaded-expansion allowance, but the complete original body must still pass
 the independent original-read and per-blob limits. Ancestry work is bounded

@@ -8,12 +8,12 @@ Run the existing native Rust fg bundle verify over an exclusive private snapshot
 No Git executable, network client, repository opening, restore, or fallback.
 The executable is operator-trusted; this command does not authenticate its build.
   --file-backed          Stream a private snapshot and use native disk resolution
-  --max-input-mib N       Input bytes, 1..128; file-backed 1..16384 (default 128)
+  --max-input-mib N       Input bytes, 1..128; file-backed 1..1048576 (default 128)
   --max-expanded-mib N    Resolution/graph bytes, same ceilings (default 128)
-  --max-blob-mib N        Streamed blob/base/result bytes, 1..16384, file-backed only (default 32)
-  --max-objects N         Included objects, 1..100000
+  --max-blob-mib N        Streamed blob/base/result bytes, 1..1048576, file-backed only (default 32)
+  --max-objects N         Included objects, 1..1000000 (default 100000)
   --max-refs N            References, 1..4096
-  --timeout-secs N        One read/staging/process deadline, 1..3600 (default 300)
+  --timeout-secs N        One read/staging/process deadline, 1..86400 (default 300)
   --expect-sha256 HEX     Independently known complete-artifact SHA-256
   --expect-format FORMAT sha1 or sha256; required for native ref pins
   --expect-ref REF=OID    Repeat for independently known full native references

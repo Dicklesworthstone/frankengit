@@ -143,7 +143,7 @@ fn stale_head_invalid_timeout_and_empty_visibility_refuse_before_output() {
         Err(StreamBundleExportRefusal::ExpectedHead)
     ));
     assert!(output.is_empty());
-    for timeout in [Duration::ZERO, Duration::from_secs(3601)] {
+    for timeout in [Duration::ZERO, Duration::from_secs(86_401)] {
         let result = node
             .runtime()
             .block_on(node.export_full_git_bundle_stream_in(

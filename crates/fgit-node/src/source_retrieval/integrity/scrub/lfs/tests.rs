@@ -391,11 +391,11 @@ fn custody_in_another_tenant_or_incarnation_never_satisfies_the_pointer() {
 }
 
 #[test]
-fn native_object_ceiling_and_absence_remain_findings_with_incomplete_coverage() {
+fn a_native_object_above_the_ceiling_is_not_checked_and_an_absent_one_is_a_finding() {
     let (scratch, mut node) = setup(GitHashAlgorithm::Sha1);
     let (root, store) = custody(&node, &scratch.0);
     let selected = retain(&store, b"keep native discovery independently bounded");
-    let (_, pointers) = published(&node, [selected.pointer().into_bytes()]);
+    let (objects, pointers) = published(&node, [selected.pointer().into_bytes()]);
     let original_limit = node.max_object_bytes;
     node.max_object_bytes = 1;
     let bounded = run(&node, &root, LfsAuditQuery::default()).unwrap();
@@ -404,18 +404,32 @@ fn native_object_ceiling_and_absence_remain_findings_with_incomplete_coverage() 
     assert!(!bounded.healthy());
     assert_eq!(bounded.native_payload_bytes(), 0);
     assert_eq!(bounded.checked_lfs_objects(), 0);
+    assert!(bounded.findings().is_empty());
+    let mut unread = 0;
+    for object in bounded.not_checked() {
+        let length = node.git_object_header(object.oid).unwrap().payload_length;
+        assert_eq!((object.payload_bytes, object.maximum), (length, 1));
+        unread += 1;
+    }
     assert!(
         bounded
-            .findings()
+            .not_checked()
             .iter()
-            .any(|finding| finding.pointer == pointers[0]
-                && matches!(
-                    &finding.cause,
-                    LfsAuditFindingCause::NativeObject(
-                        StoreRefusal::StreamingBudgetExceeded { .. }
-                    )
-                ))
+            .any(|object| object.oid == pointers[0])
     );
+    assert!(unread > 1 && unread <= objects.len());
+    // One place in the list is not enough for all of them, and says so.
+    let short = run(
+        &node,
+        &root,
+        LfsAuditQuery {
+            max_findings: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(short.not_checked().len(), 1);
+    assert!(!short.complete());
     node.max_object_bytes = original_limit;
     assert!(
         run(&node, &root, LfsAuditQuery::default())
@@ -655,6 +669,17 @@ fn root_and_limits_are_read_only_and_invalid_bounds_refuse() {
         fs::read_dir(&root).unwrap().count(),
         0,
         "an audit creates no custody namespace"
+    );
+    // The largest accepted limits read the same, and the defaults did not grow.
+    let largest = LfsAuditQuery {
+        max_native_payload_bytes: MAX_BYTES,
+        max_lfs_payload_bytes: MAX_BYTES,
+        ..Default::default()
+    };
+    assert!(run(&node, &root, largest).unwrap().healthy());
+    assert_eq!(
+        LfsAuditQuery::default().max_lfs_payload_bytes,
+        16 * 1024 * 1024 * 1024
     );
     for query in [
         LfsAuditQuery {

@@ -9,7 +9,7 @@ export function importError(code, details) {
   return error;
 }
 export function importLifetime(timeoutMs, signal) {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3600000
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000
     || (signal !== undefined && !(signal instanceof AbortSignal))) throw importError('invalid_import_lifetime');
   const until = performance.now() + timeoutMs;
   const check = () => {

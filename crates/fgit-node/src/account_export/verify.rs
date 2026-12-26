@@ -352,6 +352,7 @@ async fn verify_and_reimport_git(
     query.limits.graph.max_payload_bytes = bounds.max_git_content_bytes;
     query.limits.pack.max_index_entries = git_limits::size(bounds.max_git_objects);
     query.limits.pack.max_entries = git_limits::count(bounds.max_git_objects);
+    query.limits.pack.max_delta_work = query.limits.pack.ample_delta_work();
     query.limits.graph.max_objects = git_limits::size(bounds.max_git_objects);
     query.limits.graph.max_edges = git_limits::size(bounds.max_git_links);
     // The import itself refuses more refs than one transaction can create.

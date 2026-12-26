@@ -1053,7 +1053,7 @@ def audited_storage(row: ManifestRow, fg_bin: Path, root: Path, objects: int, pa
     audit = read(
         "fsck", "--expected-head", token, "--max-objects", str(objects), "--max-bytes", str(payload),
         "--max-object-bytes", str(min(payload, 256 << 20)), "--max-blob-bytes", str(payload),
-        "--max-edges", "8000000", "--timeout-secs", str(min(timeout, 3600)),
+        "--timeout-secs", str(min(timeout, 3600)),
         type="repository_fsck", snapshot_token=token, scope="authority_selected_objects",
         graph_profile="native-closure-v1", references_checked=1, objects_verified=objects,
         payload_bytes_verified=payload, object_graph_verified=True, graph_acyclic=True,

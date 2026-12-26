@@ -131,7 +131,7 @@ file paths to the native child. Signing and native verification retain their
 separate claims in the resulting report.
 
 The generic command still defaults to 16 MiB input. File-backed native limits
-are explicit and stop at 16,384 MiB input and expanded payload each; object,
+are explicit and stop at 1,048,576 MiB input and expanded payload each; object,
 reference, metadata, per-object and work limits also apply. Temporary disk needs
 the input snapshot plus native scratch of up to twice the expanded allowance.
 This verifies portable Git source; it does not change source-recovery formats or
@@ -175,7 +175,7 @@ deadline across authentication, snapshotting, native verification and the writer
 The default is 60 seconds, with an explicit file-backed maximum of one hour.
 
 The input and expanded ceilings remain independently selected, each at most
-16,384 MiB. During preparation, disk must accommodate the input snapshot and
+1,048,576 MiB. During preparation, disk must accommodate the input snapshot and
 native scratch; during publication, the snapshot and destination pack coexist.
 This restores portable Git source. It does not restore forge metadata, policy
 or native authority history. See

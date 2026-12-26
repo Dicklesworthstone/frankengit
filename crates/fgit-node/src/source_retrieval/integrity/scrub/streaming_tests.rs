@@ -72,6 +72,65 @@ fn a_corrupt_boundary_payload_is_not_read_or_counted_until_its_next_page() {
 }
 
 #[test]
+fn damage_of_a_small_object_is_found_beside_an_object_that_is_not_checked() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (scratch, mut node) = setup(format);
+        let (objects, extra) = publish_ref_with_payloads(
+            &node,
+            b"refs/heads/mixed",
+            b"mixed-scrub",
+            [vec![b'x'; 4096], b"a small file".to_vec()],
+        );
+        let (large, small) = (extra[0], extra[1]);
+        node.max_object_bytes = 4095;
+        let path = body_path(&scratch.0, small);
+        let original = fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&path, damaged).unwrap();
+        let found = run(&node, &ScrubQuery::default()).unwrap();
+        assert_eq!(found.findings().len(), 1);
+        assert_eq!(found.findings()[0].oid, small);
+        assert_eq!(found.not_checked().len(), 1);
+        assert_eq!(found.not_checked()[0].oid, large);
+        assert_eq!(found.verified_objects(), objects.len() - 2);
+
+        // Both share one bound, and the next page goes on after either.
+        let first = run(
+            &node,
+            &ScrubQuery {
+                max_findings: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(first.findings().len() + first.not_checked().len(), 1);
+        let rest = run(
+            &node,
+            &ScrubQuery {
+                cursor: first.next_cursor(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rest.findings().len() + rest.not_checked().len(), 1);
+        assert_ne!(first.findings().len(), rest.findings().len());
+
+        fs::write(path, original).unwrap();
+        let healthy = run(&node, &ScrubQuery::default()).unwrap();
+        assert!(healthy.findings().is_empty());
+        assert_eq!(healthy.not_checked().len(), 1);
+        node.max_object_bytes = 4096;
+        assert!(
+            run(&node, &ScrubQuery::default())
+                .unwrap()
+                .entire_selection_verified()
+        );
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn an_oversized_first_payload_refuses_before_integrity_work_and_a_sufficient_page_checks_it() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let (scratch, node) = setup(format);
@@ -113,7 +172,7 @@ fn an_oversized_first_payload_refuses_before_integrity_work_and_a_sufficient_pag
 }
 
 #[test]
-fn multi_chunk_objects_keep_exact_accounting_and_the_independent_node_ceiling() {
+fn multi_chunk_objects_keep_exact_accounting_and_a_larger_object_is_not_checked_not_damaged() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let (_scratch, node) = setup(format);
         let payload = (0..(5 * 64 * 1024 + 17))
@@ -154,21 +213,62 @@ fn multi_chunk_objects_keep_exact_accounting_and_the_independent_node_ceiling() 
 
         let config = node.service_config.clone();
         node.shutdown().unwrap();
-        let mut narrow =
-            OneNode::open_existing(config.clone().with_max_object_bytes(64 * 1024)).unwrap();
-        narrow.bring_into_service(HeadGeneration::FIRST).unwrap();
-        let limited = run(&narrow, &query).unwrap();
-        assert!(limited.entire_selection_checked());
-        assert!(!limited.entire_selection_verified());
-        assert_eq!(limited.findings().len(), 1);
-        assert_eq!(limited.findings()[0].oid, large);
-        assert!(matches!(
-            &limited.findings()[0].cause,
-            ScrubFindingCause::ObjectRead(_)
-        ));
-        assert_eq!(limited.verified_objects(), objects.len() - 1);
-        assert_eq!(limited.payload_bytes(), total - large_bytes);
-        narrow.shutdown().unwrap();
+        // Stored files may be larger than the object ceiling: the node knows
+        // the size, and leaves the object out because of it.
+        let with_ceiling = |bytes| {
+            config
+                .clone()
+                .with_max_object_bytes(bytes)
+                .with_selected_pack_blob_limit(1 << 20)
+        };
+        for ceiling in [64 * 1024, large_bytes - 1] {
+            let mut narrow = OneNode::open_existing(with_ceiling(ceiling)).unwrap();
+            narrow.bring_into_service(HeadGeneration::FIRST).unwrap();
+            let limited = run(&narrow, &query).unwrap();
+            assert!(limited.findings().is_empty());
+            assert_eq!(
+                limited.not_checked(),
+                [ObjectOverLimit {
+                    oid: large,
+                    payload_bytes: large_bytes,
+                    maximum: ceiling
+                }]
+            );
+            assert!(limited.next_cursor().is_none());
+            assert!(!limited.entire_selection_checked());
+            assert!(!limited.entire_selection_verified());
+            assert_eq!(limited.checked_objects(), objects.len() - 1);
+            assert_eq!(limited.verified_objects(), objects.len() - 1);
+            assert_eq!(limited.visited_objects(), objects.len());
+            assert_eq!(limited.payload_bytes(), total - large_bytes);
+
+            // A page of one object moves past it without losing any other.
+            let (mut cursor, mut checked, mut unchecked) = (None, 0, Vec::new());
+            for _ in 0..objects.len() {
+                let page = run(
+                    &narrow,
+                    &ScrubQuery {
+                        max_page_objects: 1,
+                        max_findings: 1,
+                        cursor,
+                        ..query
+                    },
+                )
+                .unwrap();
+                checked += page.checked_objects();
+                unchecked.extend(page.not_checked().iter().map(|object| object.oid));
+                assert!(!page.entire_selection_checked());
+                cursor = page.next_cursor();
+            }
+            assert!(cursor.is_none());
+            assert_eq!((checked, unchecked), (objects.len() - 1, vec![large]));
+            narrow.shutdown().unwrap();
+        }
+        // A ceiling of exactly its size is enough.
+        let mut exact = OneNode::open_existing(with_ceiling(large_bytes)).unwrap();
+        exact.bring_into_service(HeadGeneration::FIRST).unwrap();
+        assert!(run(&exact, &query).unwrap().entire_selection_verified());
+        exact.shutdown().unwrap();
 
         let mut reopened = OneNode::open_existing(config).unwrap();
         reopened.bring_into_service(HeadGeneration::FIRST).unwrap();

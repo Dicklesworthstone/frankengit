@@ -22,13 +22,13 @@ fn expanded_profile_bounds_refuse_bad_values_and_accept_exact_endpoints() {
         "-1",
         "+1",
         "1.5",
-        "16385",
+        "1048577",
         "18446744073709551615",
         "99999999999999999999999",
     ] {
         assert!(parse(&args(value)).is_err(), "{value}");
     }
-    for value in [1_u64, 512, 1024, 16384] {
+    for value in [1_u64, 512, 1024, 16384, 1048576] {
         assert_eq!(
             parse(&args(&value.to_string())).unwrap().maximum_bytes,
             Some(value * 1024 * 1024)

@@ -6,6 +6,7 @@
 
 pub mod bundle_verify;
 pub mod scrub;
+mod sizes;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +17,7 @@ use crate::{
     AdmissionMaterializationRefusal, NodeRefusal, NodeRequestContext, OneNode,
     PackContextCheckpoint, checkpoint_pack_context,
 };
+pub use fgit_git_object::MAX_GRAPH_EDGES;
 use fgit_object_fabric::local::LocalBlobStream;
 use fgit_object_fabric::{ObjectKind as FabricKind, StoreRefusal};
 use fgit_runtime::Exhaustion;
@@ -26,6 +28,22 @@ use fgit_types::{
     Digest, GitOid, HeadGeneration, RefName, RepositoryAuthorityHeadId, RepositoryId,
     RepositoryIncarnationId,
 };
+
+pub use sizes::{ObjectOverLimit, SelectionSizes, SizeOption, sufficient_options};
+
+/// The most payload bytes that one check of a repository may be allowed to
+/// read: 1 TiB, as for a backup. `fg fsck`, `fg scrub` and `fg scrub lfs`
+/// accept their byte options up to this value. It is not a default and
+/// nothing is allocated from it: payloads are read in small pieces, and the
+/// time limit ends a check that takes too long.
+pub const MAX_AUDIT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// The longest time that a local command for a whole history may be given: one
+/// day, as for a backup. It applies to `fg fsck`, `fg scrub`, and the streaming
+/// and file-backed bundle commands. An import takes about a minute for each GiB
+/// of content and an export up to 100 seconds, so an hour would end them long
+/// before the content that their size options admit (frankengit-48u0z).
+pub const MAX_HISTORY_COMMAND_TIME: Duration = Duration::from_secs(86_400);
 
 /// Exact optional source fences and independent finite audit limits.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +86,20 @@ pub enum GraphAuditRefusal {
         cause: Box<NodeRefusal>,
     },
     NonGitObject(GitOid),
+    /// One selected object is larger than the limit for its kind. It has not
+    /// been read, so this is not evidence of damage.
+    ObjectOverLimit {
+        object: ObjectOverLimit,
+        /// True for a blob, false for a commit, tree or tag.
+        blob: bool,
+        /// What the whole selection needs, when every envelope could be read.
+        selection: Option<SelectionSizes>,
+    },
+    /// All selected payloads together are larger than the total allowance.
+    PayloadOverLimit {
+        maximum: u64,
+        selection: Option<SelectionSizes>,
+    },
     ExpectedHead,
     ExpectedGeneration {
         expected: u64,
@@ -80,7 +112,7 @@ impl fmt::Display for GraphAuditRefusal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTimeout => {
-                out.write_str("graph audit timeout must be in (0, 3600 seconds]")
+                out.write_str("graph audit timeout must be in (0, 86400 seconds]")
             }
             Self::Cell(error) => write!(out, "graph audit read refused: {error}"),
             Self::Cancelled { exhaustion } => {
@@ -93,6 +125,15 @@ impl fmt::Display for GraphAuditRefusal {
             Self::Authority(error) => write!(out, "authority revalidation failed: {error}"),
             Self::Object { oid, cause } => write!(out, "object_read_failed: {oid}: {cause}"),
             Self::NonGitObject(id) => write!(out, "selected object has no native Git kind: {id}"),
+            Self::ObjectOverLimit { object, .. } => write!(out, "object_over_limit: {object}"),
+            Self::PayloadOverLimit { maximum, selection } => {
+                out.write_str("payload_over_limit: the selected objects have ")?;
+                match selection {
+                    Some(sizes) => write!(out, "{} bytes", sizes.payload_bytes)?,
+                    None => out.write_str("more bytes than allowed")?,
+                }
+                write!(out, " in total; the limit is {maximum}")
+            }
             Self::ExpectedHead => {
                 out.write_str("authority_head_mismatch: expected snapshot is not current")
             }
@@ -275,24 +316,54 @@ fn read_audit_blob(
     }
 }
 
-fn object_refusal(
-    oid: GitOid,
-    cause: NodeRefusal,
-    kind_limit: u64,
-    kind_limit_name: &'static str,
-) -> GraphAuditRefusal {
-    if let NodeRefusal::Fabric(error) = &cause
-        && let StoreRefusal::StreamingBudgetExceeded { offered, .. } = error.as_ref()
-    {
-        return GraphAuditRefusal::Graph(GraphRefusal::Limit(if *offered > kind_limit {
-            kind_limit_name
-        } else {
-            "payload bytes"
-        }));
+/// The limits that one object read has to respect. The total is the caller's
+/// complete allowance, not what is left of it.
+#[derive(Clone, Copy)]
+struct ReadLimits {
+    blob: u64,
+    metadata: u64,
+    total: u64,
+}
+impl ReadLimits {
+    const fn of_kind(self, blob: bool) -> u64 {
+        if blob { self.blob } else { self.metadata }
     }
-    GraphAuditRefusal::Object {
-        oid,
-        cause: Box::new(cause),
+
+    const fn over_limit(self, oid: GitOid, blob: bool, payload_bytes: u64) -> GraphAuditRefusal {
+        GraphAuditRefusal::ObjectOverLimit {
+            object: ObjectOverLimit {
+                oid,
+                payload_bytes,
+                maximum: self.of_kind(blob),
+            },
+            blob,
+            selection: None,
+        }
+    }
+
+    const fn over_total(self) -> GraphAuditRefusal {
+        GraphAuditRefusal::PayloadOverLimit {
+            maximum: self.total,
+            selection: None,
+        }
+    }
+
+    /// Tell a size limit from an unreadable object. A size below the limit for
+    /// its kind was refused because the total allowance is used up.
+    fn refusal(self, oid: GitOid, blob: bool, cause: NodeRefusal) -> GraphAuditRefusal {
+        if let NodeRefusal::Fabric(error) = &cause
+            && let StoreRefusal::StreamingBudgetExceeded { offered, .. } = error.as_ref()
+        {
+            return if *offered > self.of_kind(blob) {
+                self.over_limit(oid, blob, *offered)
+            } else {
+                self.over_total()
+            };
+        }
+        GraphAuditRefusal::Object {
+            oid,
+            cause: Box::new(cause),
+        }
     }
 }
 
@@ -359,7 +430,7 @@ impl OneNode {
         query: GraphAuditQuery,
         verify_graph: bool,
     ) -> Result<(SelectedObjectIntegrityAudit, Option<GraphReport>), GraphAuditRefusal> {
-        if query.timeout.is_zero() || query.timeout > Duration::from_secs(3600) {
+        if query.timeout.is_zero() || query.timeout > MAX_HISTORY_COMMAND_TIME {
             return Err(GraphAuditRefusal::InvalidTimeout);
         }
         admits_read(self.cell_state(), ReadMode::Current).map_err(GraphAuditRefusal::Cell)?;
@@ -384,14 +455,20 @@ impl OneNode {
         }
         let objects = selected.selected_closure().closure().objects();
         let references = &selected.snapshot().refs;
-        let (payload_bytes, graph) = self.audit_selected_payloads(
-            request,
-            objects,
-            references,
-            query,
-            started,
-            verify_graph,
-        )?;
+        let (payload_bytes, graph) = self
+            .audit_selected_payloads(request, objects, references, query, started, verify_graph)
+            .map_err(|mut refusal| {
+                // Only a size refusal pays for this walk, and the walk ends
+                // with the caller's own request and deadline.
+                if let GraphAuditRefusal::ObjectOverLimit { selection, .. }
+                | GraphAuditRefusal::PayloadOverLimit { selection, .. } = &mut refusal
+                {
+                    *selection = self.selection_sizes(objects, &mut || {
+                        checkpoint(request, started, query.timeout).is_ok()
+                    });
+                }
+                refusal
+            })?;
         // One authenticated head read is sufficient: immutable roots cannot
         // change beneath the same exact head. Do not replay the whole history a
         // second time just to check whether the authority token moved.
@@ -451,10 +528,10 @@ impl OneNode {
                     .unwrap_or(self.max_object_bytes),
             )
         });
-        let blob_limit_name = if query.max_blob_bytes.is_some() {
-            "blob bytes"
-        } else {
-            "object bytes"
+        let allowed = ReadLimits {
+            blob: blob_limit,
+            metadata: metadata_limit,
+            total: query.limits.max_payload_bytes,
         };
         let mut live = || checkpoints.live();
         let mut graph = if verify_graph {
@@ -474,9 +551,7 @@ impl OneNode {
                 .limits
                 .max_payload_bytes
                 .checked_sub(payload_bytes)
-                .ok_or(GraphAuditRefusal::Graph(GraphRefusal::Limit(
-                    "payload bytes",
-                )))?;
+                .ok_or_else(|| allowed.over_total())?;
             // Only the checked blob-only opener receives the wider allowance.
             // A separate kind/length peek would allow a replacement metadata
             // file to inherit that allowance. This descriptor checks kind before
@@ -487,9 +562,8 @@ impl OneNode {
                 Ok(mut stream) => {
                     let length = stream.declared_length();
                     let observed = if let Some(graph) = graph.as_mut() {
-                        let length = usize::try_from(length).map_err(|_| {
-                            GraphAuditRefusal::Graph(GraphRefusal::Limit(blob_limit_name))
-                        })?;
+                        let length = usize::try_from(length)
+                            .map_err(|_| allowed.over_limit(oid, true, length))?;
                         let mut reader =
                             |output: &mut [u8]| read_audit_blob(&mut stream, output, &checkpoints);
                         graph
@@ -502,12 +576,9 @@ impl OneNode {
                             )
                             .map_err(|error| match error {
                                 BlobGraphError::Graph(error) => GraphAuditRefusal::Graph(error),
-                                BlobGraphError::Reader(error) => object_refusal(
-                                    oid,
-                                    NodeRefusal::from(error),
-                                    blob_limit,
-                                    blob_limit_name,
-                                ),
+                                BlobGraphError::Reader(error) => {
+                                    allowed.refusal(oid, true, NodeRefusal::from(error))
+                                }
                             })
                     } else {
                         let mut buffer = Vec::new();
@@ -522,11 +593,10 @@ impl OneNode {
                                 Ok(0) => break Ok(()),
                                 Ok(_) => {}
                                 Err(error) => {
-                                    break Err(object_refusal(
+                                    break Err(allowed.refusal(
                                         oid,
+                                        true,
                                         NodeRefusal::from(error),
-                                        blob_limit,
-                                        blob_limit_name,
                                     ));
                                 }
                             }
@@ -547,14 +617,7 @@ impl OneNode {
                             .read_whole_bounded(oid, metadata_limit.min(remaining));
                         checkpoints.check()?;
                         let object = read
-                            .map_err(|error| {
-                                object_refusal(
-                                    oid,
-                                    NodeRefusal::from(error),
-                                    metadata_limit,
-                                    "object bytes",
-                                )
-                            })?
+                            .map_err(|error| allowed.refusal(oid, false, NodeRefusal::from(error)))?
                             .object;
                         let kind = match object.envelope().object_kind() {
                             FabricKind::Commit => ObjectKind::Commit,
@@ -569,9 +632,7 @@ impl OneNode {
                         // A replacement between the two opens still cannot
                         // turn a narrower blob policy into successful evidence.
                         if kind == ObjectKind::Blob && length > blob_limit {
-                            return Err(GraphAuditRefusal::Graph(GraphRefusal::Limit(
-                                blob_limit_name,
-                            )));
+                            return Err(allowed.over_limit(oid, true, length));
                         }
                         let observation = graph.observe(oid, kind, object.payload(), &mut live);
                         checkpoints.check()?;
@@ -585,33 +646,22 @@ impl OneNode {
                         );
                         checkpoints.check()?;
                         let verified = verified.map_err(|error| {
-                            object_refusal(
-                                oid,
-                                NodeRefusal::from(error),
-                                metadata_limit,
-                                "object bytes",
-                            )
+                            allowed.refusal(oid, false, NodeRefusal::from(error))
                         })?;
                         if verified.object_kind() == FabricKind::Blob
                             && verified.payload_length() > blob_limit
                         {
-                            return Err(GraphAuditRefusal::Graph(GraphRefusal::Limit(
-                                blob_limit_name,
-                            )));
+                            return Err(allowed.over_limit(oid, true, verified.payload_length()));
                         }
                         verified.payload_length()
                     }
                 }
-                Err(cause) => {
-                    return Err(object_refusal(oid, cause, blob_limit, blob_limit_name));
-                }
+                Err(cause) => return Err(allowed.refusal(oid, true, cause)),
             };
             payload_bytes = payload_bytes
                 .checked_add(length)
                 .filter(|total| *total <= query.limits.max_payload_bytes)
-                .ok_or(GraphAuditRefusal::Graph(GraphRefusal::Limit(
-                    "payload bytes",
-                )))?;
+                .ok_or_else(|| allowed.over_total())?;
         }
         let report = match graph {
             Some(graph) => {

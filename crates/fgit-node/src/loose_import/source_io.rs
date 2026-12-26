@@ -32,13 +32,14 @@ pub(super) fn reject_object_alternates_in(
 /// profile instead of a fixed resident-cache envelope (frankengit-855v).
 pub(super) fn import_pack_limits(max_object_bytes: u64, maximum_bytes: u64) -> PackLimits {
     let maximum = usize::try_from(maximum_bytes).unwrap_or(usize::MAX);
+    let object = usize::try_from(max_object_bytes).unwrap_or(usize::MAX);
     PackLimits {
         max_input_bytes: usize::try_from(pack_input_limit(maximum_bytes)).unwrap_or(usize::MAX),
-        max_object_bytes: usize::try_from(max_object_bytes).unwrap_or(usize::MAX),
+        max_object_bytes: object,
         max_total_expanded_bytes: maximum,
         max_cached_bytes: maximum,
         max_delta_work: usize::try_from(delta_work_limit(maximum_bytes)).unwrap_or(usize::MAX),
-        ..PackLimits::default()
+        ..PackLimits::default().raised_to_object(object)
     }
 }
 

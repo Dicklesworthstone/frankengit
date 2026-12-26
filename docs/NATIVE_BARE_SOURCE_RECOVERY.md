@@ -84,7 +84,7 @@ const result = await recoverGitBundleFile('./backup.bundle', './restored.git', {
 ```
 
 Input, expansion and streamed-blob allowances can be selected independently
-from 1 through 16,384 MiB. Defaults remain 16 MiB input, 128 MiB expanded payload,
+from 1 through 1,048,576 MiB. Defaults remain 16 MiB input, 128 MiB expanded payload,
 32 MiB per streamed blob and 60 seconds; the file API permits up to one hour.
 The blob allowance does not raise total expansion, object/reference counts,
 metadata or native work limits. Metadata objects and delta programs retain the
@@ -173,7 +173,7 @@ All three byte-limit flags require both `--native-fg` and `--native-file-backed`
 They can precede or follow the mode flag; all options are validated before
 opening command files. Values must be canonical positive decimal integers.
 Defaults remain 16 MiB input, 128 MiB expanded data and 32 MiB per streamed blob.
-Each selected ceiling can be at most 16,384 MiB. `--native-max-blob-mib` permits
+Each selected ceiling can be at most 1,048,576 MiB. `--native-max-blob-mib` permits
 larger blobs and blob delta bases/results without whole-body allocations.
 Metadata and delta programs retain their 32 MiB memory bound; input, expansion
 and reconstruction work remain separate allowances. No approval raises a ceiling.
@@ -188,7 +188,7 @@ entire approval group; the content checks are identical but do not authenticate
 an origin. Without `--native-fg`, legacy preparation remains the default.
 
 One deadline covers authentication, reads, native preparation and filesystem
-publication: 1..300 seconds for the owned-byte native path, or 1..3600 seconds
+publication: 1..300 seconds for the owned-byte native path, or 1..86400 seconds
 for file-backed recovery, with a 60-second default for both. Expired or cancelled
 work does not gain a fresh budget at a stage boundary. Native child cancellation
 terminates, escalates and waits for closure; filesystem work is cooperative.

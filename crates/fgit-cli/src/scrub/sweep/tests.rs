@@ -56,7 +56,11 @@ fn sweep_options_require_explicit_mode_and_fresh_start() {
         assert!(parse_extra(&["--all", "--max-sweep-bytes", bad]).is_err());
     }
     assert!(parse_extra(&["--all", "--max-pages", "1000001"]).is_err());
-    assert!(parse_extra(&["--all", "--max-sweep-bytes", "17179869185"]).is_err());
+    assert!(parse_extra(&["--all", "--max-sweep-bytes", "1099511627777"]).is_err());
+    assert!(parse_extra(&["--all", "--max-sweep-bytes", "1099511627776"]).is_ok());
+    // The help names the ceiling; what a sweep reads without the option stays.
+    assert_eq!(USAGE.matches(&format!("<1..{MAX_BYTES}>")).count(), 3);
+    assert_eq!(options(&[]).sweep.unwrap().payload_bytes, 16 * 1024 * MIB);
     let token = format!("alg:1:{}", "ab".repeat(32));
     let oid = "12".repeat(20);
     assert!(parse_extra(&["--all", "--expected-head", &token, "--resume-after", &oid]).is_err());
@@ -147,13 +151,15 @@ fn clean_terminal_sweep_emits_bounded_model_evidence_while_finding_sweep_withhol
     let (path, node) = empty_node();
     let options = options(&[]);
     let request = node.request_context();
-    let mut progress = Vec::new();
-    let mut summary = drive(&options, &mut progress, Instant::now(), |query| {
-        node.runtime()
-            .block_on(node.scrub_selected_objects_local_in(&request, query))
-            .map_err(|error| error.to_string())
-    })
-    .unwrap();
+    let sweep = || {
+        drive(&options, &mut Vec::new(), Instant::now(), |query| {
+            node.runtime()
+                .block_on(node.scrub_selected_objects_local_in(&request, query))
+                .map_err(|error| error.to_string())
+        })
+        .unwrap()
+    };
+    let mut summary = sweep();
     let clean_receipt = summary.receipt(&options).unwrap();
     assert!(clean_receipt.contains("\"claim_rank\":\"bounded_model\""));
     assert!(clean_receipt.contains("\"evidence_record_id\":\"frankengit/evidence-record/"));
@@ -161,6 +167,34 @@ fn clean_terminal_sweep_emits_bounded_model_evidence_while_finding_sweep_withhol
     summary.findings = 1;
     let finding_receipt = summary.receipt(&options).unwrap();
     assert!(finding_receipt.contains("\"claim_rank\":null,\"evidence_record_id\":null"));
+    assert!(finding_receipt.contains("\"complete\":true"));
+
+    // An object left out because of its size withholds the claim too, and the
+    // sweep does not call itself complete.
+    summary.findings = 0;
+    let large = [ObjectOverLimit {
+        oid: GitOid::from_hex(options.format, &"a".repeat(40)).unwrap(),
+        payload_bytes: 100 * MIB,
+        maximum: 32 * MIB,
+    }];
+    summary.unchecked.add(&large);
+    let partial = summary.receipt(&options).unwrap();
+    assert!(partial.contains("\"claim_rank\":null,\"evidence_record_id\":null"));
+    assert!(partial.contains("\"complete\":false,\"all_selected_object_bytes_verified\":false"));
+    assert!(partial.contains("\"objects_not_checked\":1,"));
+    assert!(
+        partial.contains("run again with --max-object-bytes 104857600 --max-bytes 104857600\""),
+        "{partial}"
+    );
+    for (findings, left_out, code) in [(0, &large[..], 5), (1, &large[..], 3), (0, &[], 0)] {
+        let mut summary = sweep();
+        summary.findings = findings;
+        summary.unchecked.add(left_out);
+        assert_eq!(
+            finish(&mut Vec::new(), &options, Ok(summary), None).unwrap(),
+            code
+        );
+    }
 
     node.shutdown().unwrap();
     fs::remove_dir_all(path).unwrap();

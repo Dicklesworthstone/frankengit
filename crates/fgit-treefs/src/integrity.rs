@@ -21,8 +21,8 @@ pub use stream::BlobGraphError;
 use fgit_crypto::git_object_id;
 pub use fgit_git_object::ObjectType as ObjectKind;
 use fgit_git_object::{
-    AcceptanceProfile, ObjectError, ParseLimits, TagTargetType, parse_annotated_tag, parse_commit,
-    parse_tree, validate_reference_target_kind,
+    AcceptanceProfile, MAX_GRAPH_EDGES, ObjectError, ParseLimits, TagTargetType,
+    parse_annotated_tag, parse_commit, parse_tree, validate_reference_target_kind,
 };
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256, RefName};
 
@@ -43,7 +43,7 @@ impl Default for GraphLimits {
         Self {
             max_objects: 100_000,
             max_references: 100_000,
-            max_edges: 1_000_000,
+            max_edges: MAX_GRAPH_EDGES,
             max_object_bytes: 32 * 1024 * 1024,
             max_payload_bytes: 512 * 1024 * 1024,
         }
@@ -80,6 +80,10 @@ pub enum GraphRefusal {
 impl fmt::Display for GraphRefusal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Limit("edges") => write!(
+                out,
+                "graph_limit_exceeded: edges: there are too many links between the objects (tree entries, parents and tag targets); fg follows at most {MAX_GRAPH_EDGES}"
+            ),
             Self::Limit(name) => write!(out, "graph_limit_exceeded: {name}"),
             Self::Allocation => out.write_str("graph_allocation_refused"),
             Self::Cancelled => out.write_str("graph_checkpoint_refused"),
@@ -129,10 +133,18 @@ struct Node {
     start: usize,
     end: usize,
 }
+/// Eight bytes, because a history has many more links than objects. `new`
+/// refuses a selection whose ordinals would not fit.
 #[derive(Debug)]
 struct Edge {
-    target: usize,
+    target: u32,
     expected: ObjectKind,
+}
+const _: () = assert!(size_of::<Edge>() == 8);
+impl Edge {
+    const fn target(&self) -> usize {
+        self.target as usize
+    }
 }
 
 /// Streaming audit with dense object ordinals and contiguous adjacency ranges.
@@ -180,7 +192,7 @@ impl ObjectGraphAudit {
         live: &mut impl FnMut() -> bool,
     ) -> Result<Self, GraphRefusal> {
         checkpoint(live)?;
-        if objects.len() > limits.max_objects {
+        if objects.len() > limits.max_objects || u32::try_from(objects.len()).is_err() {
             return Err(GraphRefusal::Limit("objects"));
         }
         let mut nodes = Vec::new();
@@ -380,7 +392,8 @@ impl ObjectGraphAudit {
         expected: ObjectKind,
     ) -> Result<(), GraphRefusal> {
         self.charge_edge()?;
-        let target = self.index(Some(source), target)?;
+        let target = u32::try_from(self.index(Some(source), target)?)
+            .map_err(|_| GraphRefusal::Limit("objects"))?;
         // Geometric growth bounded by max_edges, not one realloc per edge.
         if self.edges.len() == self.edges.capacity() {
             let capacity = self
@@ -426,7 +439,7 @@ impl ObjectGraphAudit {
         }
         for edge in &self.edges {
             checkpoint(live)?;
-            let node = &self.nodes[edge.target];
+            let node = &self.nodes[edge.target()];
             let actual = node.kind.ok_or(GraphRefusal::Incomplete)?;
             if actual != edge.expected {
                 return Err(GraphRefusal::TargetKind {
@@ -539,7 +552,7 @@ fn verify_acyclic(
                 stack.pop();
                 continue;
             }
-            let target = edges[*cursor].target;
+            let target = edges[*cursor].target();
             *cursor += 1;
             match colors[target] {
                 1 => return Err(GraphRefusal::Cycle(nodes[target].id)),

@@ -60,13 +60,14 @@ object data, 100,000 included objects, and 4,096 advertised records (including
 optional HEAD). The
 native header cap is 1 MiB and per-object cap is 32 MiB. Native pack limits also
 bound expansion ratios, inflater work, delta work, depth (64), fanout and cache.
-The graph bounds local edges plus external gitlinks at 1,000,000. Limits count
+The graph bounds local edges plus external gitlinks at 134,217,728; no option
+changes that. Each local edge takes 8 bytes of memory. Limits count
 payload/work, not total process RSS; the input, resolver input, cache and resolved
 object bodies can coexist. Smaller object/ref limits apply before their owning
 parser allocates corresponding tables.
 
 The default whole read/verification timeout is 300 seconds, selectable from 1
-through 3,600 seconds. The existing native termination-signal handler and a shared
+through 86,400 seconds. The existing native termination-signal handler and a shared
 monotonic deadline stop work cooperatively. Once a callback refuses, the verifier
 remains stopped even if a later callback would allow work. SIGINT/SIGTERM request
 stop on supported platforms. Cooperative checks cannot interrupt a blocking OS
@@ -102,20 +103,21 @@ limits above 128 MiB refuse during argument validation before opening a file.
 
 | Resource | Default | File-backed CLI ceiling |
 |---|---:|---:|
-| Whole input | 128 MiB | 16,384 MiB |
-| Total inflated entries and separately total resolved graph payload | 128 MiB each | 16,384 MiB each |
-| Blob, including delta base/result (`--max-blob-mib`) | 32 MiB | 16,384 MiB |
+| Whole input | 128 MiB | 1,048,576 MiB |
+| Total inflated entries and separately total resolved graph payload | 128 MiB each | 1,048,576 MiB each |
+| Blob, including delta base/result (`--max-blob-mib`) | 32 MiB | 1,048,576 MiB |
 | Metadata object, metadata delta base/result, delta program | 32 MiB | 32 MiB |
-| Included objects | 100,000 | 100,000 |
+| Included objects (`--max-objects`) | 100,000 | 1,000,000 |
 | Advertised records, including optional HEAD | 4,096 | 4,096 |
 | Header metadata | 1 MiB | 1 MiB |
-| Local graph edges plus external gitlinks | 1,000,000 | 1,000,000 |
+| Local graph edges plus external gitlinks | 134,217,728 | 134,217,728 |
 
 The larger byte ceilings are explicit resource allowances, not a promise that
-every bundle beneath them is accepted. Existing inflater work, expansion ratio,
-delta work, depth, fanout, index, metadata, and deadline limits still apply.
-Increasing `--max-expanded-mib` does not increase those limits. The independent
-`--max-blob-mib` option accepts canonical decimal integers from 1 through 16,384
+every bundle beneath them is accepted. The delta work follows
+`--max-expanded-mib` and `--max-objects`, as described for the
+[file-backed import](NATIVE_GIT_BUNDLE_FILE_IMPORT.md). Inflater work, expansion
+ratio, depth, fanout, index, metadata, and deadline limits do not. The independent
+`--max-blob-mib` option accepts canonical decimal integers from 1 through 1,048,576
 and requires both `--file-backed` and `--scratch-dir`. It permits larger blobs,
 including blob delta bases/results, without buffering their complete bodies.
 Metadata and delta programs keep their 32 MiB caps. Total expansion must cover

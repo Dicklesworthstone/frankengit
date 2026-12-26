@@ -229,10 +229,15 @@ larger than 32 MiB cannot be pushed until the operator raises
 `--receive-max-blob-mib <1..1024>` on the serving command (frankengit-8llu).
 The ceiling is exact for blobs, including blobs rebuilt from deltas and the
 existing blobs a thin pack builds on; commits, trees and tags keep the 32 MiB
-bound. A push over it is refused with the limit and the flag named. A pack
-that carries such blobs whole, not as deltas, can also need
-`--receive-max-input-mib` above its 64 MiB default. Each such blob is rebuilt
-in memory, and serving it back needs `--pack-max-blob-mib`.
+bound. The decompression steps allowed for one blob grow with the ceiling, so a
+file within it is accepted whatever it holds (frankengit-j0cs5). A push over it
+is refused with the limit and the flag named. A pack that carries such blobs
+whole, not as deltas, can also need
+`--receive-max-input-mib` above its 64 MiB default. `fg serve-http` reads such
+a push to its end, up to 1 GiB, so that Git shows the limit and the flag. Git
+shows only HTTP 413 when it announces the size in advance. It does so for a push
+within the client's `http.postBuffer`, 1 MiB by default. Each such blob is
+rebuilt in memory, and serving it back needs `--pack-max-blob-mib`.
 `fg serve-http` and `fg serve-ssh` now carry stock
 clone, fetch and push:
 - `fg serve-http` is loopback-only and uses an operator token or a scoped

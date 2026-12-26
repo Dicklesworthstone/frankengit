@@ -27,17 +27,18 @@ External delta bases must be in this exact verified prerequisite closure.
 
 Streaming retains bounded native metadata, a blob input chunk and compressor
 state plus bounded identity/edge metadata. Output and expanded-byte defaults
-are 128 MiB, with independent ceilings of 16384 MiB. Buffered object default
+are 128 MiB, with independent ceilings of 1048576 MiB. Buffered object default
 and ceiling are 32 MiB; the separate blob allowance defaults to 32 MiB and can
-be raised through 16384 MiB without increasing metadata or aggregate limits.
+be raised through 1048576 MiB without increasing metadata or aggregate limits.
 Object count defaults to 100000 (ceiling 1000000), ref-header count to 4096
-(ceiling 1000000), graph edges to 1000000 (ceiling 8000000). Without
+(ceiling 1000000), graph edges to 134217728, also the ceiling. Without
 --max-compression-work the work allowance follows --max-expanded-mib; an explicit
-N (1..10000000000000) is exact. A refusal names the option that was too small.
-Timeout is 1..3600 seconds, default 300, narrowed by an explicit global timeout.
+N (1..300000000000000) is exact. A refusal names the option that was too small.
+Timeout is 1..86400 seconds, default 300, narrowed by an explicit global timeout.
 Discovery and omitted-history validation
 are bounded too; a tiny incremental pack does not imply tiny source work.
-Visible source discovery also retains the native reader's 4000000-edge ceiling.
+Discovery keeps every link between the objects of the visible history in memory,
+about 60 bytes for each.
 
 The output uses the full streaming export's private-file lifecycle: complete
 native stream, node shutdown, file sync, create-only publication and parent sync.
@@ -172,6 +173,7 @@ mod tests {
             assert_eq!(selection.prerequisites[0].algorithm(), format);
             assert_eq!(options.query.timeout, Duration::from_secs(300));
             assert_eq!(options.query.limits.pack.max_entries, 100_000);
+            super::super::super::intake_limits::names_the_limits_in_force(USAGE);
             assert_eq!(options.query.limits.pack.max_object_bytes, 32 * 1024 * 1024);
             assert_eq!(
                 options.query.limits.max_streamed_blob_bytes,
@@ -182,13 +184,13 @@ mod tests {
                 format,
                 &[
                     "--max-output-mib",
-                    "16384",
+                    "1048576",
                     "--max-expanded-mib",
                     "4096",
                     "--max-object-mib",
                     "1",
                     "--max-blob-mib",
-                    "16384",
+                    "1048576",
                     "--max-compression-work",
                     "7",
                     "--timeout-secs",
@@ -198,7 +200,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 expanded.query.limits.envelope.max_bundle_bytes as u64,
-                16384 * 1024 * 1024
+                1048576 * 1024 * 1024
             );
             assert_eq!(
                 expanded.query.limits.pack.max_total_expanded_bytes as u64,
@@ -207,7 +209,7 @@ mod tests {
             assert_eq!(expanded.query.limits.pack.max_object_bytes, 1024 * 1024);
             assert_eq!(
                 expanded.query.limits.max_streamed_blob_bytes as u64,
-                16384 * 1024 * 1024
+                1048576 * 1024 * 1024
             );
             assert_eq!(expanded.query.limits.max_compression_work, 7);
             assert_eq!(expanded.query.timeout, Duration::from_secs(12));
@@ -225,9 +227,9 @@ mod tests {
             vec!["--prerequisite", "not-an-oid"],
             vec!["--allow-ref-updates"],
             vec!["--expect", "refs/heads/main=absent"],
-            vec!["--max-output-mib", "16385"],
+            vec!["--max-output-mib", "1048577"],
             vec!["--max-object-mib", "33"],
-            vec!["--max-blob-mib", "16385"],
+            vec!["--max-blob-mib", "1048577"],
             vec!["--max-blob-mib", "0"],
             vec!["--max-blob-mib", "1", "--max-blob-mib", "2"],
             vec!["--max-objects", "0"],

@@ -41,20 +41,20 @@ fn streaming_options_keep_byte_object_and_work_bounds_independent() {
     assert_eq!(defaults.query.limits.pack.max_entries, 100_000);
     assert_eq!(defaults.query.limits.pack.max_index_entries, 100_000);
     assert_eq!(defaults.query.limits.envelope.max_references, 4096);
-    assert_eq!(defaults.query.limits.max_graph_edges, 1_000_000);
+    assert_eq!(defaults.query.limits.max_graph_edges, MAX_GRAPH_EDGES);
     assert_eq!(
         defaults.query.limits.max_compression_work,
         defaults.query.limits.ample_compression_work()
     );
     let wide = parse(&arguments(&[
         "--max-output-mib",
-        "16384",
+        "1048576",
         "--max-expanded-mib",
         "4096",
         "--max-object-mib",
         "1",
         "--max-blob-mib",
-        "16384",
+        "1048576",
         "--max-objects",
         "3",
         "--max-refs",
@@ -64,16 +64,19 @@ fn streaming_options_keep_byte_object_and_work_bounds_independent() {
         "--max-compression-work",
         "7",
         "--timeout-secs",
-        "3600",
+        "86400",
         "--object-format",
         "sha256",
     ]))
     .unwrap();
     assert_eq!(
         wide.query.limits.envelope.max_bundle_bytes as u64,
-        16_384 * MIB
+        1_048_576 * MIB
     );
-    assert_eq!(wide.query.limits.pack.max_input_bytes as u64, 16_384 * MIB);
+    assert_eq!(
+        wide.query.limits.pack.max_input_bytes as u64,
+        1_048_576 * MIB
+    );
     assert_eq!(
         wide.query.limits.pack.max_total_expanded_bytes as u64,
         4096 * MIB
@@ -81,7 +84,7 @@ fn streaming_options_keep_byte_object_and_work_bounds_independent() {
     assert_eq!(wide.query.limits.pack.max_object_bytes as u64, MIB);
     assert_eq!(
         wide.query.limits.max_streamed_blob_bytes as u64,
-        16_384 * MIB
+        1_048_576 * MIB
     );
     assert_eq!(wide.query.limits.pack.max_entries, 3);
     assert_eq!(wide.query.limits.pack.max_index_entries, 3);
@@ -92,7 +95,7 @@ fn streaming_options_keep_byte_object_and_work_bounds_independent() {
     );
     assert_eq!(wide.query.limits.max_graph_edges, 1);
     assert_eq!(wide.query.limits.max_compression_work, 7);
-    assert_eq!(wide.query.timeout, Duration::from_secs(3600));
+    assert_eq!(wide.query.timeout, Duration::from_secs(86_400));
     assert_eq!(wide.format, GitHashAlgorithm::Sha256);
 }
 
@@ -118,15 +121,15 @@ fn verified_pack_reuse_is_explicit_valueless_and_cannot_be_repeated() {
 #[test]
 fn every_limit_has_a_permitted_boundary_and_refused_successor() {
     for (flag, ceiling) in [
-        ("--max-output-mib", 16_384_u64),
-        ("--max-expanded-mib", 16_384),
+        ("--max-output-mib", 1_048_576_u64),
+        ("--max-expanded-mib", 1_048_576),
         ("--max-object-mib", 32),
-        ("--max-blob-mib", 16_384),
+        ("--max-blob-mib", 1_048_576),
         ("--max-objects", 1_000_000),
         ("--max-refs", 1_000_000),
-        ("--max-edges", 8_000_000),
+        ("--max-edges", MAX_GRAPH_EDGES as u64),
         ("--max-compression-work", MAX_WORK),
-        ("--timeout-secs", 3600),
+        ("--timeout-secs", 86_400),
     ] {
         assert!(parse(&arguments(&[flag, "1"])).is_ok(), "{flag}");
         assert!(
@@ -264,7 +267,7 @@ fn the_work_allowance_follows_the_byte_limit_unless_it_is_given() {
         assert_eq!(work(&given), 7);
     }
     // Every derived allowance can also be given explicitly.
-    let largest = work(&["--max-expanded-mib", "16384", "--max-objects", "1000000"]);
+    let largest = work(&["--max-expanded-mib", "1048576", "--max-objects", "1000000"]);
     assert!(largest <= MAX_WORK);
     assert_eq!(
         work(&["--max-compression-work", &largest.to_string()]),

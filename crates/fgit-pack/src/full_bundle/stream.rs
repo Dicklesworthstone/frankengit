@@ -20,8 +20,8 @@ use fgit_deflate::{
     Resource,
 };
 use fgit_git_object::{
-    AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, TagTargetType, parse_annotated_tag,
-    parse_object_body, required_ref_target_kind,
+    AcceptanceProfile, MAX_GRAPH_EDGES, ObjectType, ParseLimits, ParsedObject, TagTargetType,
+    parse_annotated_tag, parse_object_body, required_ref_target_kind,
 };
 
 use super::{FullBundleError, FullBundleLimits, MAX_BUNDLE_PREREQUISITES, append_ref};
@@ -107,7 +107,7 @@ impl Default for StreamFullBundleLimits {
             pack: PackLimits::default(),
             envelope: FullBundleLimits::default(),
             max_streamed_blob_bytes: 32 * 1024 * 1024,
-            max_graph_edges: 1_000_000,
+            max_graph_edges: MAX_GRAPH_EDGES,
             max_compression_work: 0,
         };
         limits.max_compression_work = limits.ample_compression_work();
@@ -810,9 +810,17 @@ struct Node {
     kind: ObjectType,
     edges: Range<usize>,
 }
+/// Eight bytes, because a history has many more links than objects. `new`
+/// refuses a selection whose positions would not fit.
 struct Edge {
-    target: usize,
+    target: u32,
     required: ObjectType,
+}
+const _: () = assert!(size_of::<Edge>() == 8);
+impl Edge {
+    const fn target(&self) -> usize {
+        self.target as usize
+    }
 }
 struct Graph {
     nodes: Vec<Node>,
@@ -822,6 +830,9 @@ struct Graph {
 
 impl Graph {
     fn new(objects: usize, edges: usize) -> Result<Self, FullBundleError> {
+        if u32::try_from(objects).is_err() {
+            return Err(FullBundleError::Limit("objects"));
+        }
         let mut nodes = Vec::new();
         nodes
             .try_reserve_exact(objects)
@@ -872,6 +883,7 @@ impl Graph {
         self.edges
             .try_reserve(1)
             .map_err(|_| FullBundleError::Limit("graph metadata"))?;
+        let target = u32::try_from(target).map_err(|_| FullBundleError::Limit("objects"))?;
         self.edges.push(Edge { target, required });
         Ok(())
     }
@@ -1018,7 +1030,7 @@ impl Graph {
         seen.resize(ids.len(), false);
         for edge in &self.edges {
             checkpoint(control)?;
-            if self.nodes[edge.target].kind != edge.required {
+            if self.nodes[edge.target()].kind != edge.required {
                 return Err(FullBundleError::Invalid("graph edge target kind"));
             }
         }
@@ -1052,9 +1064,9 @@ impl Graph {
             checkpoint(control)?;
             for edge in &self.edges[self.nodes[index].edges.clone()] {
                 checkpoint(control)?;
-                if !seen[edge.target] {
-                    seen[edge.target] = true;
-                    pending.push(edge.target);
+                if !seen[edge.target()] {
+                    seen[edge.target()] = true;
+                    pending.push(edge.target());
                 }
             }
         }

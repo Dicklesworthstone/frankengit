@@ -238,7 +238,7 @@ adjusted explicitly via CLI flags:
 | `max_git_bundle_bytes` | `2 GiB` | `--max-git-bundle-bytes` | `bound_exceeded:max_git_bundle_bytes` |
 | `max_git_content_bytes` | `16 GiB` | `--max-git-content-bytes` | `bound_exceeded:max_git_content_bytes` |
 | `max_git_objects` | `1,000,000` | `--max-git-objects` | `bound_exceeded:max_git_objects` |
-| `max_git_links` | `16,000,000` | `--max-git-links` | `bound_exceeded:max_git_links` |
+| `max_git_links` | `134,217,728` | `--max-git-links` | `bound_exceeded:max_git_links` |
 | `max_git_refs` | `65,536` | `--max-git-refs` | `bound_exceeded:max_git_refs` |
 | `max_releases` | `65,536` | `--max-releases` | `bound_exceeded:max_releases` |
 | `max_attachments` | `262,144` | `--max-attachments` | `bound_exceeded:max_attachments` |
@@ -254,8 +254,8 @@ The bounds of the Git part:
   a stock Git clone.
 - `max_git_links` counts folder entries, parents, the trees of commits and the
   targets of tags. A history has far more of them than objects, 23 to 67 for
-  each object in two repositories that were counted. Each takes about 16 bytes
-  of memory during the export.
+  each object in two repositories that were counted. Each takes 8 bytes of
+  memory during the export.
 - `max_git_refs` counts `HEAD` as one ref.
 
 A single folder, commit or tag may have at most 32 MiB. No option changes that.

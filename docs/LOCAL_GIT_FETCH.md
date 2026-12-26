@@ -164,7 +164,7 @@ transport. Its authority is the destination's existing native admission.
 ## Bounds, receipts and uncertain responses
 
 The default native-body ceiling remains 512 MiB.
-`--max-expanded-mib 1..16384` selects the existing bounded import profile.
+`--max-expanded-mib 1..1048576` selects the existing bounded import profile.
 Packed-input, per-object, graph and ref limits remain independent. A single
 ancestry work allowance covers every mapping, so adding a mapping cannot
 renew the proof budget. Branch and tracking mappings with identical new and

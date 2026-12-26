@@ -144,7 +144,7 @@ impl OwnedExport {
             ));
         }
         if maximum == 0
-            || maximum > 16 * 1024 * 1024 * 1024
+            || maximum > fgit_node::MAX_IMPORT_EXPANDED_BYTES
             || destination.as_os_str().as_encoded_bytes().len() > 4096
             || !matches!(
                 destination.components().next_back(),

@@ -209,9 +209,10 @@ impl fmt::Display for StoreRefusal {
                 formatter.write_str("object namespace does not match the local fabric scope")
             }
             Self::ObjectAbsent => formatter.write_str("object is absent from the local fabric"),
-            Self::StoredObjectTooLarge { .. } => {
-                formatter.write_str("stored object exceeds the configured local bound")
-            }
+            Self::StoredObjectTooLarge { offered, maximum } => write!(
+                formatter,
+                "stored object of {offered} bytes exceeds the configured local bound of {maximum} bytes"
+            ),
             Self::MalformedStoredObject => {
                 formatter.write_str("stored local object body is malformed")
             }
@@ -250,9 +251,10 @@ impl fmt::Display for StoreRefusal {
             ),
             Self::InvalidStreamingBudget => formatter
                 .write_str("verified stream budget must have positive byte and chunk bounds"),
-            Self::StreamingBudgetExceeded { .. } => {
-                formatter.write_str("verified stream exceeds its caller-owned byte budget")
-            }
+            Self::StreamingBudgetExceeded { offered, maximum } => write!(
+                formatter,
+                "verified stream of {offered} bytes exceeds its caller-owned byte budget of {maximum} bytes"
+            ),
             Self::RuntimeCheckpointRejected => {
                 formatter.write_str("runtime checkpoint rejected the object-fabric operation")
             }

@@ -90,7 +90,7 @@ fn lfs_scrub_refuses_unbounded_duplicate_and_malformed_inputs() {
         ("--max-object-bytes", MAX_BYTES),
         ("--max-lfs-object-bytes", MAX_OBJECT_BYTES),
         ("--max-lfs-bytes", MAX_BYTES),
-        ("--timeout-secs", 3600),
+        ("--timeout-secs", 86_400),
     ] {
         for value in [
             "0".to_owned(),

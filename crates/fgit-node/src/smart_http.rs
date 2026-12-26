@@ -1322,9 +1322,29 @@ impl OneNode {
             .map_err(NodeReceiveTransportRefusal::CellState)?;
 
         let receive_limits = self.git_daemon_receive_limits.clone();
+        let input_limit = usize::try_from(http_limits.max_body_bytes)
+            .unwrap_or(usize::MAX)
+            .min(receive_limits.pack.max_input_bytes);
         let context = self.smart_http_receive_context(receive_limits.wire.clone())?;
-        let mut rpc = ReceiveRpc::new(request, request.requested_version, context, http_limits)?
-            .with_pack_retention(self.received_pack_cache().capture_limit());
+        let mut followed = None;
+        let body = match body {
+            ingress::BodyInput::Slice(bytes) => ingress::BodyInput::Slice(bytes),
+            ingress::BodyInput::Reader(reader) => ingress::BodyInput::Reader(
+                followed.insert(ingress::Followed::new(reader, request.body)),
+            ),
+        };
+        let mut rpc =
+            match ReceiveRpc::new(request, request.requested_version, context, http_limits) {
+                Ok(rpc) => rpc.with_pack_retention(self.received_pack_cache().capture_limit()),
+                Err(error) => {
+                    return Err(ingress::refused(
+                        error.into(),
+                        followed.as_mut(),
+                        input_limit,
+                        cancellation,
+                    ));
+                }
+            };
         let decoded_body_bytes = match body.consume(cancellation, |bytes, live| {
             rpc.push_with_intake(bytes, live, || -> Result<(), NodeSmartHttpRefusal> {
                 if let Some(quota) = deferred_quota {
@@ -1338,6 +1358,7 @@ impl OneNode {
         }) {
             Ok(bytes) => bytes,
             Err(error) => {
+                let error = ingress::refused(error, followed.as_mut(), input_limit, cancellation);
                 command_limit::report_http(request, &error, &receive_limits.wire, writer)?;
                 return Err(error);
             }

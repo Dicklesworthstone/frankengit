@@ -231,8 +231,7 @@ where
     let mut framing = framing_hasher();
     // Header parsing never allocates payload. A kind-specific check below
     // applies the original metadata/program bound before any sink effect.
-    let mut header_limits = limits.clone();
-    header_limits.max_object_bytes = limits.max_object_bytes.max(max_blob_bytes);
+    let blob_limits = limits.clone().raised_to_object(max_blob_bytes);
     for _ in 0..header.object_count {
         checkpoint(deadline)?;
         let offset = input.position();
@@ -253,16 +252,16 @@ where
                 deadline,
             )?;
             size += 1;
-            match decode_entry_header(&encoded[..size], &header_limits, deadline) {
+            match decode_entry_header(&encoded[..size], &blob_limits, deadline) {
                 Ok((parsed, _)) => break parsed,
                 Err(PackError::Truncated { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
         };
-        let entry_limit = if entry_header.kind == EntryKind::Blob {
-            max_blob_bytes
+        let (entry_limit, entry_limits) = if entry_header.kind == EntryKind::Blob {
+            (max_blob_bytes, &blob_limits)
         } else {
-            limits.max_object_bytes
+            (limits.max_object_bytes, limits)
         };
         if entry_header.declared_size > entry_limit {
             return Err(PackError::ObjectSizeLimit {
@@ -329,7 +328,7 @@ where
         inflate_entry_chunks(
             &mut input,
             entry_header.declared_size,
-            limits,
+            entry_limits,
             deadline,
             &mut sink,
         )?;

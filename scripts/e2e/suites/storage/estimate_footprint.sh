@@ -7,7 +7,7 @@
 #      `fg index build genesis` on every admitted ladder repository (11 repos),
 #      asserting predicted `objects` within 0.5% and predicted totals (both
 #      with and without index) within 5.0% of measured storage bytes.
-#   2. Runs `fg estimate <mirror> --json` AND real `fg import --max-expanded-mib 16384`
+#   2. Runs `fg estimate <mirror> --json` AND real `fg import --max-expanded-mib 1048576`
 #      on every ladder repository above import bounds (`asupersync`), asserting
 #      exit 0 with a full prediction and exact refusal-cause parity with `fg import`.
 #   3. Verifies read-only invariance: runs `fg estimate --json` with both the
@@ -293,7 +293,7 @@ for row in ladder:
                 str(mirror),
                 *NATIVE_TIMEOUT,
                 "--max-expanded-mib",
-                "16384",
+                "1048576",
                 "--json",
             ]
         )
@@ -409,7 +409,7 @@ for row in ladder:
             }
         )
     else:
-        # Above-bound ladder repository: run real fg import --max-expanded-mib 16384
+        # Above-bound ladder repository: run real fg import --max-expanded-mib 1048576
         # and verify fg import refuses with a cause code reported by fg estimate.
         storage_root = WORK / f"storage-overbound-{repo}"
         storage_root.mkdir(parents=True, mode=0o700)
@@ -429,7 +429,7 @@ for row in ladder:
                 str(mirror),
                 *NATIVE_TIMEOUT,
                 "--max-expanded-mib",
-                "16384",
+                "1048576",
                 "--json",
             ]
         )

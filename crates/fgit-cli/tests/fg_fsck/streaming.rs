@@ -172,10 +172,17 @@ fn both_receipt_modes_stream_blobs_without_widening_metadata_or_total_limits() {
                 .unwrap();
             drop(implicit.drain(index..index + 2));
             let error = refused(fixture.audit(format, &implicit));
-            // Without an explicit blob allowance the stored-file policy can
-            // refuse before the header is opened. Keep that existing boundary.
-            assert!(error.contains("object_read_failed"), "{error}");
+            // The refusal names the file and the option that it needs, and not
+            // a failed read, which looks like damage (frankengit-tz9jl).
+            assert!(
+                error.contains("audit_limit_exceeded: max-blob-bytes"),
+                "{error}"
+            );
             assert!(error.contains(&fixture.blob.to_string()), "{error}");
+            assert!(
+                error.contains(&format!("run again with --max-blob-bytes {BLOB_BYTES}\"")),
+                "{error}"
+            );
 
             for (flag, value) in [
                 ("--max-blob-bytes", BLOB_BYTES - 1),

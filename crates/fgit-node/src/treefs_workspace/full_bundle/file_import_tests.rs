@@ -278,6 +278,41 @@ fn native_file_import_replays_identically_across_buffered_profiles_and_reopen() 
     }
 }
 
+/// Every allowance is accepted up to the one ceiling of all imports, and refused
+/// above it before anything is read.
+#[test]
+fn each_byte_allowance_is_bounded_by_the_ceiling_of_all_imports() {
+    let root = Scratch::new();
+    let (source, _, _, _) = fixture(&root, GitHashAlgorithm::Sha1);
+    let path = root.0.join("ceiling.bundle");
+    write_export(&source, &path);
+    let ceiling = usize::try_from(crate::MAX_IMPORT_EXPANDED_BYTES).unwrap();
+    assert_eq!(ceiling, 1024 * 1024 * 1024 * 1024);
+    let raise: [fn(&mut StreamBundleImportQuery, usize); 4] = [
+        |query, bytes| query.limits.envelope.max_bundle_bytes = bytes,
+        |query, bytes| query.limits.pack.max_input_bytes = bytes,
+        |query, bytes| query.limits.pack.max_total_expanded_bytes = bytes,
+        |query, bytes| query.limits.max_streamed_blob_bytes = bytes,
+    ];
+    let target = Scratch::new();
+    let node = empty_node(&target, GitHashAlgorithm::Sha1);
+    for set in raise {
+        let mut query = StreamBundleImportQuery::default();
+        set(&mut query, ceiling + 1);
+        assert!(matches!(
+            file_import(&node, &path, "above-the-ceiling", query),
+            Err(StreamBundleImportRefusal::InvalidQuery(reason)) if reason.contains("1 TiB")
+        ));
+    }
+    let mut query = StreamBundleImportQuery::default();
+    for set in raise {
+        set(&mut query, ceiling);
+    }
+    committed(file_import(&node, &path, "at-the-ceiling", query));
+    node.shutdown().unwrap();
+    source.shutdown().unwrap();
+}
+
 #[test]
 fn existing_ref_refusal_abandons_private_file_candidates_and_allowed_twin_commits() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

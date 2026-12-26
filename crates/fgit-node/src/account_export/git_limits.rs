@@ -19,7 +19,8 @@ use crate::{
 };
 
 /// Export and import of one bundle accept no longer time than this.
-pub(super) const LONGEST_STREAM: Duration = Duration::from_secs(3600);
+pub(super) const LONGEST_STREAM: Duration =
+    crate::source_retrieval::integrity::MAX_HISTORY_COMMAND_TIME;
 /// Object ID, separators and the longest ref name.
 const LONGEST_HEADER_RECORD: usize = MAX_REF_NAME_LEN + 66;
 
@@ -211,7 +212,7 @@ mod tests {
             .max_header_bytes;
         assert!(header >= 100_000 * (64 + 1 + MAX_REF_NAME_LEN + 1));
         assert_eq!(
-            super::query(&many, Duration::from_secs(7200)).timeout,
+            super::query(&many, LONGEST_STREAM + Duration::from_secs(1)).timeout,
             LONGEST_STREAM
         );
     }

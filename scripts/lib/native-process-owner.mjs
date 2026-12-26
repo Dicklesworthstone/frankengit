@@ -25,7 +25,7 @@ export async function runNativeProcess(executable, args, {
 } = {}) {
   if (typeof executable !== 'string' || !isAbsolute(executable) || executable.includes('\0')
     || !Array.isArray(args) || args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
-    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3600000
+    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000
     || [stdoutLimit, stderrLimit].some(limit => !Number.isSafeInteger(limit) || limit < 0)
     || (signal !== undefined && !(signal instanceof AbortSignal))
     || (stdin !== undefined && typeof stdin !== 'string' && !(stdin instanceof Uint8Array))) throw error('invalid_options');

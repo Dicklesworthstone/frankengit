@@ -125,26 +125,55 @@ external delta bases.
 
 | Option | Default | Accepted range and scope |
 | --- | --- | --- |
-| `--max-input-mib` | 128 | 1..16384 MiB for the whole bundle and pack input |
-| `--max-expanded-mib` | 128 | 1..16384 MiB for aggregate expanded object bodies |
-| `--max-blob-mib` | 32 | 1..16384 MiB for each streamed blob, including blob delta bases/results |
+| `--max-input-mib` | 128 | 1..1048576 MiB for the whole bundle and pack input |
+| `--max-expanded-mib` | 128 | 1..1048576 MiB for aggregate expanded object bodies |
+| `--max-blob-mib` | 32 | 1..1048576 MiB for each streamed blob, including blob delta bases/results |
 | `--max-object-mib` | 32 | 1..32 MiB for buffered metadata and delta programs |
 | `--max-objects` | 100000 | 1..1000000 included objects and bounded inventory entries |
 | `--max-refs` | 4096 | 1..4096 header records, including optional HEAD |
-| `--max-edges` | 1000000 | 1..8000000 typed graph edges |
-| `--timeout-secs` | 300 | 1..3600 seconds of native processing; an explicit global timeout can narrow it |
+| `--max-edges` | 134217728 | 1..134217728 links between objects: tree entries, parents, trees of commits, tag targets |
+| `--timeout-secs` | 300 | 1..86400 seconds of native processing; an explicit global timeout can narrow it |
 
 Exact stdin credentials are collected before installing cooperative cancellation
 handlers and starting the native-processing timeout. The preliminary stdin read
 retains ordinary process signal behavior. The timeout then covers source opening,
 node opening, verification, staging and admission.
 
+The work for deltas has no option of its own. It follows `--max-expanded-mib` and
+`--max-objects`: four bytes of copying for each byte of content that the limit
+allows, plus one step for each object and pass. Six real histories with 4 to 187
+GiB of content needed between 0.8 and 2 bytes for each byte. Before
+frankengit-48u0z the limit was 256 MiB whatever the content, and ordinary
+histories from about 130 MiB of content upwards were refused. It is never less
+than those 256 MiB, because an incremental bundle can build on large files that
+the repository has already and that `--max-expanded-mib` does not count.
+
+A history has many more links than objects: 13 to 77 for each object in seven
+repositories that were counted. The whole import accepts the same 134,217,728 as
+the option, and each takes 8 bytes of memory while the graph is checked. An
+incremental import also reads the links of the borrowed history and keeps about
+40 bytes for each.
+
+An import takes about a minute for each GiB of content on a local disk, so a
+large history needs a larger `--timeout-secs` too.
+
 Raising the blob limit does not raise metadata, aggregate bytes, graph work or
-delta resolution work. Existing finite native decoder and resolution budgets
-remain in force. These are independent resource ceilings, not a promise about
-total process RSS or every possible delta layout. Allow disk space for verified
-scratch plus private staged objects during preparation. A blob over 256 KiB is
-authenticated through bounded chunks and synced alone. Smaller blobs, commits,
+delta resolution work. Only the decompression steps for one blob grow with it:
+they stay at 16 for each byte that the limit allows, so a blob within the limit is
+read whatever it holds. The steps for a whole bundle are bounded by its length, at
+about three for each bit. These are independent resource ceilings, not a promise
+about total process RSS or every possible delta layout.
+
+A refusal by one of these limits names its option. For a blob it also gives the
+value that is enough:
+
+```text
+bundle_pack: a file of 94371840 bytes is larger than the 32 MiB that --max-blob-mib allows; it needs --max-blob-mib 90
+```
+
+Allow disk space for verified scratch plus private staged objects during
+preparation. A blob over 256 KiB is authenticated through bounded chunks and
+synced alone. Smaller blobs, commits,
 trees and tags are read whole and synced together in groups of at most 1,024
 objects and 4 MiB; a single larger metadata body forms its own group. A group of
 64 objects or more is one segment file, as for a push. Each group is read back

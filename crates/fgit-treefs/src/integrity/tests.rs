@@ -467,6 +467,42 @@ fn exact_object_edge_reference_and_byte_limits_have_n_plus_one_refusal_twins() {
 }
 
 #[test]
+fn the_default_follows_as_many_links_as_every_command_and_says_so_when_they_are_too_many() {
+    assert_eq!(
+        GraphLimits::default().max_edges,
+        fgit_git_object::MAX_GRAPH_EDGES
+    );
+    assert_eq!(GraphLimits::default().max_edges, 134_217_728);
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut objects = Objects::new();
+        let blob = put(&mut objects, format, ObjectKind::Blob, vec![1; 8]);
+        // One file under three names is three links and one object.
+        let tree = put(
+            &mut objects,
+            format,
+            ObjectKind::Tree,
+            tree_body(&[
+                (b"100644", b"a", blob),
+                (b"100644", b"b", blob),
+                (b"100644", b"c", blob),
+            ]),
+        );
+        let references = refs(b"refs/tags/tree", tree);
+        let limits = |max_edges| GraphLimits {
+            max_edges,
+            ..GraphLimits::default()
+        };
+        let report = audit(&objects, format, &references, limits(3)).unwrap();
+        assert_eq!((report.objects, report.local_edges), (2, 3));
+        let refusal = audit(&objects, format, &references, limits(2)).unwrap_err();
+        assert!(matches!(refusal, GraphRefusal::Limit("edges")));
+        let text = refusal.to_string();
+        assert!(text.starts_with("graph_limit_exceeded: edges: there are too many links"));
+        assert!(text.ends_with("fg follows at most 134217728"), "{text}");
+    }
+}
+
+#[test]
 fn cancellation_at_every_checkpoint_prevents_completion() {
     let format = GitHashAlgorithm::Sha256;
     let mut objects = Objects::new();
@@ -546,7 +582,7 @@ fn iterative_cycle_walk_handles_deep_graphs_cycles_and_disconnected_components()
     );
     nodes.last_mut().unwrap().end -= 1;
     edges.pop();
-    let index = nodes.len();
+    let index = u32::try_from(nodes.len()).unwrap();
     nodes.push(Node {
         id,
         kind: Some(ObjectKind::Tree),

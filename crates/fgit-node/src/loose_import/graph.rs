@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fgit_git_object::{
-    AcceptanceProfile, Commit, LooseObject, ObjectError, ObjectType, ParseLimits, ParsedObject,
-    TagTargetType, parse_annotated_tag, parse_object_body,
+    AcceptanceProfile, Commit, LooseObject, MAX_GRAPH_EDGES, ObjectError, ObjectType, ParseLimits,
+    ParsedObject, TagTargetType, parse_annotated_tag, parse_object_body,
 };
 use fgit_pack::Deadline;
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256, RefusalCode};
@@ -30,11 +30,11 @@ pub(super) enum SourceObject {
 /// large loose source must not inherit a limit intended for hydrated packs.
 /// The import request reserves this SAME ceiling before any source I/O.
 pub(super) const MAX_REACHABLE_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
-/// Explicit disk-backed import ceiling, not a default memory allocation.
-pub(super) const MAX_EXPLICIT_OBJECT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-
-/// Independent total edge work; repeated references and gitlinks count too.
-const MAX_IMPORT_GRAPH_EDGES: usize = 4_000_000;
+/// The most expanded bytes that any import can be allowed to read: 1 TiB, as
+/// for a backup, so that an archive or bundle of this size can come back. It
+/// bounds an explicit option of a disk-backed import and is neither a default
+/// nor a memory allocation.
+pub(super) const MAX_EXPLICIT_OBJECT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -46,7 +46,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             objects: MAX_IMPORT_OBJECTS,
-            edges: MAX_IMPORT_GRAPH_EDGES,
+            edges: MAX_GRAPH_EDGES,
             bytes: MAX_REACHABLE_OBJECT_BYTES,
         }
     }

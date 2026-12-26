@@ -5,8 +5,8 @@ mod receipt;
 
 use fgit_authority::IdempotencyKey;
 use fgit_node::{
-    BundleRefMapping, GitDaemonSessionTimeout, LocalGitFetchUpdatePolicy, NodeConfig, OneNode,
-    RepositoryResolutionInput,
+    BundleRefMapping, GitDaemonSessionTimeout, LocalGitFetchUpdatePolicy,
+    MAX_IMPORT_EXPANDED_BYTES, NodeConfig, OneNode, RepositoryResolutionInput,
 };
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use std::io::{self, Write};
@@ -14,10 +14,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// The largest `--max-expanded-mib` profile.
-const MAX_EXPANDED_MIB: u64 = 16_384;
+const MAX_EXPANDED_MIB: u64 = MAX_IMPORT_EXPANDED_BYTES / (1024 * 1024);
 
 const USAGE: &str = "usage: fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory>\n\
-  [--expected-incarnation <id>] [--timeout-secs <positive-integer>] [--max-expanded-mib <1..16384>] [--json]\n\
+  [--expected-incarnation <id>] [--timeout-secs <positive-integer>] [--max-expanded-mib <1..1048576>] [--json]\n\
   [--map <source-ref> <destination-ref> <absent|exact-old-oid>] ...\n\
   [--map-hex <source-ref-hex> <destination-ref-hex> <absent|exact-old-oid>] ...\n\
   [--force] [--prune] (mapped fetch only)\n\
@@ -152,13 +152,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--max-expanded-mib" if options.maximum_bytes.is_none() => {
                 if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("--max-expanded-mib requires an integer in 1..=16384".into());
+                    return Err("--max-expanded-mib requires an integer in 1..=1048576".into());
                 }
                 let mib = value
                     .parse::<u64>()
                     .ok()
                     .filter(|mib| (1..=MAX_EXPANDED_MIB).contains(mib))
-                    .ok_or("--max-expanded-mib requires an integer in 1..=16384")?;
+                    .ok_or("--max-expanded-mib requires an integer in 1..=1048576")?;
                 options.maximum_bytes = Some(mib * 1024 * 1024);
             }
             _ => {

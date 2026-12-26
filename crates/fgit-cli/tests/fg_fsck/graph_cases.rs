@@ -53,7 +53,7 @@ fn edge_budget_exhaustion_has_no_partial_or_objects_only_success() {
     let absent = scratch.0.join("never-opened");
     for extra in [
         vec!["--max-edges", "0"],
-        vec!["--max-edges", "8000001"],
+        vec!["--max-edges", "134217729"],
         vec!["--objects-only", "--objects-only"],
         vec!["--objects-only", "--max-edges", "1"],
     ] {

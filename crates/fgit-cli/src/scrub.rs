@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fgit_node::source_retrieval::integrity::scrub::{
-    ScrubCursor, ScrubFindingCause, ScrubQuery, ScrubStop, SelectedObjectScrub,
+    ScrubCursor, ScrubFindingCause, ScrubQuery, ScrubRefusal, ScrubStop, SelectedObjectScrub,
+};
+use fgit_node::source_retrieval::integrity::{
+    MAX_AUDIT_BYTES, MAX_HISTORY_COMMAND_TIME, ObjectOverLimit, SizeOption, sufficient_options,
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{GitHashAlgorithm, GitOid, HeadGeneration, RepositoryId, TenantId};
@@ -21,13 +24,14 @@ use super::fsck::{AuditEvidenceInput, audit_evidence_receipt, head_token, parse_
 use super::publication_support::quote;
 
 const MIB: u64 = 1024 * 1024;
+const MAX_BYTES: u64 = MAX_AUDIT_BYTES;
 const USAGE: &str = "usage: fg scrub <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--expected-generation <non-zero>]
   [--expected-head <snapshot-token>] [--resume-after <native-oid>]
   [--max-selected-objects <1..1000000>] [--max-page-objects <1..100000>]
-  [--max-findings <1..1000>] [--max-bytes <1..17179869184>]
-  [--max-object-bytes <1..17179869184>] [--timeout-secs <1..3600>]
-  [--all [--max-pages <1..1000000>] [--max-sweep-bytes <1..17179869184>]]
+  [--max-findings <1..1000>] [--max-bytes <1..1099511627776>]
+  [--max-object-bytes <1..1099511627776>] [--timeout-secs <1..86400>]
+  [--all [--max-pages <1..1000000>] [--max-sweep-bytes <1..1099511627776>]]
 
 --all walks all pages with one request budget and one exact authority head.
 It streams provisional page records, then a complete sweep receipt only after
@@ -41,7 +45,10 @@ Inventory missing, damaged or otherwise unverifiable native objects in one
 bounded page of the authenticated selected closure, including hidden/history
 objects. Individual object-read failures are findings, not early termination.
 Authority failure, cancellation, timeout or failed shutdown emits no page receipt.
-A finding is NOT necessarily corruption: it may be a permission or size refusal.
+A finding is NOT necessarily corruption: it may be a permission refusal.
+An object above --max-object-bytes is not a finding. It is listed under
+not_checked with its size, and not_checked_detail names the options that would
+include it. Findings and not_checked entries share --max-findings.
 
 Resume using BOTH next_cursor.snapshot_token as --expected-head and
 next_cursor.after as --resume-after. Head movement refuses; restart from the
@@ -62,7 +69,8 @@ but that object's payload is not read until it fits. The per-object ceiling stil
 applies. Cancellation is checked between chunks; a blocking OS read cannot be
 interrupted until it returns.
 Exit 0: all selected object bytes verified in a complete page or --all sweep;
-3: this page has findings; 4: a clean page without a whole-selection certificate;
+3: this page has findings; 5: no findings, but objects above the size limit were
+not checked; 4: a clean page without a whole-selection certificate;
 2: invalid input, systemic failure, incomplete shutdown, or output failure.
 
 Use fg scrub lfs --help for a bounded, multi-finding audit of referenced LFS
@@ -141,12 +149,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 query.max_page_objects = positive(value, 100_000, flag)? as usize;
             }
             "--max-findings" => query.max_findings = positive(value, 1_000, flag)? as usize,
-            "--max-bytes" => query.max_payload_bytes = positive(value, 16 * 1024 * MIB, flag)?,
-            "--max-object-bytes" => object_bytes = positive(value, 16 * 1024 * MIB, flag)?,
-            "--timeout-secs" => query.timeout = Duration::from_secs(positive(value, 3600, flag)?),
+            "--max-bytes" => query.max_payload_bytes = positive(value, MAX_BYTES, flag)?,
+            "--max-object-bytes" => object_bytes = positive(value, MAX_BYTES, flag)?,
+            "--timeout-secs" => {
+                query.timeout =
+                    Duration::from_secs(positive(value, MAX_HISTORY_COMMAND_TIME.as_secs(), flag)?)
+            }
             "--max-pages" => sweep_limits.pages = positive(value, 1_000_000, flag)? as usize,
             "--max-sweep-bytes" => {
-                sweep_limits.payload_bytes = positive(value, 16 * 1024 * MIB, flag)?;
+                sweep_limits.payload_bytes = positive(value, MAX_BYTES, flag)?;
             }
             _ => return Err(format!("unsupported scrub option: {flag}")),
         }
@@ -228,6 +239,123 @@ fn diagnostic(cause: &ScrubFindingCause) -> Diagnostic {
     }
     out
 }
+
+/// The objects that a page or a sweep left unchecked because of their size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Unchecked {
+    count: usize,
+    bytes: u64,
+    largest: u64,
+    first: Option<ObjectOverLimit>,
+}
+impl Unchecked {
+    fn of(objects: &[ObjectOverLimit]) -> Self {
+        let mut all = Self::default();
+        all.add(objects);
+        all
+    }
+    fn add(&mut self, objects: &[ObjectOverLimit]) {
+        for object in objects {
+            self.count += 1;
+            self.bytes = self.bytes.saturating_add(object.payload_bytes);
+            self.largest = self.largest.max(object.payload_bytes);
+            self.first.get_or_insert(*object);
+        }
+    }
+    /// None when everything was checked.
+    fn text(&self, options: &[SizeOption]) -> Option<String> {
+        let first = self.first?;
+        let head = if self.count == 1 {
+            "1 object is above the size limit and was not checked".to_owned()
+        } else {
+            format!(
+                "{} objects are above the size limit and were not checked; the first",
+                self.count
+            )
+        };
+        Some(format!("{head}: {first}; {}", sufficient_options(options)))
+    }
+}
+
+impl Options {
+    const fn object_option(&self, needed: u64) -> SizeOption {
+        SizeOption {
+            flag: "--max-object-bytes",
+            set: self.object_bytes,
+            most: MAX_BYTES,
+            needed,
+        }
+    }
+    const fn page_option(&self, needed: u64) -> SizeOption {
+        SizeOption {
+            flag: "--max-bytes",
+            set: self.query.max_payload_bytes,
+            most: MAX_BYTES,
+            needed,
+        }
+    }
+    /// What this page would need to include the objects it left unchecked. More
+    /// than the largest page is never needed: the rest follows on a next page.
+    fn page_text(&self, page: &SelectedObjectScrub) -> Option<String> {
+        let unchecked = Unchecked::of(page.not_checked());
+        let page_bytes = page
+            .payload_bytes()
+            .saturating_add(unchecked.bytes)
+            .min(MAX_BYTES)
+            .max(unchecked.largest);
+        unchecked.text(&[
+            self.object_option(unchecked.largest),
+            self.page_option(page_bytes),
+        ])
+    }
+    /// The refusal in words. An object that does not fit an empty page needs a
+    /// larger page, or more of a sweep's allowance when that was the tighter one.
+    fn refusal(&self, error: &ScrubRefusal) -> String {
+        let ScrubRefusal::ObjectExceedsPage {
+            payload_bytes,
+            maximum,
+            ..
+        } = error
+        else {
+            return error.to_string();
+        };
+        let mut needed = vec![self.page_option(*payload_bytes)];
+        if let Some(sweep) = self.sweep
+            && *maximum < self.query.max_payload_bytes
+        {
+            let before = sweep.payload_bytes.saturating_sub(*maximum);
+            needed.push(sweep.option(before.saturating_add(*payload_bytes)));
+        }
+        format!("{error}; {}", sufficient_options(&needed))
+    }
+    fn node_config(&self) -> NodeConfig {
+        NodeConfig::new(self.storage.clone(), self.tenant, self.repository)
+            .with_object_format(self.format)
+            .with_max_object_bytes(self.object_bytes)
+            // The object ceiling above is compared with payloads. A stored file is
+            // a little larger, so the same limit on files would refuse a payload
+            // of exactly the allowed size, and could not name its size.
+            .with_selected_pack_blob_limit(usize::try_from(MAX_BYTES).unwrap_or(usize::MAX))
+    }
+}
+
+fn not_checked_json(objects: &[ObjectOverLimit]) -> String {
+    objects
+        .iter()
+        .map(|object| {
+            format!(
+                "{{\"oid\":{},\"payload_bytes\":{},\"limit_bytes\":{}}}",
+                quote(&object.oid.to_string()),
+                object.payload_bytes,
+                object.maximum
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+fn nullable_text(text: Option<&str>) -> String {
+    text.map_or_else(|| "null".into(), quote)
+}
 fn nullable_oid(oid: Option<GitOid>) -> String {
     oid.map_or_else(|| "null".into(), |oid| quote(&oid.to_string()))
 }
@@ -304,7 +432,9 @@ fn render_page(options: &Options, report: &SelectedObjectScrub, closed: bool) ->
             "\"object_format\":{},\"authority_generation\":{},\"snapshot_token\":{},",
             "\"selected_closure_root\":{},\"selected_objects\":{},\"start_after\":{},",
             "\"objects_checked\":{},\"objects_verified\":{},\"object_read_attempts\":{},",
-            "\"payload_bytes_accounted\":{},\"findings\":[{}],\"next_cursor\":{},\"stop\":{},",
+            "\"payload_bytes_accounted\":{},\"findings\":[{}],",
+            "\"objects_not_checked\":{},\"not_checked\":[{}],\"not_checked_detail\":{},",
+            "\"next_cursor\":{},\"stop\":{},",
             "\"page_complete\":{},\"complete\":{},\"all_selected_object_bytes_verified\":{},",
             "\"scope\":\"authority_selected_native_object_bytes\",",
             "\"claim_rank\":{},\"evidence_record_id\":{},\"head_revalidated\":true,",
@@ -330,6 +460,15 @@ fn render_page(options: &Options, report: &SelectedObjectScrub, closed: bool) ->
         report.read_attempts(),
         report.payload_bytes(),
         findings,
+        report.not_checked().len(),
+        not_checked_json(report.not_checked()),
+        // A sweep says once, in its last record, what all its pages need.
+        nullable_text(
+            closed
+                .then(|| options.page_text(report))
+                .flatten()
+                .as_deref(),
+        ),
         next,
         quote(stop),
         closed,
@@ -358,6 +497,8 @@ fn finish(
     };
     let code = if !report.findings().is_empty() {
         3
+    } else if !report.not_checked().is_empty() {
+        5
     } else if report.entire_selection_verified() {
         0
     } else {
@@ -387,12 +528,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     if options.sweep.is_some() {
         return sweep::run(options);
     }
-    let mut node = OneNode::open_existing(
-        NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.format)
-            .with_max_object_bytes(options.object_bytes),
-    )
-    .map_err(|error| format!("cannot open scrub node: {error}"))?;
+    let mut node = OneNode::open_existing(options.node_config())
+        .map_err(|error| format!("cannot open scrub node: {error}"))?;
     let result = node
         .bring_into_service_at_current_head()
         .map(|_| ())
@@ -401,10 +538,23 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             let request = fgit_cli::command_request_context(&node);
             node.runtime()
                 .block_on(node.scrub_selected_objects_local_in(&request, options.query))
-                .map_err(|error| error.to_string())
+                .map_err(|error| options.refusal(&error))
         });
     let cleanup = node.shutdown().err().map(|error| error.to_string());
-    finish(&mut std::io::stdout().lock(), &options, result, cleanup)
+    let note = result
+        .as_ref()
+        .ok()
+        .and_then(|page| options.page_text(page));
+    let code = finish(&mut std::io::stdout().lock(), &options, result, cleanup)?;
+    remark(note);
+    Ok(code)
+}
+
+/// The same words as in the receipt, for a person at the terminal.
+fn remark(note: Option<String>) {
+    if let Some(note) = note {
+        eprintln!("fg scrub: {note}");
+    }
 }
 
 #[cfg(test)]

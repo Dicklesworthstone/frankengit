@@ -40,11 +40,15 @@ impl Pack<'_> {
     fn within_limit(&self) -> bool {
         let maximum = match self {
             Self::Bytes(_) => 128 * 1024 * 1024,
-            Self::Stream(_) => 16 * 1024 * 1024 * 1024,
+            Self::Stream(_) => fgit_node::MAX_IMPORT_EXPANDED_BYTES,
         };
         self.len() > 0 && self.len() <= maximum
     }
 }
+
+/// Room for the index of the largest bundle that the command accepts: 1,000,000
+/// objects of 48 bytes each (a SHA-256 ID, a checksum and an 8-byte offset).
+const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Borrowed metadata and a bounded replayable pack, constructed from the native
 /// recovery plan. Only the pack may be file backed; metadata remains bounded.
@@ -698,7 +702,7 @@ pub fn materialize(
         || layout.record.len() > 16 * 1024
         || !layout.pack.within_limit()
         || layout.index.is_empty()
-        || layout.index.len() > 16 * 1024 * 1024
+        || layout.index.len() > MAX_INDEX_BYTES
         || layout.packed_refs.is_empty()
         || layout.packed_refs.len() > 1024 * 1024 + 64
         || layout.config.is_empty()

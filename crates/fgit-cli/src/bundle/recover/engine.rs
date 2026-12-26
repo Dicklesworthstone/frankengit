@@ -94,7 +94,7 @@ fn execute_file_backed(
             head,
             live,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| super::super::intake_limits::recovery_text(&error, &verify.limits))?;
         input.recheck(live)?;
         scratch.recheck()?;
         Ok(plan)

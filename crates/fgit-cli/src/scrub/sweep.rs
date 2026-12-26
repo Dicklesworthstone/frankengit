@@ -22,6 +22,16 @@ impl Default for Limits {
         }
     }
 }
+impl Limits {
+    pub const fn option(self, needed: u64) -> SizeOption {
+        SizeOption {
+            flag: "--max-sweep-bytes",
+            set: self.payload_bytes,
+            most: MAX_BYTES,
+            needed,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Summary {
@@ -37,6 +47,7 @@ struct Summary {
     attempts: usize,
     bytes: u64,
     findings: usize,
+    unchecked: Unchecked,
 }
 impl Summary {
     const fn from_page(page: &SelectedObjectScrub) -> Self {
@@ -53,7 +64,25 @@ impl Summary {
             attempts: 0,
             bytes: 0,
             findings: 0,
+            unchecked: Unchecked {
+                count: 0,
+                bytes: 0,
+                largest: 0,
+                first: None,
+            },
         }
+    }
+    const fn verified_everything(&self) -> bool {
+        self.findings == 0 && self.unchecked.count == 0
+    }
+    /// What this sweep would need to include the objects it left unchecked.
+    fn text(&self, options: &Options) -> Option<String> {
+        let largest = self.unchecked.largest;
+        let mut needed = vec![options.object_option(largest), options.page_option(largest)];
+        if let Some(sweep) = options.sweep {
+            needed.push(sweep.option(self.bytes.saturating_add(self.unchecked.bytes)));
+        }
+        self.unchecked.text(&needed)
     }
     fn accept(&mut self, page: &SelectedObjectScrub, requested: &ScrubQuery) -> Result<(), String> {
         if self.head != page.head()
@@ -66,8 +95,12 @@ impl Summary {
         {
             return Err("scrub sweep source or continuation changed".into());
         }
-        if page.checked_objects() > requested.max_page_objects
-            || page.findings().len() > requested.max_findings
+        if page.visited_objects() > requested.max_page_objects
+            || page
+                .findings()
+                .len()
+                .checked_add(page.not_checked().len())
+                .is_none_or(|listed| listed > requested.max_findings)
             || page.payload_bytes() > requested.max_payload_bytes
             || page.checked_objects()
                 != page
@@ -78,7 +111,7 @@ impl Summary {
             return Err("scrub sweep page accounting invalid".into());
         }
         if let Some(next) = page.next_cursor()
-            && (page.checked_objects() == 0
+            && (page.visited_objects() == 0
                 || next.head() != self.head
                 || page
                     .start_after()
@@ -110,9 +143,12 @@ impl Summary {
             .findings
             .checked_add(page.findings().len())
             .ok_or("scrub sweep finding count overflow")?;
-        if self.checked > self.selected
-            || (page.next_cursor().is_none() && self.checked != self.selected)
-        {
+        self.unchecked.add(page.not_checked());
+        let visited = self
+            .checked
+            .checked_add(self.unchecked.count)
+            .ok_or("scrub sweep count overflow")?;
+        if visited > self.selected || (page.next_cursor().is_none() && visited != self.selected) {
             return Err("scrub sweep did not cover exactly the selected closure".into());
         }
         Ok(())
@@ -127,7 +163,7 @@ impl Summary {
             self.verified,
             self.bytes
         );
-        let (claim_rank, evidence_record_id) = if self.findings == 0 {
+        let (claim_rank, evidence_record_id) = if self.verified_everything() {
             let (rank, id) = audit_evidence_receipt(&AuditEvidenceInput {
                 claim_id: "CLM-SCRUB-SWEEP-V1",
                 claim_scope: "authority_selected_native_object_bytes",
@@ -151,7 +187,8 @@ impl Summary {
                 "\"selected_closure_root\":{},\"selected_objects\":{},\"pages\":{},",
                 "\"objects_checked\":{},\"objects_verified\":{},\"object_read_attempts\":{},",
                 "\"payload_bytes_accounted\":{},\"finding_count\":{},",
-                "\"complete\":true,\"all_selected_object_bytes_verified\":{},",
+                "\"objects_not_checked\":{},\"not_checked_detail\":{},",
+                "\"complete\":{},\"all_selected_object_bytes_verified\":{},",
                 "\"scope\":\"authority_selected_native_object_bytes\",",
                 "\"claim_rank\":{},\"evidence_record_id\":{},\"head_revalidated\":true,",
                 "\"object_graph_verified\":false,\"physical_orphans_scanned\":false,",
@@ -171,7 +208,10 @@ impl Summary {
             self.attempts,
             self.bytes,
             self.findings,
-            self.findings == 0,
+            self.unchecked.count,
+            nullable_text(self.text(options).as_deref()),
+            self.unchecked.count == 0,
+            self.verified_everything(),
             claim_rank,
             evidence_record_id,
         ))
@@ -249,7 +289,13 @@ fn finish(
             ));
         }
     };
-    let code = if summary.findings == 0 { 0 } else { 3 };
+    let code = if summary.findings != 0 {
+        3
+    } else if summary.unchecked.count != 0 {
+        5
+    } else {
+        0
+    };
     let line = summary.receipt(options)?;
     writeln!(output, "{line}")
         .and_then(|()| output.flush())
@@ -258,12 +304,8 @@ fn finish(
 }
 
 pub(super) fn run(options: Options) -> Result<u8, String> {
-    let mut node = OneNode::open_existing(
-        NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.format)
-            .with_max_object_bytes(options.object_bytes),
-    )
-    .map_err(|error| format!("cannot open scrub node: {error}"))?;
+    let mut node = OneNode::open_existing(options.node_config())
+        .map_err(|error| format!("cannot open scrub node: {error}"))?;
     let mut output = std::io::stdout().lock();
     let result = (|| {
         node.bring_into_service_at_current_head()
@@ -288,7 +330,7 @@ pub(super) fn run(options: Options) -> Result<u8, String> {
         let summary = drive(&options, &mut output, started, |query| {
             node.runtime()
                 .block_on(session.next_page_with_max_payload_bytes(query.max_payload_bytes))
-                .map_err(|error| error.to_string())?
+                .map_err(|error| options.refusal(&error))?
                 .ok_or_else(|| "scrub session exhausted before requested continuation".into())
         })?;
         drop(session);
@@ -305,7 +347,10 @@ pub(super) fn run(options: Options) -> Result<u8, String> {
         Ok(summary)
     })();
     let cleanup = node.shutdown().err().map(|error| error.to_string());
-    finish(&mut output, &options, result, cleanup)
+    let note = result.as_ref().ok().and_then(|sweep| sweep.text(&options));
+    let code = finish(&mut output, &options, result, cleanup)?;
+    remark(note);
+    Ok(code)
 }
 
 #[cfg(test)]

@@ -257,7 +257,8 @@ restore recheck use that original inventory budget. Missing or extra objects
 still refuse against the exact authority-selected set; a larger budget cannot
 authorize unrelated records.
 
-Refs remain bounded at 100,000 and inspected graph edges at 1,000,000. Increasing
+Refs remain bounded at 100,000 and inspected graph edges at 134,217,728 (1,000,000
+before frankengit-p95tk). Each edge takes 8 bytes of memory once it is found. Increasing
 the inventory allowance does not increase either bound or the metadata-body,
 archive-byte, blob-byte or deadline allowances. Authority metadata keeps its separate 64 MiB
 encoded-field bound; portable-store row/body and canonical-codec limits

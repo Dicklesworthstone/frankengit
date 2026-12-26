@@ -73,7 +73,8 @@ pub use delta_arborescence::{
 /// The bounded compression primitives shared by pack and transport envelopes.
 /// Adapters use the same admitted decoder rather than a second DEFLATE engine.
 pub use fgit_deflate::{
-    CancellationProbe, InflateLimits, InflateRefusal, Inflater, StreamProgress,
+    CancellationProbe, InflateLimits, InflateRefusal, Inflater, Resource as InflateResource,
+    StreamProgress,
 };
 pub use fgit_types::native::{GitHashAlgorithm as ObjectFormat, GitOid as ObjectId};
 pub use fst_table::{
@@ -192,10 +193,23 @@ pub struct PackLimits {
     /// work limits before its result allocation.
     pub max_expansion_ratio: usize,
     pub max_delta_work: usize,
+    /// Decompression steps that one object may take. The decoder counts one
+    /// for each Huffman bit and one for each decoded item, so a byte takes at
+    /// most 16 (one literal with the longest code) and in ordinary streams 1 to
+    /// 9. The default allows 16 for each byte of the default `max_object_bytes`.
+    /// A stream of longest codes that fills the object limit exactly is refused,
+    /// because the description of the codes takes steps too; no ordinary encoder
+    /// writes one, since the plain bytes are shorter.
+    ///
+    /// This does not bound a pack. The steps of all objects together are at
+    /// most about three for each bit of input, which `max_input_bytes` limits.
+    /// A caller that raises the object limit uses [`Self::raised_to_object`].
     pub max_inflate_work: u64,
     pub max_cached_bytes: usize,
     pub max_index_entries: usize,
 }
+
+const DEFAULT_DELTA_WORK: usize = 256 * 1024 * 1024;
 
 impl Default for PackLimits {
     fn default() -> Self {
@@ -211,7 +225,7 @@ impl Default for PackLimits {
             // DEFLATE admission policy without treating ordinary Git output
             // as a bomb; object and aggregate byte limits remain independent.
             max_expansion_ratio: 16 * 1024,
-            max_delta_work: 256 * 1024 * 1024,
+            max_delta_work: DEFAULT_DELTA_WORK,
             max_inflate_work: 512 * 1024 * 1024,
             max_cached_bytes: 128 * 1024 * 1024,
             max_index_entries: 1_000_000,
@@ -220,6 +234,56 @@ impl Default for PackLimits {
 }
 
 impl PackLimits {
+    /// These limits for objects of up to `bytes`. The decompression steps grow
+    /// in the same proportion as the object limit; otherwise a file within the
+    /// new limit would still be refused (frankengit-j0cs5). A limit that already
+    /// allows `bytes` stays as it is, and so does every total.
+    #[must_use]
+    pub fn raised_to_object(mut self, bytes: usize) -> Self {
+        if bytes > self.max_object_bytes {
+            let before = self.max_object_bytes.max(1) as u128;
+            let steps = u128::from(self.max_inflate_work)
+                .saturating_mul(bytes as u128)
+                .div_ceil(before);
+            self.max_inflate_work = u64::try_from(steps).unwrap_or(u64::MAX);
+            self.max_object_bytes = bytes;
+        }
+        self
+    }
+
+    /// The delta work that a pack of ordinary history within these limits needs.
+    ///
+    /// A delta costs its base and its result, and one base can serve many
+    /// deltas, so the sum has no strict bound in terms of the content. Six real
+    /// repositories with 4 to 187 GiB of content cost 0.8 to 1.99 times their
+    /// content. A large file that is rebuilt through a disk file costs its base
+    /// once more, and an import reads trees, commits and tags again. Four times
+    /// the content covers all of that. In addition each entry costs one step in
+    /// every pass, and there is one pass more than the longest chain has deltas.
+    ///
+    /// An incremental pack can also build on objects of the existing history,
+    /// which these limits do not count: a small change to a file of 33 MiB costs
+    /// 33 MiB. So the value is never below the default.
+    ///
+    /// The work of a hostile pack stays proportional to what the caller allowed.
+    /// A caller that raises `max_total_expanded_bytes` or `max_entries` sets
+    /// `max_delta_work` to this value again. Otherwise the fixed default ends
+    /// the command long before the raised limit (frankengit-48u0z).
+    #[must_use]
+    pub const fn ample_delta_work(&self) -> usize {
+        let work = self
+            .max_total_expanded_bytes
+            .saturating_mul(4)
+            .saturating_add(
+                (self.max_entries as usize).saturating_mul(self.max_delta_depth.saturating_add(2)),
+            );
+        if work < DEFAULT_DELTA_WORK {
+            DEFAULT_DELTA_WORK
+        } else {
+            work
+        }
+    }
+
     pub(crate) const fn input(&self, actual: usize) -> Result<(), PackError> {
         if actual > self.max_input_bytes {
             return Err(PackError::InputLimit {
@@ -376,7 +440,29 @@ pub enum PackError {
 
 impl fmt::Display for PackError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(limit) = self.inflate_work_limit() {
+            return write!(
+                formatter,
+                "one object needs more than {limit} decompression steps"
+            );
+        }
         write!(formatter, "{self:?}")
+    }
+}
+
+impl PackError {
+    /// The number of decompression steps that was not enough for one object,
+    /// if that is what ended the reading.
+    #[must_use]
+    pub const fn inflate_work_limit(&self) -> Option<u64> {
+        match self {
+            Self::Inflate(InflateRefusal::ResourceLimit {
+                resource: InflateResource::WorkUnits,
+                limit,
+                ..
+            }) => Some(*limit),
+            _ => None,
+        }
     }
 }
 

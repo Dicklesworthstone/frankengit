@@ -80,6 +80,17 @@ impl Default for ParseLimits {
     }
 }
 
+/// The most links between objects that one operation follows: the entries of
+/// every tree, the tree and the parents of every commit and the target of every
+/// tag, each counted as often as it occurs. It is the default and the ceiling of
+/// every command that reads a whole history, and of a push (frankengit-p95tk).
+///
+/// A complete check has to read each link once, so this bounds work. A check
+/// that also keeps the links in memory needs 8 bytes for each, 1 GiB at this
+/// limit, and reserves them only as they are found. Real histories have 13 to 77
+/// links for each object; the largest one measured has 14.4 million.
+pub const MAX_GRAPH_EDGES: usize = 1 << 27;
+
 /// Typed refusal from object framing or structure validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ObjectError {

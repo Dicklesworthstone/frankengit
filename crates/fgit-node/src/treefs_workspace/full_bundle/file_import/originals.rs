@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 
 use fgit_admission::PermittedObjectClosure;
-use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits, parse_object_body};
+use fgit_git_object::{
+    AcceptanceProfile, MAX_GRAPH_EDGES, ObjectType, ParseLimits, parse_object_body,
+};
 use fgit_object_fabric::fabric::VerifiedObject;
 use fgit_object_fabric::{ObjectKind, StoreRefusal};
 use fgit_pack::full_bundle::stream::MAX_INCREMENTAL_EXTERNAL_OBJECTS;
@@ -25,7 +27,6 @@ use crate::{MaterializedAdmission, NodeRequestContext, OneNode};
 use super::{NodeWorkspaceRefusal, StreamBundleImportRefusal};
 
 const CHUNK_BYTES: usize = 64 * 1024;
-const MAX_DISCOVERY_EDGES: usize = 4_000_000;
 
 struct DiscoveredObject {
     metadata: BundleOriginalObject,
@@ -144,7 +145,7 @@ impl<'a> SelectedBundleOriginals<'a> {
 
         let mut pending: BTreeSet<_> = selected.prerequisites.iter().copied().collect();
         let mut seen = pending.clone();
-        let mut edges_left = limits.graph.max_edges.min(MAX_DISCOVERY_EDGES);
+        let mut edges_left = limits.graph.max_edges.min(MAX_GRAPH_EDGES);
         let mut capture_bytes = 0usize;
         while let Some(id) = pending.pop_first() {
             selected.checkpoint(live)?;
@@ -225,7 +226,7 @@ impl<'a> SelectedBundleOriginals<'a> {
             tree_reference_bytes: self.node.object_format.digest_len(),
             ..ParseLimits::default()
         };
-        let mut edges_left = limits.graph.max_edges.min(MAX_DISCOVERY_EDGES);
+        let mut edges_left = limits.graph.max_edges.min(MAX_GRAPH_EDGES);
         while let Some(id) = pending.pop_first() {
             let metadata = self.read_header(id, live)?;
             if let Some(Some(expected)) = required.get(&id) {

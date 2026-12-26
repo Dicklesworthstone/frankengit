@@ -158,7 +158,7 @@ equivalent directory and control-file identity pinning is available.
 ## Reachable-object byte profiles
 
 The default reachable-body ceiling remains **512 MiB**. A trusted local operator
-may explicitly choose a ceiling from 1 to 16,384 MiB:
+may explicitly choose a ceiling from 1 to 1,048,576 MiB:
 
 ```sh
 frankengit import ./fgit-data \
@@ -242,8 +242,10 @@ input, per pack and in total, is bounded by **twice the selected profile, never
 less than 128 MiB**: 1 GiB under the default 512 MiB profile. A pack whose
 objects fit the profile exceeds it only through framing and DEFLATE expansion
 of incompressible members. Independent limits remain: 64 MiB per `.idx` file,
-64 MiB of indexes in total, the existing per-object limit, and finite object,
-ref and graph-edge counts. The 16 GiB ceiling is an operator bound, not a
+64 MiB of indexes in total, the existing per-object limit, finite object and ref
+counts, and 134,217,728 links between objects (tree entries, parents, trees of
+commits and tag targets), the same number as for a push and every other command.
+Before frankengit-p95tk it was 4,000,000. The 1 TiB ceiling is an operator bound, not a
 tested repository-size guarantee.
 
 Quarantine uses one reachable-closure file plus at most one private file per
