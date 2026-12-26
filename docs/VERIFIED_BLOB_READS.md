@@ -162,9 +162,9 @@ newest verified authority head on the client:
   mode), the client refuses with `"newer, ancestry not proven"`
   (`head_floor_unproven_ancestry`) and does not update the record unless the
   operator explicitly consents via `--accept-unproven-ancestry`.
-- **Capacity limit**: a single `--head-floor` file holds up to `256 KiB` and
-  `4,096` repositories and self-checks reader round-trip compatibility before
-  touching disk. When full, the client refuses with `head_floor_limit`, leaves
+- **Capacity limit**: a single `--head-floor` file holds up to `256 KiB`. A
+  record takes about 1.3 KB, so that is enough for about 190 repositories. The
+  command checks that it can read the new file back before it touches the disk. When full, the client refuses with `head_floor_limit`, leaves
   the existing record unchanged and readable, and instructs the operator to use
   a separate `--head-floor` file for additional repositories.
 - **Corrupt or unreadable floor file**: fails closed (`head_floor_corrupt`) with

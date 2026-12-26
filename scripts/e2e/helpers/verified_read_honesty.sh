@@ -17,13 +17,17 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd VR-HONESTY-001 'FG_BIN names a prebuilt fg executable' test -x "$FG_BIN"
 WORK="$(fge_tempdir verified-read-honesty)"
-NDJSON="$WORK/steps.ndjson"
+NDJSON_REL="verified_read_honesty_steps.ndjson"
+NDJSON="${FGE_ARTIFACT_DIR}/${NDJSON_REL}"
 GIT_SHA="${FGE_REVISION:-unknown}"
 fge_phase action
 fge_capture vr-honesty python3 "$E2E_ROOT/helpers/verified_read_honesty.py" \
   --fg "$FG_BIN" --work-dir "$WORK" --ndjson "$NDJSON" --git-sha "$GIT_SHA" || true
 RC=$FGE_LAST_EXIT
 OUTPUT=$FGE_LAST_STDOUT
+if [ -f "$NDJSON" ]; then
+  fge_artifact "$NDJSON_REL" verified_read_honesty_steps
+fi
 fge_phase assert
 fge_assert_eq VR-HONESTY-002 0 "$RC" 'dual-hash verified-read honesty E2E campaign succeeded'
 fge_assert_contains VR-HONESTY-003 "$OUTPUT" '"status": "ok"' 'summary reports ok across sha1 and sha256'
