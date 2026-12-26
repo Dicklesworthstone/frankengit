@@ -26,7 +26,12 @@ def identity(algorithm, kind, body):
     return hashlib.new(algorithm, f"{kind} {len(body)}\0".encode() + body).hexdigest()
 
 
-def fixture(root, algorithm):
+# Names that Git permits and the search cannot represent, in the root folder and
+# below it. They and the symbolic link are skipped and counted.
+SKIPPED = {b"e\x1b.rs": b"needle in the root\n", b"src/bad\x07.rs": b"needle below it\n"}
+
+
+def fixture(root, algorithm, files=FILES):
     (root / "refs/heads").mkdir(parents=True)
     (root / "HEAD").write_text(f"ref: {REF}\n")
     (root / "config").write_text("[core]\nbare = true\nrepositoryformatversion = " +
@@ -38,7 +43,7 @@ def fixture(root, algorithm):
         path.write_bytes(zlib.compress(f"{kind} {len(body)}\0".encode() + body))
         return oid
     hierarchy = {}
-    for name, body in FILES.items():
+    for name, body in files.items():
         parent = hierarchy
         parts = name.split(b"/")
         for component in parts[:-1]:
@@ -167,6 +172,32 @@ def run_format(binary, algorithm):
                           "negative_queries": 7, "passed": True, "rust_executed": True}))
 
 
+def run_index_counts(binary, algorithm):
+    """The index reports the same number of skipped entries after a build, after
+    every refresh of an unchanged commit, and as a search that reads the tree."""
+    skipped = len(SKIPPED) + 1
+    with tempfile.TemporaryDirectory(prefix="fg-index-counts-") as temporary:
+        root = Path(temporary)
+        node, source = root / "node", root / "source"
+        commit, _ = fixture(source, algorithm, FILES | SKIPPED)
+        invoke(binary, ["init", node, TENANT, REPOSITORY, algorithm])
+        invoke(binary, ["import", node, TENANT, REPOSITORY, PRINCIPAL, "index-counts", source])
+        place = [node, TENANT, REPOSITORY, REF, "--trusted-local", "--object-format", algorithm]
+        direct = json.loads(invoke(binary, ["search", *place, "--literal", "needle"]).stdout)
+        require(direct["non_regular_entries"] == skipped, "skipped entries of a direct search")
+        token, counts = "genesis", []
+        for action in ["build", "refresh", "refresh", "refresh"]:
+            receipt = json.loads(invoke(binary, ["index", node, TENANT, REPOSITORY, algorithm, REF, action, token]).stdout)
+            token = receipt["index_token"]
+            report = json.loads(invoke(binary, ["search", "--indexed-current", *place, "--term", "needle"]).stdout)
+            require(report["indexed_source"]["commit"] == commit, "the index names the source commit")
+            require(report["indexed_documents"] == len(FILES), "indexed files")
+            counts.append(report["non_regular_entries"])
+        require(counts == [skipped] * 4, f"skipped entries after a build and three refreshes: {counts}, wanted {skipped} each time")
+        print(json.dumps({"type": "source_index_counts", "format": algorithm, "counts": counts,
+                          "passed": True, "rust_executed": True}))
+
+
 def self_test():
     negatives = 0
     for algorithm in ["sha1", "sha256"]:
@@ -230,6 +261,7 @@ def main():
     print(json.dumps({"type": "binary_identity", "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}))
     for algorithm in ["sha1", "sha256"]:
         run_format(binary, algorithm)
+        run_index_counts(binary, algorithm)
 
 
 if __name__ == "__main__":

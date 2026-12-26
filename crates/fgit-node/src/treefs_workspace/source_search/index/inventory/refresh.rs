@@ -29,7 +29,7 @@ use fgit_projection::ivm::{
     DEFAULT_MAX_DELTA_TUPLES, IvmExecutionMode, IvmModeDecisionInput, TreeEntryMode,
     decide_ivm_mode,
 };
-use fgit_treefs::{ReadGrant, TreePath};
+use fgit_treefs::{ReadGrant, TreePath, is_unrepresentable_read_only_component};
 use fgit_types::cell::{ReadMode, admits_read, admits_staging_intake};
 use fgit_types::{RefName, RepositoryAuthorityHeadId};
 
@@ -606,6 +606,27 @@ fn try_discover_ivm_tree_diff<A: GitHashAlgorithm, S: ObjectSource<A>>(
         return Ok(None);
     }
 
+    // The previous total already holds the names in its root folder that TreeFS
+    // cannot represent. Such names of the current root are counted outside this
+    // walk and added to its result, so the old ones must leave the total first.
+    let mut prior_excluded = reuse.prior_non_regular_entries();
+    if prior_excluded > 0 {
+        let Some(root) = walker.read_tree_map(&prev_tree)? else {
+            return Ok(None);
+        };
+        let counted_outside = root
+            .keys()
+            .filter(|name| {
+                TreePath::parse(name, base.path_policy())
+                    .is_err_and(|refusal| is_unrepresentable_read_only_component(name, &refusal))
+            })
+            .count();
+        let Some(rest) = prior_excluded.checked_sub(counted_outside) else {
+            return Ok(None);
+        };
+        prior_excluded = rest;
+    }
+
     // Seed verified predecessor inventory, then apply ONLY the Z-set delta.
     let mut files: BTreeMap<TreePath, A::Oid> = BTreeMap::new();
     for (raw_path, blob_oid, _) in reuse.reused_documents() {
@@ -635,9 +656,9 @@ fn try_discover_ivm_tree_diff<A: GitHashAlgorithm, S: ObjectSource<A>>(
         files.insert(path, oid);
     }
 
-    let Ok(excluded) = usize::try_from(
-        (reuse.prior_non_regular_entries() as i64).saturating_add(walker.acc.non_regular_delta),
-    ) else {
+    let Ok(excluded) =
+        usize::try_from((prior_excluded as i64).saturating_add(walker.acc.non_regular_delta))
+    else {
         return Ok(None);
     };
 

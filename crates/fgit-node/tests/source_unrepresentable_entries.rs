@@ -12,6 +12,7 @@
 #[path = "source_http/support.rs"]
 pub mod support;
 
+use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitHashAlgorithm as CryptoAlg, GitObjectKind, Sha1, Sha256, git_object_id};
 use fgit_forge::source_search::batch::SourceQueryBatch;
 use fgit_forge::source_search::regex::{MAX_REGEX_STEPS, RegexQuery};
@@ -19,10 +20,11 @@ use fgit_forge::source_search::{
     SearchCase, SearchCompletion, SearchError, SearchLimits, SourceQuery,
 };
 use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};
+use fgit_graph::GenerationActivation;
 use fgit_graph::lexical::scoped::LexicalScope;
 use fgit_graph::lexical::{LexicalChannel, LexicalQuery};
 use fgit_node::source_retrieval::current_index::RevalidatedIndexRequest;
-use fgit_node::{NodeWorkspaceRefusal, OneNode};
+use fgit_node::{LoopbackReceiveSession, NodeWorkspaceRefusal, OneNode};
 use fgit_treefs::{TreeCapability, TreePath, WorkspaceId};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, RefName};
 use fgit_wire::visibility::RefVisibility;
@@ -918,5 +920,253 @@ fn root_only_control_byte_repo_and_entry_budget_accounting_are_exact() {
             "expected tree entries budget refusal at max_entries=9, got {over:?}"
         );
         full_node.shutdown().unwrap();
+    }
+}
+
+/// One tree of [`history`]: which names that TreeFS cannot represent it holds,
+/// and the text of a file that has nothing to do with them.
+struct Step {
+    root_names: &'static [&'static [u8]],
+    nested_name: bool,
+    text: &'static [u8],
+}
+
+const STEPS: [Step; 7] = [
+    Step {
+        root_names: &[],
+        nested_name: false,
+        text: b"needle zero\n",
+    },
+    // A name in the root folder is added, ...
+    Step {
+        root_names: &[b"e\x1b.rs"],
+        nested_name: false,
+        text: b"needle zero\n",
+    },
+    // ... the commit after it changes nothing at all, ...
+    Step {
+        root_names: &[b"e\x1b.rs"],
+        nested_name: false,
+        text: b"needle zero\n",
+    },
+    // ... one changes only another file, ...
+    Step {
+        root_names: &[b"e\x1b.rs"],
+        nested_name: false,
+        text: b"needle three\n",
+    },
+    // ... more names come, one of them below the root, ...
+    Step {
+        root_names: &[b"e\x1b.rs", b"f\x07.rs"],
+        nested_name: true,
+        text: b"needle three\n",
+    },
+    // ... the root names go away, ...
+    Step {
+        root_names: &[],
+        nested_name: true,
+        text: b"needle three\n",
+    },
+    // ... and at last the nested one as well.
+    Step {
+        root_names: &[],
+        nested_name: false,
+        text: b"needle three\n",
+    },
+];
+
+/// A node with one branch for every step, each commit on top of the previous
+/// one, and `main` at the first. Every tree also holds one symbolic link.
+fn history(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, Vec<GitOid>) {
+    let (mut node, _) = OneNode::init(root.config(format)).unwrap();
+    let selected = node
+        .runtime()
+        .block_on(node.authenticate_authority_head())
+        .unwrap();
+    node.bring_into_service(selected.receipt().generation())
+        .unwrap();
+    let git = root.0.join("git-source");
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let (version, extension) = match format {
+        GitHashAlgorithm::Sha1 => (0, ""),
+        GitHashAlgorithm::Sha256 => (1, "[extensions]\nobjectformat = sha256\n"),
+    };
+    fs::write(
+        git.join("config"),
+        format!("[core]\nrepositoryformatversion = {version}\nbare = true\n{extension}"),
+    )
+    .unwrap();
+    let blob = |bytes: &[u8]| loose(&git, format, GitObjectKind::Blob, "blob", bytes);
+    let tree = |entries: &mut [(&str, &[u8], GitOid)]| {
+        let body = tree_bytes(entries);
+        loose(&git, format, GitObjectKind::Tree, "tree", &body)
+    };
+    let mut commits: Vec<GitOid> = Vec::new();
+    for (number, step) in STEPS.iter().enumerate() {
+        let hidden = blob(b"hidden needle\n");
+        let mut src = vec![
+            (
+                "100644",
+                b"lib.rs".as_slice(),
+                blob(b"pub fn needle() {}\n"),
+            ),
+            ("120000", b"link".as_slice(), blob(b"lib.rs")),
+        ];
+        if step.nested_name {
+            src.push(("100644", b"bad\x07.rs".as_slice(), hidden));
+        }
+        let src = tree(&mut src);
+        let mut top = vec![
+            ("100644", b"notes.txt".as_slice(), blob(step.text)),
+            ("40000", b"src".as_slice(), src),
+        ];
+        top.extend(step.root_names.iter().map(|name| ("100644", *name, hidden)));
+        let top = tree(&mut top);
+        let parent = commits
+            .last()
+            .map_or_else(String::new, |id| format!("parent {id}\n"));
+        let time = number + 1;
+        let body = format!(
+            "tree {top}\n{parent}author Test <test@example.invalid> {time} +0000\ncommitter Test <test@example.invalid> {time} +0000\n\nstep {number}\n"
+        );
+        let commit = loose(
+            &git,
+            format,
+            GitObjectKind::Commit,
+            "commit",
+            body.as_bytes(),
+        );
+        fs::write(
+            git.join(format!("refs/heads/step-{number}")),
+            format!("{commit}\n"),
+        )
+        .unwrap();
+        commits.push(commit);
+    }
+    fs::write(git.join("refs/heads/main"), format!("{}\n", commits[0])).unwrap();
+    let imported = node
+        .runtime()
+        .block_on(node.import_loose_git_directory_durable_in(
+            &node.request_context(),
+            &git,
+            OWNER,
+            b"m15rc-history",
+        ))
+        .unwrap();
+    assert!(
+        imported
+            .commands
+            .iter()
+            .all(|cmd| matches!(cmd.terminal.outcome, DecisionOutcome::Committed { .. }))
+    );
+    (node, commits)
+}
+
+fn move_main(node: &OneNode, old: GitOid, new: GitOid, key: &str) {
+    let session = LoopbackReceiveSession::authenticated(
+        OWNER,
+        IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
+    );
+    let moved = node
+        .runtime()
+        .block_on(node.admit_branch_updates_durable_in(
+            &node.request_context(),
+            &session,
+            &[RefCommand {
+                name: reference(),
+                expected_old: ExpectedOld::Exactly(old),
+                proposed_new: ProposedNew::Update(new),
+                force: false,
+            }],
+            Default::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        moved.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+}
+
+#[test]
+fn every_refresh_counts_skipped_names_like_a_full_build_of_the_same_tree() {
+    let words = LexicalQuery::new(LexicalChannel::Content, &[b"needle".to_vec()], &[]).unwrap();
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (refreshed_root, built_root) = (Scratch::new(), Scratch::new());
+        let (refreshed, commits) = history(&refreshed_root, format);
+        let (built, same_commits) = history(&built_root, format);
+        assert_eq!(commits, same_commits);
+        let build = |node: &OneNode, before| {
+            node.runtime()
+                .block_on(node.build_source_index_local_in(
+                    &node.outbox_delivery_context(),
+                    &reference(),
+                    None,
+                    None,
+                    before,
+                    SearchLimits::default(),
+                ))
+                .unwrap()
+                .1
+        };
+        let counts = |node: &OneNode, index: &GenerationActivation| {
+            let report = node
+                .runtime()
+                .block_on(node.search_source_index_local_in(
+                    &node.request_context(),
+                    &reference(),
+                    None,
+                    None,
+                    Some(index),
+                    None,
+                    &words,
+                    None,
+                    Default::default(),
+                    Default::default(),
+                ))
+                .unwrap();
+            (report.indexed_documents, report.non_regular_entries)
+        };
+        let mut index = build(&refreshed, None);
+        let mut oracle = build(&built, None);
+        for (number, step) in STEPS.iter().enumerate() {
+            if number > 0 {
+                let key = format!("m15rc-step-{number}");
+                for node in [&refreshed, &built] {
+                    move_main(node, commits[number - 1], commits[number], &key);
+                }
+                oracle = build(&built, Some(oracle.generation_id));
+            }
+            // One symbolic link, and every name that cannot be represented.
+            let skipped = 1 + step.root_names.len() + usize::from(step.nested_name);
+            assert_eq!(
+                counts(&built, &oracle),
+                (2, skipped),
+                "build, step {number}"
+            );
+            // The second and the third refresh find an unchanged tree.
+            for round in 1..=3 {
+                index = refreshed
+                    .runtime()
+                    .block_on(refreshed.refresh_source_index_local_in(
+                        &refreshed.outbox_delivery_context(),
+                        &reference(),
+                        None,
+                        None,
+                        index.generation_id,
+                        SearchLimits::default(),
+                        Default::default(),
+                    ))
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    counts(&refreshed, &index),
+                    (2, skipped),
+                    "step {number}, refresh {round}"
+                );
+            }
+        }
+        refreshed.shutdown().unwrap();
+        built.shutdown().unwrap();
     }
 }
