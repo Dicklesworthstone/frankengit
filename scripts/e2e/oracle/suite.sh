@@ -114,7 +114,8 @@ oracle_suite() {
     --symlink usr/lib64 /lib64 --symlink usr/sbin /sbin \
     --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
     --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/services /etc/services \
-    --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf --proc /proc --dev /dev --tmpfs /tmp \
+    --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/alternatives /etc/alternatives \
+    --proc /proc --dev /dev --tmpfs /tmp \
     --ro-bind-try /etc/ssh/ssh_config /etc/ssh/ssh_config --dir /etc/ssh/ssh_config.d \
     --ro-bind "$repo" "$repo" --bind "$run" "$run" \
     --ro-bind "$pin" /run/fgit-oracle --ro-bind "$pin/bin/git" /usr/bin/git \
