@@ -245,37 +245,29 @@ fn push_commit_pack(
         .expect("non-delete pack reaches durable admission")
 }
 
+/// The entry point checks a push again when another one was published first.
+/// So the loser learns that its old value is out of date, and is never refused
+/// for the race itself (`AuthorityReceiptStale`, "admission refused").
 fn assert_typed_race_loser(loser: &AdmissionResult, label: &str) {
-    match loser.commands[0].terminal.outcome {
-        DecisionOutcome::Refused {
-            code: RefusalCode::ExpectedOldRefMismatch,
-            ..
-        } => {
-            assert_eq!(
-                loser.command_statuses(),
-                vec![ReceiveCommandStatus::Rejected {
-                    message: b"stale info".to_vec(),
-                }],
-                "{label}: ExpectedOldRefMismatch loser must report `stale info` on wire"
-            );
-        }
-        DecisionOutcome::Refused {
-            code: RefusalCode::AuthorityReceiptStale,
-            ..
-        } => {
-            assert_eq!(
-                loser.command_statuses(),
-                vec![ReceiveCommandStatus::Rejected {
-                    message: b"admission refused".to_vec(),
-                }],
-                "{label}: AuthorityReceiptStale basis-bound loser must report `admission refused` on wire"
-            );
-        }
-        ref other => panic!(
-            "{label}: expected typed ExpectedOldRefMismatch or AuthorityReceiptStale refusal, got {other:?} (wire={:?})",
-            loser.command_statuses()
+    assert!(
+        matches!(
+            loser.commands[0].terminal.outcome,
+            DecisionOutcome::Refused {
+                code: RefusalCode::ExpectedOldRefMismatch,
+                ..
+            }
         ),
-    }
+        "{label}: {:?} (wire={:?})",
+        loser.commands[0].terminal.outcome,
+        loser.command_statuses()
+    );
+    assert_eq!(
+        loser.command_statuses(),
+        vec![ReceiveCommandStatus::Rejected {
+            message: b"stale info".to_vec(),
+        }],
+        "{label}: the client must read `stale info`"
+    );
 }
 
 fn init_serving_node(
