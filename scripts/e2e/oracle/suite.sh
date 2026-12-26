@@ -47,6 +47,8 @@ oracle_suite() {
   # The single-node checker compares the build identity on the child
   # terminal with the driver's. Forward only its explicit labels across
   # --clearenv. Leave unknown source cleanliness indeterminate.
+  # A setting that a suite documents belongs here too: one that is missing is
+  # dropped without a word, and the suite runs with its default.
   local -a args=()
   for name in FGE_SEED FGE_SCHEDULE FGE_FAILPOINT FGE_ATTEMPT FGE_KEEP_TEMP \
       FGE_TARGET FGE_PROFILE FGE_RELEASE_PROFILE FGE_FEATURES FGE_REVISION_DIRTY \
@@ -54,7 +56,10 @@ oracle_suite() {
       FG_BENCH_{AUTHORITY_DECISIONS,CACHE_STATE,CORPUS_COMMITS,CORPUS_FILES,CORPUS_LINES} \
       FG_BENCH_{OPERATION,PYTHON,SAMPLES,SHA256SUM,SOURCE_REVISION,SOURCE_TREE,STALE_BEHIND} \
       FG_E2E_{LARGE_PUSH,REUSE_FETCHES,REUSE_TRACED_FETCHES} \
-      FG_E2E_SSH_{CLONE_BYTES,DELTA_BASE_BYTES,DELTA_VERSIONS,PUSH_BYTES}; do
+      FG_E2E_SSH_{CLONE_BYTES,DELTA_BASE_BYTES,DELTA_VERSIONS,PUSH_BYTES} \
+      FG_BURST_ROUNDS FG_EXPORT_LARGE_SECONDS FG_JOB_LONG_SECONDS FG_OUTAGE_SECONDS FG_WRITERS_ROUNDS \
+      FGIT_INSTALLATION_BACKUP_TIMEOUT_SECS FGIT_IQ68J_STATES FGIT_ONE_COMMAND_START_TIMEOUT_SECS \
+      FGIT_MANY_REF_{AA_REPEATS,COUNTS,FORMATS,NON_ATOMIC_TWIN,OPERATIONS,TAG_COUNT,TRANSPORTS}; do
     [[ -n $name && -n ${!name:-} ]] && args+=(--setenv "$name" "${!name}")
   done
   if [[ -n ${CARGO_TARGET_DIR:-} && ! $CARGO_TARGET_DIR -ef $repo/target &&
