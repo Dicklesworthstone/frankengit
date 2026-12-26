@@ -29,8 +29,12 @@ if [ -z "$FG_BIN" ] && [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "${CARGO_TARGET_DI
   FG_BIN="${CARGO_TARGET_DIR}/debug/fg"
 fi
 fge_assert_cmd OUTAGE-001 'FG_BIN names a prebuilt executable fg binary' test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_assert_cmd OUTAGE-002 'python3, bwrap and the pinned git oracle are available' \
-  bash -c 'python3 -I -c "import json" && bwrap --version && test -x "$1"' _ "$GIT_ORACLE_BIN"
+# The oracle container brings these file systems; bwrap cannot run inside it.
+SMALL_ROOT=/run/small
+fge_assert_cmd OUTAGE-002 'python3, the pinned git oracle and four file systems of 64 KiB are available' \
+  bash -c 'python3 -I -c "import json" && test -x "$1" &&
+    test "$(df --output=size -B1 "$2"/{http,mcp}-{sha1,sha256} | tail -n +2 | sort -u | tr -d " ")" = 65536' \
+  _ "$GIT_ORACLE_BIN" "$SMALL_ROOT"
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 
 WORK="$(fge_tempdir operator-index-maintenance-outage)"
@@ -45,6 +49,7 @@ fge_run_timeout 600 index-maintenance-outage-driver \
     --fg "$FG_BIN" \
     --git-oracle "$GIT_ORACLE_BIN" \
     --work "$WORK/run" \
+    --small-root "$SMALL_ROOT" \
     --hold-seconds "${FG_OUTAGE_SECONDS:-60}" \
     --summary "$SUMMARY_JSON" \
     --ndjson "$NDJSON_LOG" || true

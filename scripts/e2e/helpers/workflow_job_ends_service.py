@@ -57,11 +57,12 @@ WORKFLOW = (
 )
 LONG = "sleep 45"
 MANY_BYTES = "head -c 300000 /dev/zero | tr '\\0' x"
-# name: first step, later steps, limits (step, run, attempt), conclusion of the check
+# name: first step, later steps, limits (step, run, attempt), conclusion of the check.
+# The harmless commit that follows runs under the same limits, on a busy computer too.
 JOBS: dict[str, tuple[str, str, tuple[int, int, int], str]] = {
-    "step-limit": (LONG, "true", (2, 40, 60), "timed_out"),
-    "run-limit": ("sleep 1.2", "sleep 1.2", (3, 5, 60), "timed_out"),
-    "attempt-limit": ("sleep 1.2", "sleep 1.2", (3, 40, 5), "cancelled"),
+    "step-limit": (LONG, "true", (10, 60, 90), "timed_out"),
+    "run-limit": ("sleep 5", "sleep 5", (25, 25, 60), "timed_out"),
+    "attempt-limit": ("sleep 5", "sleep 5", (25, 60, 25), "cancelled"),
     "output-limit": (MANY_BYTES, "true", (40, 60, 90), "failure"),
     "output-limit-running": (f"{MANY_BYTES}; {LONG}", "true", (40, 60, 90), "failure"),
     "signal": ("kill -SEGV $$", "true", (40, 60, 90), "failure"),
@@ -71,8 +72,8 @@ JOBS: dict[str, tuple[str, str, tuple[int, int, int], str]] = {
     "ordinary-failure": ("exit 3", "true", (40, 60, 90), "failure"),
     "success": ("true", "true", (40, 60, 90), "success"),
     "killed": (LONG, "true", (60, 80, 90), ""),
-    "unseen-end": (LONG, "true", (2, 40, 60), ""),
-    "older-build": (LONG, "true", (2, 40, 60), ""),
+    "unseen-end": (LONG, "true", (10, 60, 90), ""),
+    "older-build": (LONG, "true", (10, 60, 90), ""),
 }
 
 

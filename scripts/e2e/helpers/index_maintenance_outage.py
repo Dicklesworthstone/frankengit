@@ -320,11 +320,13 @@ def caught_up(case: Case, service: Http | Mcp, profile: str, word: str, commit: 
     case.check(what, last is not None and last[0], f"{time.monotonic() - begun:.1f} s, {last}")
 
 
-def small_file_system(service: Http | Mcp, folder: Path) -> Path:
-    """The folder as the server sees it: the file system exists only for it."""
-    outer = service.process.child.pid
-    server = Path(f"/proc/{outer}/task/{outer}/children").read_text(encoding="ascii").split()[0]
-    inside = Path(f"/proc/{server}/root{folder}")
+def small_file_system(service: Http | Mcp, folder: Path, own: bool) -> Path:
+    """The folder as the server sees it. Its own file system exists only for it."""
+    inside = folder
+    if own:
+        outer = service.process.child.pid
+        server = Path(f"/proc/{outer}/task/{outer}/children").read_text(encoding="ascii").split()[0]
+        inside = Path(f"/proc/{server}/root{folder}")
     total = shutil.disk_usage(inside).total
     if total != SMALL_FILE_SYSTEM:
         raise RuntimeError(f"{inside} has {total} bytes; it is not the small file system")
@@ -349,13 +351,16 @@ def outage(case: Case) -> None:
     kind = Http if case.service == "http" else Mcp
     folder = case.folders[kind.troubled]
     full = case.name == "full-disk"
-    service = kind(case, "init", folder if full else None)
+    own = full and case.args.small_root is None
+    if full and not own:
+        folder = case.folders[kind.troubled] = case.args.small_root / f"{case.service}-{case.fmt}"
+    service = kind(case, "init", folder if own else None)
     writer = Writer(case, service)
     try:
         word, commit = case.push(writer.url)
         caught_up(case, service, kind.troubled, word, commit, "the index is current before the trouble")
         if full:
-            inside = small_file_system(service, folder)
+            inside = small_file_system(service, folder, own)
             filler = fill(inside)
             case.check("the file system is really full", shutil.disk_usage(inside).free == 0)
         else:
@@ -405,10 +410,12 @@ def leftover(case: Case) -> None:
     writer = Writer(case, service)
     word, commit = case.push(writer.url)
     caught_up(case, service, kind.troubled, word, commit, "the index is current before the stop")
+    case.check("the first service ends cleanly", service.stop() == 0)
     if isinstance(service, Mcp):
+        # Only now, so that the next start has something to do and this stop
+        # cannot cut off the publication of an index.
         word, commit = case.push(writer.url)
         writer.stop()
-    case.check("the first service ends cleanly", service.stop() == 0)
     saved = (folder / "checkpoint").read_bytes()
     for remains in (b"", saved[: len(saved) // 2]):
         unfinished = folder / "checkpoint.next"
@@ -487,6 +494,11 @@ def main() -> int:
     parser.add_argument("--hold-seconds", type=float, default=60.0)
     parser.add_argument("--patience", type=float, default=90.0, help="seconds for an index to catch up")
     parser.add_argument("--only", action="append", choices=sorted(CASES))
+    parser.add_argument(
+        "--small-root", type=Path,
+        help="folder with a private file system of 64 KiB for each full-disk case, named "
+        "<service>-<format>; without it bwrap makes them",
+    )
     parser.add_argument("--summary", type=Path, required=True)
     parser.add_argument("--ndjson", type=Path, required=True)
     args = parser.parse_args()

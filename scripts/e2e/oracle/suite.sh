@@ -50,7 +50,7 @@ oracle_suite() {
   local -a args=()
   for name in FGE_SEED FGE_SCHEDULE FGE_FAILPOINT FGE_ATTEMPT FGE_KEEP_TEMP \
       FGE_TARGET FGE_PROFILE FGE_RELEASE_PROFILE FGE_FEATURES FGE_REVISION_DIRTY \
-      FGE_LADDER_FG_SHA FGIT_STOCK_TRANSPORT_FOCUS FG_SOURCE CARGO_TARGET_DIR \
+      FGE_LADDER_FG_SHA FGIT_PLANT FGIT_STOCK_TRANSPORT_FOCUS FG_SOURCE CARGO_TARGET_DIR \
       FG_BENCH_{AUTHORITY_DECISIONS,CACHE_STATE,CORPUS_COMMITS,CORPUS_FILES,CORPUS_LINES} \
       FG_BENCH_{OPERATION,PYTHON,SAMPLES,SHA256SUM,SOURCE_REVISION,SOURCE_TREE,STALE_BEHIND} \
       FG_E2E_{LARGE_PUSH,REUSE_FETCHES,REUSE_TRACED_FETCHES} \
@@ -68,7 +68,7 @@ oracle_suite() {
   if [[ -z ${FG_MCP_BIN:-} && -n ${FG_BIN:-} && -x "$(dirname "$FG_BIN")/fg-mcp" ]]; then
     FG_MCP_BIN="$(dirname "$FG_BIN")/fg-mcp"
   fi
-  for name in FG_BIN FG_MCP_BIN OLD_FG_BIN FG_BENCH_FG_BINARY FG_BENCH_DRIVER_BINARY FGE_NODE FGE_CHROME; do
+  for name in FG_BIN FG_MCP_BIN OLD_FG_BIN UNSEEN_END_FG_BIN FG_BENCH_FG_BINARY FG_BENCH_DRIVER_BINARY FGE_NODE FGE_CHROME; do
     [[ -n ${!name:-} ]] || continue
     file=$(realpath -ms -- "${!name}")
     if [[ -f $file && -x $file ]]; then
@@ -93,6 +93,12 @@ oracle_suite() {
   fi
   if [[ -L $repo/web/out ]] && file=$(realpath -e -- "$repo/web/out" 2>/dev/null); then
     args+=(--ro-bind "$file" "$file")
+  fi
+  # This suite fills up a disk for real, and nothing inside can mount one.
+  if [[ ${suite##*/} == index_maintenance_outage.sh ]]; then
+    for name in http-sha1 http-sha256 mcp-sha1 mcp-sha256; do
+      args+=(--perms 0700 --size 65536 --tmpfs "/run/small/$name")
+    done
   fi
   # Some helpers clear GIT_* when constructing a clean client environment.
   # Restore the oracle's configure prefix inside the namespace so even
