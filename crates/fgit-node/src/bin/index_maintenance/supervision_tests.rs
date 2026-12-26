@@ -49,8 +49,10 @@ impl Scratch {
     }
 }
 impl Drop for Scratch {
+    /// Must not panic: after a failed setup that would end the whole test
+    /// program and hide the results of all other tests.
     fn drop(&mut self) {
-        self.set_mode(0o700);
+        let _ = fs::set_permissions(self.progress(), fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
