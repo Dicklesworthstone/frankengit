@@ -53,7 +53,7 @@ pub(super) fn format_check_receipt(receipt: &CheckReceipt) -> String {
             "\"network_policy\":{},\"is_isolated\":{},\"satisfies_isolated_policy\":{},",
             "\"outcome\":{},\"logical_order\":{},\"containment\":{},\"processes_reaped\":{},",
             "\"revoked_secrets\":{},\"artifact_count\":{},",
-            "\"usage\":{{\"cpu_micros\":{},\"memory_bytes\":{},\"disk_bytes\":{},",
+            "\"usage\":{{\"cpu_micros\":{},\"memory_bytes\":{},\"memory_bytes_basis\":\"largest_single_process_vm_hwm_sampled\",\"disk_bytes\":{},",
             "\"network_bytes\":{},\"processes\":{},\"wall_clock_millis\":{}}}}}"
         ),
         quote(receipt.receipt_format().token()),

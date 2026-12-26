@@ -26,7 +26,7 @@ use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_resource::kinds::{ContainmentClass, ExitClass, RunnerReaped};
 use fgit_runner::output_store::{
     DetachedOutputStore, FileOutputStore, OutputStoreLimits, OutputStorePin, OutputStoreRefusal,
-    OutputStoreScope, RetainedOutputExecution,
+    OutputStoreScope, RetainedOutputExecution, decode_retained_receipt, encode_retained_receipt,
 };
 use fgit_runner::workflow::{JobOutcome, JobReport, StepProcessUsage};
 use fgit_runner::{
@@ -409,7 +409,7 @@ pub(super) fn find_retained_execution_by_receipt_digest(
             return Ok(Some(found.clone()));
         }
     }
-    Ok(None)
+    read_receipt_sidecar(&dir, &trust, receipt_digest, live)
 }
 
 /// Moves a damaged or unwanted output-store directory aside to a sibling
@@ -902,6 +902,28 @@ impl RunOutputStoreSession {
                 }
             }
             self.stash_detached(store);
+            // A repeated run with the same (trust, capsule, step) can produce a
+            // distinct CheckReceipt digest (e.g. different measured CPU/wall
+            // time). Retain it in the immutable receipts/ sidecar so `fg
+            // artifact inspect` still resolves the exact producing receipt.
+            let exec_run_id =
+                match ExecutionRunId::parse(&format!("run-{}-j{job_index:03}", hex(&run_id))) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Ok(self.mark_unavailable(format!("output store run id: {error}")));
+                    }
+                };
+            if let Some(reason) = persist_receipt_sidecar_locked(
+                &self.dir,
+                &trust,
+                capsule,
+                exec_run_id,
+                receipt,
+                self.limits,
+                live,
+            )? {
+                return Ok(self.mark_unavailable(reason));
+            }
             return Ok(OutputStoreRecordOutcome::Recorded(pin));
         }
 
@@ -996,6 +1018,81 @@ impl RunOutputStoreSession {
                 error,
             ))),
         }
+    }
+
+    /// Persists an immutable, content-addressed, trust-domain-bound
+    /// [`CheckReceipt`] sidecar (`receipts/<receipt_digest_hex>.fgrc`) without
+    /// writing into [`FileOutputStore`] cache state.
+    ///
+    /// Used for non-succeeded runs (failed, cancelled, timed-out) and companion
+    /// log receipts on jobs that also captured artifacts, so `fg artifact
+    /// inspect` always resolves the exact producing receipt while keeping cache
+    /// reuse journals strictly limited to succeeded primary records.
+    pub(super) fn record_receipt_sidecar(
+        &mut self,
+        run_id: [u8; 16],
+        job_index: usize,
+        capsule: &BuildInputCapsule,
+        receipt: &CheckReceipt,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
+        if !live() {
+            return Err("request stopped before receipt sidecar persistence".into());
+        }
+        if let RunOutputStoreState::Unavailable { reason } = &self.state {
+            return Ok(Some(reason.clone()));
+        }
+        let trust = match RunnerText::parse("trust_domain", &self.trust_domain) {
+            Ok(text) => TrustDomain::new(text),
+            Err(error) => {
+                let reason = format!("runner trust domain: {error}");
+                self.mark_unavailable(reason.clone());
+                return Ok(Some(reason));
+            }
+        };
+        if let Err(error) = ensure_private_directory(&self.artifact_root, &self.dir) {
+            if !live() {
+                return Err(error);
+            }
+            self.mark_unavailable(error.clone());
+            return Ok(Some(error));
+        }
+        let _dir_lock = match acquire_store_lock(&self.dir, true, false, live) {
+            Ok(lock) => lock,
+            Err(OutputStoreRefusal::Cancelled) => {
+                return Err("request stopped waiting for output store lock".into());
+            }
+            Err(OutputStoreRefusal::LockUnavailable) => {
+                return Ok(Some(format_custody_omission(
+                    "lock output store for receipt sidecar",
+                    OutputStoreRefusal::LockUnavailable,
+                )));
+            }
+            Err(refusal) => {
+                let reason =
+                    format_custody_omission("lock output store for receipt sidecar", refusal);
+                self.mark_unavailable(reason.clone());
+                return Ok(Some(reason));
+            }
+        };
+        let exec_run_id =
+            match ExecutionRunId::parse(&format!("run-{}-j{job_index:03}", hex(&run_id))) {
+                Ok(id) => id,
+                Err(error) => {
+                    let reason = format!("output store run id: {error}");
+                    self.mark_unavailable(reason.clone());
+                    return Ok(Some(reason));
+                }
+            };
+        persist_receipt_sidecar_locked(
+            &self.dir,
+            &trust,
+            capsule,
+            exec_run_id,
+            receipt,
+            self.limits,
+            live,
+        )
     }
 
     fn stash_detached(&mut self, store: FileOutputStore) {
@@ -1978,4 +2075,165 @@ fn write_pin_atomic(
         return Err(format!("persist output store pin: {error}"));
     }
     Ok(())
+}
+
+fn persist_receipt_sidecar_locked(
+    dir: &Path,
+    trust: &TrustDomain,
+    capsule: &BuildInputCapsule,
+    run_id: ExecutionRunId,
+    receipt: &CheckReceipt,
+    limits: OutputStoreLimits,
+    live: &dyn Fn() -> bool,
+) -> Result<Option<String>, String> {
+    if !live() {
+        return Err("request stopped before receipt sidecar write".into());
+    }
+    let receipt_digest = check_receipt_digest(receipt);
+    let receipt_hex = hex(receipt_digest.bytes().as_bytes());
+    let receipts_dir = dir.join("receipts");
+    match fs::symlink_metadata(&receipts_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&receipts_dir) {
+                return Ok(Some(format!("create receipt sidecar directory: {error}")));
+            }
+            if let Err(error) = File::open(dir).and_then(|d| d.sync_all()) {
+                return Ok(Some(format!(
+                    "sync output store directory after creating receipts/: {error}"
+                )));
+            }
+        }
+        Err(error) => {
+            return Ok(Some(format!("inspect receipt sidecar directory: {error}")));
+        }
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || (meta.mode() & 0o077) != 0 {
+                return Ok(Some(
+                    "receipt sidecar directory must be a private 0700 directory".into(),
+                ));
+            }
+        }
+    }
+
+    let execution =
+        match RetainedOutputExecution::new(trust, capsule.clone(), run_id, receipt.clone()) {
+            Ok(execution) => execution,
+            Err(refusal) => {
+                return Ok(Some(format_custody_omission(
+                    "validate receipt sidecar",
+                    refusal,
+                )));
+            }
+        };
+    let encoded = match encode_retained_receipt(trust, &execution, limits, live) {
+        Ok(bytes) => bytes,
+        Err(OutputStoreRefusal::Cancelled) => {
+            return Err("request stopped while encoding receipt sidecar".into());
+        }
+        Err(refusal) => {
+            return Ok(Some(format_custody_omission(
+                "encode receipt sidecar",
+                refusal,
+            )));
+        }
+    };
+
+    let final_path = receipts_dir.join(format!("{receipt_hex}.fgrc"));
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta) => {
+            if meta.file_type().is_file()
+                && (meta.mode() & 0o077) == 0
+                && meta.nlink() == 1
+                && meta.len() == encoded.len() as u64
+                && fs::read(&final_path).ok().as_deref() == Some(encoded.as_slice())
+            {
+                return Ok(None);
+            }
+            return Ok(Some(
+                "existing receipt sidecar file conflicts with verified receipt bytes; run `fg artifact quarantine-output-store` to set aside the damaged store".into(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Ok(Some(format!("inspect receipt sidecar file: {error}")));
+        }
+    }
+
+    let seq = NEXT_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pending = receipts_dir.join(format!(
+        ".{receipt_hex}.{}.{seq}.pending",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        if !live() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "request stopped before receipt sidecar rename",
+            ));
+        }
+        fs::rename(&pending, &final_path)?;
+        File::open(&receipts_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&pending);
+        if !live() {
+            return Err(format!(
+                "request stopped persisting receipt sidecar: {error}"
+            ));
+        }
+        return Ok(Some(format!("persist receipt sidecar: {error}")));
+    }
+    Ok(None)
+}
+
+fn read_receipt_sidecar(
+    dir: &Path,
+    trust: &TrustDomain,
+    receipt_digest: Digest,
+    live: &dyn Fn() -> bool,
+) -> Result<Option<RetainedOutputExecution>, OutputStoreRefusal> {
+    if !live() {
+        return Err(OutputStoreRefusal::Cancelled);
+    }
+    let receipts_dir = dir.join("receipts");
+    match fs::symlink_metadata(&receipts_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(OutputStoreRefusal::StorageUnavailable),
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || (meta.mode() & 0o077) != 0 {
+                return Err(OutputStoreRefusal::StorageUnavailable);
+            }
+        }
+    }
+    let receipt_hex = hex(receipt_digest.bytes().as_bytes());
+    let sidecar_path = receipts_dir.join(format!("{receipt_hex}.fgrc"));
+    let limits = OutputStoreLimits::default();
+    match fs::symlink_metadata(&sidecar_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(OutputStoreRefusal::StorageUnavailable),
+        Ok(meta) => {
+            if !meta.file_type().is_file()
+                || (meta.mode() & 0o077) != 0
+                || meta.nlink() != 1
+                || meta.len() > limits.record_bytes as u64
+            {
+                return Err(OutputStoreRefusal::CorruptJournal);
+            }
+        }
+    }
+    let bytes = fs::read(&sidecar_path).map_err(|_| OutputStoreRefusal::StorageUnavailable)?;
+    let execution = decode_retained_receipt(trust, &bytes, limits, live)?;
+    if check_receipt_digest(execution.receipt()) != receipt_digest {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    Ok(Some(execution))
 }

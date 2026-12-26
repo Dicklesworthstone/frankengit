@@ -35,8 +35,8 @@ use fgit_resource::kinds::{NetworkPolicy, SandboxProfile};
 use fgit_runner::output_store::{FileOutputStore, OutputStoreLimits, OutputStoreRefusal};
 use fgit_runner::workflow::WorkflowLimits;
 use fgit_runner::{
-    DeterminismDeclaration, IsolationPolicyRefusal, ResourceMeasurement, ReuseDecision, ReuseMiss,
-    RunnerText, TrustDomain, WorkflowStepDeclaration,
+    CheckOutcome, DeterminismDeclaration, IsolationPolicyRefusal, ResourceMeasurement,
+    ReuseDecision, ReuseMiss, RunnerText, TrustDomain, WorkflowStepDeclaration,
 };
 use fgit_types::{
     DecisionOutcome, Digest, DigestBytes, GitHashAlgorithm, GitOid, PrincipalId, RefName,
@@ -1442,4 +1442,186 @@ jobs:
         "genuine active-journal truncation must still fail closed with CheckpointMismatch: {:?}",
         next_neg.artifact_logs[0].output_store_omitted_reason
     );
+}
+
+#[test]
+fn companion_log_and_failed_job_check_receipts_are_retained_and_tamper_checked() {
+    // 1. Successful job capturing BOTH a selected output and logs (doa10 point 2):
+    //    both the artifact receipt and the distinct companion log receipt must be
+    //    inspectable through find_retained_execution_by_receipt_digest.
+    let ok_workflow = "\
+name: artifact-and-log
+on: push
+jobs:
+  build:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'artifact-bytes\\n' > out.bin; printf 'log-bytes\\n'
+";
+    let ok_fixture = Fixture::new(GitHashAlgorithm::Sha256, ok_workflow);
+    let ok_root = ok_fixture.private_dir("ok-both");
+    let ok_sel = TrustedWorkflowArtifactSelection::new(b"workflow.yml", "build", b"out.bin")
+        .expect("selection");
+    let ok_cfg =
+        TrustedWorkflowArtifactConfig::new_with_logs(ok_root.clone(), vec![ok_sel], 4096, 32_768)
+            .unwrap();
+    let ok_run = ok_fixture
+        .execute(&ok_cfg, 0xc1, WorkflowLimits::default())
+        .expect("successful run with artifact and logs");
+    assert!(ok_run.succeeded());
+    assert_eq!(ok_run.artifacts.len(), 1);
+    assert_eq!(ok_run.artifact_logs.len(), 1);
+    assert_ne!(
+        ok_run.artifacts[0].check_receipt_id, ok_run.artifact_logs[0].check_receipt_id,
+        "artifact and companion log receipts carry distinct output bindings"
+    );
+    for (label, digest) in [
+        ("artifact", ok_run.artifacts[0].check_receipt_id),
+        ("companion_log", ok_run.artifact_logs[0].check_receipt_id),
+    ] {
+        let found = TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &ok_root,
+            ok_run.tenant,
+            ok_run.repository,
+            ok_run.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            digest,
+            &|| true,
+        )
+        .unwrap_or_else(|e| panic!("{label} receipt lookup failed: {e}"))
+        .unwrap_or_else(|| panic!("{label} receipt missing from custody"));
+        assert_eq!(
+            found.receipt().outcome(),
+            CheckOutcome::Succeeded,
+            "{label}"
+        );
+        assert_eq!(
+            found.receipt().sandbox_profile(),
+            SandboxProfile::UnsandboxedTrustedHost,
+            "{label}"
+        );
+        assert_eq!(
+            found.receipt().network_policy(),
+            NetworkPolicy::Unrestricted,
+            "{label}"
+        );
+        assert_eq!(
+            found.receipt().usage().network_bytes,
+            ResourceMeasurement::NotMeasured,
+            "{label}"
+        );
+    }
+
+    // 2. Failed job capturing diagnostic output and logs (doa10 point 3):
+    //    both receipts must be inspectable with outcome=Failed without creating
+    //    a FileOutputStore reuse journal entry.
+    let fail_workflow = "\
+name: failed-with-diag
+on: push
+jobs:
+  check:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf 'diag-bytes\\n' > out.bin; printf 'fail-log\\n'; exit 17
+";
+    let fail_fixture = Fixture::new(GitHashAlgorithm::Sha1, fail_workflow);
+    let fail_root = fail_fixture.private_dir("fail-both");
+    let fail_sel = TrustedWorkflowArtifactSelection::new(b"workflow.yml", "check", b"out.bin")
+        .expect("selection");
+    let fail_cfg = TrustedWorkflowArtifactConfig::new_with_logs(
+        fail_root.clone(),
+        vec![fail_sel],
+        4096,
+        32_768,
+    )
+    .unwrap();
+    let fail_run = fail_fixture
+        .execute(&fail_cfg, 0xc2, WorkflowLimits::default())
+        .expect("failed run completes with diagnostic custody");
+    assert!(!fail_run.succeeded());
+    assert_eq!(fail_run.artifacts.len(), 1);
+    assert_eq!(fail_run.artifact_logs.len(), 1);
+    assert!(fail_run.artifacts[0].output_store_pin.is_none());
+    assert!(fail_run.artifacts[0].output_store_omitted_reason.is_none());
+    assert!(fail_run.artifact_logs[0].output_store_pin.is_none());
+    assert!(
+        fail_run.artifact_logs[0]
+            .output_store_omitted_reason
+            .is_none()
+    );
+
+    let fail_scope = output_store_scope(
+        fail_run.tenant,
+        fail_run.repository,
+        fail_run.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+    );
+    let fail_store_dir = output_store_directory(&fail_root, fail_scope);
+    assert!(
+        !fail_store_dir.join("custody.fgos").exists(),
+        "failed job must never populate FileOutputStore cache journal"
+    );
+
+    for (label, digest) in [
+        ("failed_artifact", fail_run.artifacts[0].check_receipt_id),
+        ("failed_log", fail_run.artifact_logs[0].check_receipt_id),
+    ] {
+        let found = TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+            &fail_root,
+            fail_run.tenant,
+            fail_run.repository,
+            fail_run.incarnation,
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+            digest,
+            &|| true,
+        )
+        .unwrap_or_else(|e| panic!("{label} receipt lookup failed: {e}"))
+        .unwrap_or_else(|| panic!("{label} receipt missing from sidecar"));
+        assert_eq!(found.receipt().outcome(), CheckOutcome::Failed, "{label}");
+        assert_eq!(
+            found.receipt().sandbox_profile(),
+            SandboxProfile::UnsandboxedTrustedHost,
+            "{label}"
+        );
+        assert_eq!(
+            found.receipt().network_policy(),
+            NetworkPolicy::Unrestricted,
+            "{label}"
+        );
+        assert_eq!(
+            found.receipt().usage().network_bytes,
+            ResourceMeasurement::NotMeasured,
+            "{label}"
+        );
+    }
+
+    // 3. Tampering with a receipt sidecar fails closed with CorruptJournal.
+    let log_digest = fail_run.artifact_logs[0].check_receipt_id;
+    let hex_digest: String = log_digest
+        .bytes()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sidecar_path = fail_store_dir
+        .join("receipts")
+        .join(format!("{hex_digest}.fgrc"));
+    let orig = fs::read(&sidecar_path).expect("sidecar file exists");
+    let mut bad = orig.clone();
+    *bad.last_mut().unwrap() ^= 0x01;
+    fs::write(&sidecar_path, &bad).unwrap();
+    let tampered = TrustedWorkflowArtifactConfig::find_retained_execution_by_receipt_digest(
+        &fail_root,
+        fail_run.tenant,
+        fail_run.repository,
+        fail_run.incarnation,
+        TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+        log_digest,
+        &|| true,
+    );
+    assert!(matches!(
+        tampered,
+        Err(OutputStoreRefusal::CorruptJournal | OutputStoreRefusal::ReceiptBindingMismatch)
+    ));
+    fs::write(&sidecar_path, &orig).unwrap();
 }

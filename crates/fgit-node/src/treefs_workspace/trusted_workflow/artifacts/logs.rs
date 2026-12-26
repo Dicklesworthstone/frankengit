@@ -287,17 +287,20 @@ impl Collector<'_> {
             &op,
             live,
         )?;
-        // Persist successful logs-only jobs into FileOutputStore root-last
-        // (jobs that also captured selected outputs already recorded their
-        // canonical capsule receipt in capture_inner). While cache reuse is
-        // off, a damaged/unavailable store omits the record and reports why.
+        // Persist successful logs-only jobs into FileOutputStore root-last.
+        // For companion log receipts (jobs that also captured selected outputs)
+        // and non-succeeded jobs (failed/cancelled/timed-out), persist the
+        // honest CheckReceipt in the immutable content-addressed sidecar so
+        // `fg artifact inspect` resolves the exact receipt without admitting
+        // non-cacheable observations into FileOutputStore reuse state.
         let (output_store_pin, output_store_omitted_reason) = if report.outcome
             == JobOutcome::Succeeded
             && !self.jobs.iter().any(|saved| saved.job_id == report.id)
         {
             self.record_output_store_receipt(index, &report.id, &capsule, &check_receipt, live)?
         } else {
-            (None, None)
+            let omitted = self.record_receipt_sidecar(index, &capsule, &check_receipt, live)?;
+            (None, omitted)
         };
         let saved = TrustedWorkflowJobLogs {
             job_id: report.id.clone(),

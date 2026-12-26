@@ -642,6 +642,20 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Persists an immutable, tamper-checked [`CheckReceipt`] sidecar without
+    /// admitting non-cacheable observations (failed/cancelled/timed-out runs or
+    /// companion log receipts) into [`FileOutputStore`] cache state.
+    pub(super) fn record_receipt_sidecar(
+        &mut self,
+        index: usize,
+        capsule: &BuildInputCapsule,
+        receipt: &fgit_runner::CheckReceipt,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String> {
+        self.output_store
+            .record_receipt_sidecar(self.run_id, index, capsule, receipt, live)
+    }
+
     pub(super) fn selects(&self, job: &str) -> bool {
         self.session
             .config
@@ -802,14 +816,15 @@ impl<'a> Collector<'a> {
         )?;
         // 3. Persist the canonical BuildInputCapsule + CheckReceipt durably in
         //    fgit_runner::output_store::FileOutputStore (root-last, trust-scoped)
-        //    ONLY for successful jobs (matching logs.rs). While cache reuse is
-        //    off (cache_reuse_authorized == false), a damaged/unavailable
-        //    output store omits the store record and reports why instead of
-        //    turning a successful job into a failed/refused one.
+        //    ONLY for successful jobs (matching logs.rs). For failed/cancelled/
+        //    timed-out jobs, persist the honest CheckReceipt as an immutable
+        //    content-addressed sidecar so `fg artifact inspect` shows the real
+        //    terminal outcome and measurements without polluting reuse state.
         let (output_store_pin, output_store_omitted_reason) = if outcome == JobOutcome::Succeeded {
             self.record_output_store_receipt(index, job, &capsule, &check_receipt, live)?
         } else {
-            (None, None)
+            let omitted = self.record_receipt_sidecar(index, &capsule, &check_receipt, live)?;
+            (None, omitted)
         };
         let saved = TrustedWorkflowJobArtifacts {
             job_id: job.to_owned(),

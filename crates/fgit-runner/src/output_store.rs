@@ -118,6 +118,21 @@ pub struct RetainedOutputExecution {
     receipt: CheckReceipt,
 }
 impl RetainedOutputExecution {
+    /// Constructs a verified retained execution after checking that `receipt`
+    /// matches `capsule`, `trust`, and its exact canonical evidence commitment.
+    pub fn new(
+        trust: &TrustDomain,
+        capsule: BuildInputCapsule,
+        run_id: ExecutionRunId,
+        receipt: CheckReceipt,
+    ) -> Result<Self, OutputStoreRefusal> {
+        codec::validate_receipt(&capsule, trust, &receipt)?;
+        Ok(Self {
+            capsule,
+            run_id,
+            receipt,
+        })
+    }
     #[must_use]
     pub const fn capsule(&self) -> &BuildInputCapsule {
         &self.capsule
@@ -130,6 +145,31 @@ impl RetainedOutputExecution {
     pub const fn receipt(&self) -> &CheckReceipt {
         &self.receipt
     }
+}
+
+/// Encodes one verified [`RetainedOutputExecution`] into a canonical,
+/// trust-domain-bound sidecar frame (`FGRC0001`) for durable inspection of
+/// non-reusable receipts (such as failed, cancelled, timed-out, or companion
+/// log observations) without admitting them into [`FileOutputStore`] cache
+/// state.
+pub fn encode_retained_receipt(
+    trust: &TrustDomain,
+    execution: &RetainedOutputExecution,
+    limits: OutputStoreLimits,
+    live: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, OutputStoreRefusal> {
+    codec::encode_retained_receipt(trust, execution, limits, live)
+}
+
+/// Decodes and cryptographically verifies a canonical [`encode_retained_receipt`]
+/// sidecar frame against `expected_trust`.
+pub fn decode_retained_receipt(
+    expected_trust: &TrustDomain,
+    bytes: &[u8],
+    limits: OutputStoreLimits,
+    live: &dyn Fn() -> bool,
+) -> Result<RetainedOutputExecution, OutputStoreRefusal> {
+    codec::decode_retained_receipt(expected_trust, bytes, limits, live)
 }
 
 /// Storage failures never turn an unconfirmed write into reusable output.

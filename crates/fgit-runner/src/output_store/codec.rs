@@ -22,6 +22,7 @@ use fgit_resource::kinds::{
 use std::io::ErrorKind;
 
 const MAX_POLICY_STEPS: usize = 1024;
+const RECEIPT_SIDECAR_MAGIC: &[u8; 8] = b"FGRC0001";
 
 pub(super) fn validate_policy(policy: &ReusePolicy) -> Result<(), OutputStoreRefusal> {
     if policy.permitted_steps.len() > MAX_POLICY_STEPS {
@@ -237,6 +238,66 @@ pub(super) fn decode(
         return Err(OutputStoreRefusal::CorruptJournal);
     }
     Ok(operation)
+}
+
+/// Encodes one verified [`RetainedOutputExecution`] into a self-contained,
+/// canonical, trust-domain-bound sidecar payload (`FGRC0001`).
+///
+/// Used to retain honest [`CheckReceipt`] evidence for non-cacheable
+/// observations (failed/cancelled/timed-out runs and log-stream receipts
+/// companion to artifact runs) without admitting them into [`OutputStore`]
+/// reuse state.
+pub(super) fn encode_retained_receipt(
+    trust: &TrustDomain,
+    execution: &RetainedOutputExecution,
+    limits: OutputStoreLimits,
+    live: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, OutputStoreRefusal> {
+    let mut out = Output {
+        bytes: Vec::new(),
+        maximum: limits.record_bytes,
+        live,
+    };
+    let v2 = !is_v1_receipt(&execution.receipt);
+    out.raw(RECEIPT_SIDECAR_MAGIC)?;
+    out.byte(if v2 { 2 } else { 1 })?;
+    out.text(trust.name())?;
+    out.execution(execution, trust, v2)?;
+    Ok(out.bytes)
+}
+
+/// Decodes and verifies a canonical [`encode_retained_receipt`] sidecar payload
+/// against `expected_trust`, refusing trust-domain mismatches, non-canonical
+/// bytes, trailing data, or tampered evidence commitments.
+pub(super) fn decode_retained_receipt(
+    expected_trust: &TrustDomain,
+    bytes: &[u8],
+    limits: OutputStoreLimits,
+    live: &dyn Fn() -> bool,
+) -> Result<RetainedOutputExecution, OutputStoreRefusal> {
+    if bytes.len() > limits.record_bytes {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    let mut input = Input { bytes, live };
+    if input.take(RECEIPT_SIDECAR_MAGIC.len())? != RECEIPT_SIDECAR_MAGIC {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    let v2 = match input.byte()? {
+        1 => false,
+        2 => true,
+        _ => return Err(OutputStoreRefusal::CorruptJournal),
+    };
+    let trust = TrustDomain::new(input.text()?);
+    if &trust != expected_trust {
+        return Err(OutputStoreRefusal::ScopeMismatch);
+    }
+    let execution = input.execution(&trust, v2)?;
+    if !input.bytes.is_empty()
+        || encode_retained_receipt(&trust, &execution, limits, live)? != bytes
+    {
+        return Err(OutputStoreRefusal::CorruptJournal);
+    }
+    Ok(execution)
 }
 
 struct Output<'a> {

@@ -6,6 +6,7 @@ use super::super::StepProcessUsage;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group, test_kill_process, waitid,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,6 +14,9 @@ use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 const DRAIN: Duration = Duration::from_secs(3);
+const GROUP_RSS_FAST_WINDOW: Duration = Duration::from_millis(250);
+const GROUP_RSS_STEADY_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_ANCESTRY_DEPTH: usize = 64;
 const MAX_PROC_ENTRIES: usize = 16_384;
 const MAX_STAT_BYTES: usize = 4096;
 const MAX_STATUS_BYTES: usize = 16 * 1024;
@@ -37,6 +41,8 @@ pub(super) struct ProcessGroup {
     pid: Pid,
     finalized: bool,
     ownership_lost: bool,
+    started: Instant,
+    last_group_scan: Option<Instant>,
     cpu_micros: Option<u64>,
     peak_rss_bytes: Option<u64>,
 }
@@ -50,22 +56,53 @@ impl ProcessGroup {
             pid,
             finalized: false,
             ownership_lost: false,
+            started: Instant::now(),
+            last_group_scan: None,
             cpu_micros: None,
             peak_rss_bytes: None,
         }
     }
 
-    /// Samples `/proc/<pid>/status` (`VmHWM`) for the live child process.
+    /// Samples `/proc/<pid>/status` (`VmHWM`) across the live process group and
+    /// any live descendants anchored under the direct child (including children
+    /// that started a new session via `setsid`), recording the largest single
+    /// process `VmHWM` observed during polling.
     ///
     /// On Linux, a zombie releases its `mm` before reap, so sampling while the
-    /// child is running captures real peak resident memory without fabricating
-    /// values when the child exits before a sample lands.
+    /// step is running captures real peak resident memory without fabricating
+    /// values when no process had a readable `VmHWM` during polling. Processes
+    /// that exit between polls or escape both the process group and ancestry
+    /// tree cannot be observed by polling.
     pub(super) fn sample_resources(&mut self) {
         if self.finalized || self.ownership_lost {
             return;
         }
+        let now = Instant::now();
+        let scan_group = self.last_group_scan.is_none_or(|prev| {
+            let interval = if now.saturating_duration_since(self.started) < GROUP_RSS_FAST_WINDOW {
+                Duration::ZERO
+            } else {
+                GROUP_RSS_STEADY_INTERVAL
+            };
+            now.saturating_duration_since(prev) >= interval
+        });
+        if scan_group {
+            self.last_group_scan = Some(now);
+            self.sample_resources_full();
+            return;
+        }
         let pid = self.pid.as_raw_pid() as u32;
         if let Some(bytes) = read_vm_hwm_bytes(Path::new("/proc"), pid) {
+            self.peak_rss_bytes = Some(self.peak_rss_bytes.map_or(bytes, |prev| prev.max(bytes)));
+        }
+    }
+
+    fn sample_resources_full(&mut self) {
+        if self.finalized || self.ownership_lost {
+            return;
+        }
+        let leader = self.pid.as_raw_pid() as u32;
+        if let Some(bytes) = sample_step_peak_rss_bytes(Path::new("/proc"), leader) {
             self.peak_rss_bytes = Some(self.peak_rss_bytes.map_or(bytes, |prev| prev.max(bytes)));
         }
     }
@@ -147,6 +184,7 @@ impl ProcessGroup {
     /// leader waitable while checking that remaining group members stopped.
     /// Zombies count as stopped, NOT as descendants reaped by this owner.
     pub(super) fn terminate(&mut self) -> io::Result<ExitStatus> {
+        self.sample_resources_full();
         let end = Instant::now() + DRAIN;
         let result = self.drain(end);
         self.finalized = true;
@@ -207,7 +245,7 @@ impl ProcessGroup {
         // final kernel CPU accounting (and last-chance VmHWM) while the zombie
         // still anchors its PID, before try_wait releases it.
         let pid = self.pid.as_raw_pid() as u32;
-        self.sample_resources();
+        self.sample_resources_full();
         if let Some(cpu_micros) = read_cpu_micros(Path::new("/proc"), pid) {
             self.cpu_micros = Some(cpu_micros);
         }
@@ -402,9 +440,13 @@ fn status_group(bytes: &[u8], expected: u32) -> io::Result<u32> {
 }
 
 fn read_stat(path: &Path, pid: u32) -> io::Result<(u32, u8)> {
+    read_stat_ppid_group(path, pid).map(|(_, group, state)| (group, state))
+}
+
+fn read_stat_ppid_group(path: &Path, pid: u32) -> io::Result<(u32, u32, u8)> {
     let mut bytes = [0; MAX_STAT_BYTES + 1];
     let len = read_proc_file(path, &mut bytes, "process stat limit exceeded")?;
-    stat(&bytes[..len], pid)
+    stat_ppid_group(&bytes[..len], pid)
 }
 
 fn read_proc_file(path: &Path, bytes: &mut [u8], limit: &'static str) -> io::Result<usize> {
@@ -421,7 +463,12 @@ fn read_proc_file(path: &Path, bytes: &mut [u8], limit: &'static str) -> io::Res
     Err(io::Error::other(limit))
 }
 
+#[cfg(test)]
 fn stat(bytes: &[u8], expected: u32) -> io::Result<(u32, u8)> {
+    stat_ppid_group(bytes, expected).map(|(_, group, state)| (group, state))
+}
+
+fn stat_ppid_group(bytes: &[u8], expected: u32) -> io::Result<(u32, u32, u8)> {
     let bad = || io::Error::other("invalid process stat identity");
     let start = bytes.windows(2).position(|p| p == b" (").ok_or_else(bad)?;
     let pid = std::str::from_utf8(&bytes[..start])
@@ -440,12 +487,74 @@ fn stat(bytes: &[u8], expected: u32) -> io::Result<(u32, u8)> {
         .split(|b| b.is_ascii_whitespace())
         .filter(|s| !s.is_empty());
     let state = fields.next().filter(|s| s.len() == 1).ok_or_else(bad)?[0];
-    fields.next().ok_or_else(bad)?;
+    let ppid = std::str::from_utf8(fields.next().ok_or_else(bad)?)
+        .map_err(|_| bad())?
+        .parse::<u32>()
+        .map_err(|_| bad())?;
     let group = std::str::from_utf8(fields.next().ok_or_else(bad)?)
         .map_err(|_| bad())?
         .parse::<u32>()
         .map_err(|_| bad())?;
-    Ok((group, state))
+    Ok((ppid, group, state))
+}
+
+fn sample_step_peak_rss_bytes(root: &Path, leader: u32) -> Option<u64> {
+    let mut peak = read_vm_hwm_bytes(root, leader);
+    let Ok(entries) = fs::read_dir(root) else {
+        return peak;
+    };
+    let mut relations: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for (count, entry) in entries.enumerate() {
+        if count >= MAX_PROC_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        if let Ok((ppid, group, _state)) = read_stat_ppid_group(&entry.path().join("stat"), pid) {
+            relations.insert(pid, (ppid, group));
+        }
+    }
+    let mut members: BTreeSet<u32> = BTreeSet::new();
+    members.insert(leader);
+    for (&pid, &(_ppid, group)) in &relations {
+        if pid == leader || group == leader || is_descendant_of(pid, leader, &relations) {
+            members.insert(pid);
+        }
+    }
+    for pid in members {
+        if let Some(bytes) = read_vm_hwm_bytes(root, pid) {
+            peak = Some(peak.map_or(bytes, |prev| prev.max(bytes)));
+        }
+    }
+    peak
+}
+
+fn is_descendant_of(pid: u32, ancestor: u32, relations: &BTreeMap<u32, (u32, u32)>) -> bool {
+    let mut current = pid;
+    for _ in 0..MAX_ANCESTRY_DEPTH {
+        let Some(&(ppid, _group)) = relations.get(&current) else {
+            return false;
+        };
+        if ppid == 0 || ppid == current {
+            return false;
+        }
+        if ppid == ancestor {
+            return true;
+        }
+        current = ppid;
+    }
+    false
 }
 
 fn read_vm_hwm_bytes(root: &Path, pid: u32) -> Option<u64> {
@@ -585,6 +694,56 @@ mod tests {
         auxv.extend_from_slice(&(0_usize).to_ne_bytes());
         assert_eq!(parse_auxv_clk_tck(&auxv), Some(100));
         assert!(read_clock_ticks_per_second(Path::new("/proc")).is_some_and(|hz| hz > 0));
+    }
+
+    #[test]
+    fn sample_step_peak_rss_observes_group_and_setsid_descendants_excluding_unrelated_processes() {
+        let root = std::env::temp_dir().join(format!(
+            "fg-group-rss-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let write_proc = |pid: u32, ppid: u32, pgrp: u32, state: char, hwm_kib: Option<u64>| {
+            let dir = root.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("stat"),
+                format!("{pid} (proc{pid}) {state} {ppid} {pgrp} {pgrp} 0\n"),
+            )
+            .unwrap();
+            let mut status = format!("Name:\tproc{pid}\nPid:\t{pid}\n");
+            if let Some(kib) = hwm_kib {
+                status.push_str(&format!("VmHWM:\t{kib} kB\n"));
+            }
+            fs::write(dir.join("status"), status).unwrap();
+        };
+
+        // Direct shell leader (2 MiB) + same-PGID child (400 MiB) + unrelated host proc (8 GiB).
+        write_proc(100, 1, 100, 'S', Some(2_048));
+        write_proc(101, 100, 100, 'R', Some(409_600));
+        write_proc(999, 1, 999, 'S', Some(8 * 1024 * 1024));
+        assert_eq!(
+            sample_step_peak_rss_bytes(&root, 100),
+            Some(409_600 * 1024),
+            "must observe child VmHWM instead of only shell leader, and ignore unrelated host PIDs"
+        );
+
+        // Add a setsid grandchild (its own PGID 202, parent 101 -> 100) using 420 MiB.
+        write_proc(202, 101, 202, 'R', Some(430_080));
+        assert_eq!(
+            sample_step_peak_rss_bytes(&root, 100),
+            Some(430_080 * 1024),
+            "must observe live setsid descendant anchored to the step leader"
+        );
+
+        // A zombie-only leader with no VmHWM reports None (not_measured), never 0.
+        write_proc(300, 1, 300, 'Z', None);
+        assert_eq!(sample_step_peak_rss_bytes(&root, 300), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

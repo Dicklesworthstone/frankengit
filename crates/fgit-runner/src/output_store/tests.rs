@@ -1459,3 +1459,59 @@ fn detach_reattach_releases_lock_catches_up_incrementally_and_open_readonly_shar
         Err(OutputStoreRefusal::CheckpointMismatch)
     ));
 }
+
+#[test]
+fn retained_receipt_sidecar_codec_roundtrips_all_outcomes_and_refuses_tamper_or_wrong_trust() {
+    let input = capsule("sidecar-receipts");
+    for (order, exit) in [
+        (1_u64, ExitClass::Succeeded),
+        (2, ExitClass::Failed),
+        (3, ExitClass::Cancelled),
+        (4, ExitClass::ResourceCeiling),
+    ] {
+        let original = execute(&input, order, Ok(observation(&["diag"], exit)));
+        let execution = RetainedOutputExecution::new(
+            &trust(),
+            input.clone(),
+            run("sidecar-run"),
+            original.clone(),
+        )
+        .expect("valid receipt constructs retained execution");
+        let encoded =
+            encode_retained_receipt(&trust(), &execution, OutputStoreLimits::default(), &|| true)
+                .expect("encode retained receipt sidecar");
+        let decoded =
+            decode_retained_receipt(&trust(), &encoded, OutputStoreLimits::default(), &|| true)
+                .expect("decode retained receipt sidecar");
+        assert_eq!(decoded.receipt(), &original);
+        assert_eq!(decoded.capsule(), &input);
+
+        // Wrong trust domain fails closed with ScopeMismatch.
+        let other_trust = TrustDomain::new(RunnerText::parse("trust", "other-domain").unwrap());
+        assert_eq!(
+            decode_retained_receipt(
+                &other_trust,
+                &encoded,
+                OutputStoreLimits::default(),
+                &|| true,
+            ),
+            Err(OutputStoreRefusal::ScopeMismatch)
+        );
+
+        // Any tampered byte fails closed with CorruptJournal (or ReceiptBindingMismatch).
+        let mut tampered = encoded.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        assert!(matches!(
+            decode_retained_receipt(&trust(), &tampered, OutputStoreLimits::default(), &|| true),
+            Err(OutputStoreRefusal::CorruptJournal | OutputStoreRefusal::ReceiptBindingMismatch)
+        ));
+
+        // Trailing garbage bytes fail closed with CorruptJournal.
+        let mut trailing = encoded;
+        trailing.push(0x00);
+        assert_eq!(
+            decode_retained_receipt(&trust(), &trailing, OutputStoreLimits::default(), &|| true),
+            Err(OutputStoreRefusal::CorruptJournal)
+        );
+    }
+}
