@@ -8,7 +8,7 @@ Implements `frankengit-merge-pinned-git-corpus-lzcdj`:
    bases (clean & conflicting virtual ancestors), no-final-newline, CRLF,
    binary files, empty files, and raw non-UTF-8 filenames (with permitted twins).
 2. Explicit, non-inherited Git rename settings (`merge.renames=true`,
-   `merge.renameLimit=1000`, `merge.directoryRenames=true`) executed through
+   `merge.renameLimit=1000`, `merge.directoryRenames=conflict`) executed through
    `scripts/e2e/oracle/oracle.sh` (`git-2.54.0` inside Bubblewrap).
 3. Imports each repository ONCE into `fg` and runs `fg merge prepare` across
    all declared profiles, classifying every `(case, format, profile)` cell into
@@ -57,57 +57,62 @@ GIT_MERGE_CONFIG: dict[str, str] = {
     "merge.directoryRenames": "conflict",
 }
 
-# Curated list of public repositories and real two-parent merge commits for
+# Curated list of public repositories and verified real two-parent merge commits
+# (each with two parents, one merge base, and changes on both sides) for
 # offline/local replay when clones are supplied via `--public-repo-root <dir>`.
 PUBLIC_REAL_MERGE_CORPUS: list[dict[str, Any]] = [
     {
         "name": "flask",
         "upstream": "https://github.com/pallets/flask",
         "merge_commits": [
-            "623b2a3f668c9a8b8c04d34f9f1a68e13a9f7432",
-            "8d9519df09f65f267d6a5bc080119070720092a3",
-            "3d719f35f143f291c3480910f9d4c05f1895f3f7",
+            "6b054f8f3876ff4c31580b014d344c4cf491059d",
+            "bca18041b055102857a7e8a12f8694fddda9571b",
+            "6a2f545bfd8ed31e19066a299296917e034aca58",
         ],
     },
     {
         "name": "requests",
         "upstream": "https://github.com/psf/requests",
         "merge_commits": [
-            "79b74ef704dc0d804937c0d015c5e9c3b02b79bd",
-            "147c8511ddbfa5e8f71bbf5c18ede0c4ceb3bba4",
-            "f8484f3750c27c63a159f6e5950042f1289b995e",
+            "9b6c62e235429eeaa059544d1516d5e0c58c9a7f",
+            "85ec7d759e1442e074b2eac59f9527e645ab8f6e",
+            "6a74c70a3ab00435281bf70f8be581a6f9e0419d",
         ],
     },
     {
         "name": "click",
         "upstream": "https://github.com/pallets/click",
         "merge_commits": [
-            "542f6f0f023c6c634a4b357905b98b780a8d7130",
-            "7a6b249a16f227894331d6b80a619572916c08a9",
+            "843879880e94023317699ac2e85e5f7a44fb1b68",
+            "9f63c3b477d444245b0cc21ac23c28f6e8f4c385",
+            "0a9c496967e5e021a2d1831b7c80d2761dda687a",
         ],
     },
     {
         "name": "jinja",
         "upstream": "https://github.com/pallets/jinja",
         "merge_commits": [
-            "9f0796d38f70a1b86d60559c766d323192f02b92",
-            "51d6812f6215c9561c7224b6067f12775f447751",
+            "3fd91e4d11bdd131d8c12805177dbe74d85e7b82",
+            "186aa82f7e385c9c796e47cec83cc289c3cbe497",
+            "5dcc676e88997352a8b1b5fbd7aa6b6f3bd1ee4f",
         ],
     },
     {
         "name": "werkzeug",
         "upstream": "https://github.com/pallets/werkzeug",
         "merge_commits": [
-            "e4f12e67141f64d6d16d305c025d5f72e711f404",
-            "7e3e37c2d77b6f261ef4f1005a8d67f5878440e9",
+            "4032d5c198e85086f1379f694a4b59e8400dbad0",
+            "b43ad6ec8679d20a778e93b1a9e852c1e2937f2a",
+            "efa80bff0ac50824ea4f7d848a10001cc614c893",
         ],
     },
     {
         "name": "markupsafe",
         "upstream": "https://github.com/pallets/markupsafe",
         "merge_commits": [
-            "3799b7f7c2f34329891f2a794c425f1325027f8c",
-            "118a4317f621968f404721861c3d291124f27c10",
+            "dfd4dafebf38ef3be9dd90168cc590b72ba53a6c",
+            "d2bb5bdc882d091f2b9a2b819b61aba17cc461b7",
+            "f197e448d704b0b70f63250cabf6c79581970b45",
         ],
     },
 ]
@@ -1159,6 +1164,7 @@ class CorpusRunner:
         if fmt not in ("sha1", "sha256"):
             fmt = "sha1"
 
+        strict_explicit = commit_ids is not None
         if commit_ids is not None:
             candidates = list(commit_ids)
         else:
@@ -1183,24 +1189,43 @@ class CorpusRunner:
         both_sides_files: list[dict[str, Any]] = []
 
         for merge_oid in candidates:
-            if len(replayed_merges) >= max_merges:
+            if not strict_explicit and len(replayed_merges) >= max_merges:
                 break
             p_res = self._pinned_git_ro(repo_path, ["rev-list", "--parents", "-n", "1", merge_oid])
             if p_res.returncode != 0:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"explicit merge commit {merge_oid} not found in {repo_path}: "
+                        f"{p_res.stderr.decode(errors='replace').strip()}"
+                    )
                 skipped_unreadable += 1
                 continue
             tokens = p_res.stdout.decode("ascii").strip().split()
             if len(tokens) != 3:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"explicit commit {merge_oid} in {repo_path} is not a two-parent merge "
+                        f"(observed {max(0, len(tokens) - 1)} parent(s))"
+                    )
                 skipped_unreadable += 1
                 continue
             _, p1, p2 = tokens
 
             mb_res = self._pinned_git_ro(repo_path, ["merge-base", "--all", p1, p2])
             if mb_res.returncode != 0:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"merge-base failed for explicit merge commit {merge_oid} in {repo_path}: "
+                        f"{mb_res.stderr.decode(errors='replace').strip()}"
+                    )
                 skipped_unreadable += 1
                 continue
             bases = [line.strip() for line in mb_res.stdout.decode("ascii").splitlines() if line.strip()]
             if len(bases) != 1:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"explicit merge commit {merge_oid} in {repo_path} has {len(bases)} merge bases (expected 1)"
+                    )
                 skipped_multi_base += 1
                 continue
             base_oid = bases[0]
@@ -1210,14 +1235,26 @@ class CorpusRunner:
                 repo_path, ["rev-parse", f"{base_oid}^{{tree}}", f"{p1}^{{tree}}", f"{p2}^{{tree}}"]
             )
             if t_res.returncode != 0:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"rev-parse trees failed for explicit merge commit {merge_oid} in {repo_path}"
+                    )
                 skipped_unreadable += 1
                 continue
             t_lines = [line.strip() for line in t_res.stdout.decode("ascii").splitlines() if line.strip()]
             if len(t_lines) != 3:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"unexpected tree count ({len(t_lines)}) for explicit merge commit {merge_oid} in {repo_path}"
+                    )
                 skipped_unreadable += 1
                 continue
             base_tree_oid, p1_tree_oid, p2_tree_oid = t_lines
             if p1_tree_oid == base_tree_oid or p2_tree_oid == base_tree_oid or p1_tree_oid == p2_tree_oid:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"explicit merge commit {merge_oid} in {repo_path} is one-sided or identical-tree"
+                    )
                 skipped_one_sided += 1
                 continue
 
@@ -1232,8 +1269,12 @@ class CorpusRunner:
                 for mode, oid in tree_map.values():
                     if mode != "160000":
                         needed_oids.add(oid)
-            # Keep shard replay bounded on very large repos if tree exceeds 2500 files.
+            # Keep shard replay bounded on very large repos if tree exceeds 6000 blobs.
             if len(needed_oids) > 6000:
+                if strict_explicit:
+                    raise RuntimeError(
+                        f"explicit merge commit {merge_oid} in {repo_path} exceeds 6000-blob replay cap ({len(needed_oids)} blobs)"
+                    )
                 skipped_unreadable += 1
                 continue
 
@@ -1302,20 +1343,67 @@ class CorpusRunner:
         }
 
 
+def resolve_public_repo_path(public_repo_root: pathlib.Path, name: str) -> pathlib.Path:
+    """Resolve `<root>/<name>` or `<root>/<name>.git`, failing closed if absent."""
+    for candidate in (public_repo_root / name, public_repo_root / f"{name}.git"):
+        if candidate.is_dir():
+            return candidate
+    raise RuntimeError(
+        f"public corpus repository `{name}` not found under {public_repo_root} "
+        f"(checked `{name}` and `{name}.git`)"
+    )
+
+
+def run_public_real_merge_corpus(
+    runner: CorpusRunner,
+    public_repo_root: pathlib.Path,
+    corpus: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Replay every commit named in `PUBLIC_REAL_MERGE_CORPUS` from local clones, failing closed."""
+    entries = PUBLIC_REAL_MERGE_CORPUS if corpus is None else corpus
+    replays: list[dict[str, Any]] = []
+    for entry in entries:
+        repo_name = str(entry["name"])
+        commit_ids = [str(c) for c in entry["merge_commits"]]
+        repo_path = resolve_public_repo_path(public_repo_root, repo_name)
+        replay = runner.run_real_history_replay(
+            repo_path,
+            max_merges=len(commit_ids),
+            commit_ids=commit_ids,
+        )
+        if replay["replayed_count"] != len(commit_ids):
+            raise RuntimeError(
+                f"public corpus `{repo_name}` replayed {replay['replayed_count']} of "
+                f"{len(commit_ids)} required merge commits"
+            )
+        replay["corpus_source"] = "public_real_merge_corpus"
+        replay["corpus_name"] = repo_name
+        replays.append(replay)
+    return replays
+
+
 def build_report(
     *,
     runner: CorpusRunner,
     synthetic_records: list[dict[str, Any]],
     real_replays: list[dict[str, Any]],
+    public_replays: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     syn_summary = summarize_records(synthetic_records, runner.profiles)
+    pub_list = list(public_replays or [])
+    all_real_replays = list(real_replays) + pub_list
     real_records: list[dict[str, Any]] = []
-    for replay in real_replays:
+    for replay in all_real_replays:
         real_records.extend(replay["records"])
+    public_records: list[dict[str, Any]] = []
+    for replay in pub_list:
+        public_records.extend(replay["records"])
     real_summary = summarize_records(real_records, runner.profiles)
+    public_summary = summarize_records(public_records, runner.profiles)
     total_different_clean = (
         syn_summary["different_clean_tree_count"] + real_summary["different_clean_tree_count"]
     )
+    public_executed = len(pub_list) > 0
     return {
         "schema": "frankengit.merge-pinned-git-corpus.v1",
         "bead": "frankengit-merge-pinned-git-corpus-lzcdj",
@@ -1326,17 +1414,30 @@ def build_report(
         "oracle_receipt_sha256": runner.oracle_receipt_sha256,
         "git_merge_config": GIT_MERGE_CONFIG,
         "profiles": list(runner.profiles),
+        "public_real_merge_corpus_executed": public_executed,
+        "public_real_merge_corpus_note": (
+            f"replayed {sum(r['replayed_count'] for r in pub_list)} explicit merges across {len(pub_list)} public repositories"
+            if public_executed
+            else "public real merge corpus did not run (--public-repo-root was not supplied)"
+        ),
         "public_real_merge_corpus_manifest": PUBLIC_REAL_MERGE_CORPUS,
+        "public_real_merge_corpus": {
+            "executed": public_executed,
+            "repository_count": len(pub_list),
+            "replayed_merges": sum(r["replayed_count"] for r in pub_list),
+            "record_count": len(public_records),
+            "summary": public_summary,
+        },
         "synthetic": {
             "record_count": len(synthetic_records),
             "summary": syn_summary,
             "records": synthetic_records,
         },
         "real_history": {
-            "replay_count": len(real_replays),
+            "replay_count": len(all_real_replays),
             "record_count": len(real_records),
             "summary": real_summary,
-            "replays": real_replays,
+            "replays": all_real_replays,
         },
         "different_clean_tree_count": total_different_clean,
         "passed": total_different_clean == 0 and len(synthetic_records) > 0,
@@ -1372,6 +1473,11 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Optional local Git repository path(s) for real-history merge replay",
     )
+    parser.add_argument(
+        "--public-repo-root",
+        default=None,
+        help="Optional directory containing local clones (<name> or <name>.git) for PUBLIC_REAL_MERGE_CORPUS replay",
+    )
     parser.add_argument("--max-real-merges", type=int, default=6)
     parser.add_argument("--real-shard-index", type=int, default=0)
     parser.add_argument("--real-shard-count", type=int, default=1)
@@ -1400,20 +1506,28 @@ def main(argv: list[str] | None = None) -> int:
     real_replays: list[dict[str, Any]] = []
     for raw_repo in args.real_repo:
         repo_path = pathlib.Path(raw_repo).resolve()
-        if repo_path.is_dir():
-            real_replays.append(
-                runner.run_real_history_replay(
-                    repo_path,
-                    max_merges=args.max_real_merges,
-                    shard_index=args.real_shard_index,
-                    shard_count=args.real_shard_count,
-                )
+        if not repo_path.is_dir():
+            raise RuntimeError(f"--real-repo directory does not exist: {repo_path}")
+        real_replays.append(
+            runner.run_real_history_replay(
+                repo_path,
+                max_merges=args.max_real_merges,
+                shard_index=args.real_shard_index,
+                shard_count=args.real_shard_count,
             )
+        )
+    public_replays: list[dict[str, Any]] = []
+    if args.public_repo_root:
+        public_root = pathlib.Path(args.public_repo_root).resolve()
+        if not public_root.is_dir():
+            raise RuntimeError(f"--public-repo-root directory does not exist: {public_root}")
+        public_replays = run_public_real_merge_corpus(runner, public_root)
 
     report = build_report(
         runner=runner,
         synthetic_records=synthetic_records,
         real_replays=real_replays,
+        public_replays=public_replays,
     )
     report_path = pathlib.Path(args.report_out).resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1424,10 +1538,15 @@ def main(argv: list[str] | None = None) -> int:
         "",
         f"- `fg_sha256`: `{runner.fg_digest}`",
         f"- `git_merge_config`: `{json.dumps(GIT_MERGE_CONFIG, sort_keys=True)}`",
+        f"- `public_real_merge_corpus_executed`: `{report['public_real_merge_corpus_executed']}` ({report['public_real_merge_corpus_note']})",
         f"- `different_clean_tree_count`: `{report['different_clean_tree_count']}`",
         "",
         render_markdown_table("Synthetic Whole-Tree Corpus (SHA-1 + SHA-256)", report["synthetic"]["summary"]),
     ]
+    if public_replays:
+        md_parts.append(
+            render_markdown_table("Public Real-Merge Corpus Replay", report["public_real_merge_corpus"]["summary"])
+        )
     if real_replays:
         md_parts.append(
             render_markdown_table("Real-History Merge Replay", report["real_history"]["summary"])
@@ -1444,6 +1563,8 @@ def main(argv: list[str] | None = None) -> int:
                 "seed": runner.seed,
                 "synthetic_records": len(synthetic_records),
                 "real_records": report["real_history"]["record_count"],
+                "public_real_merge_corpus_executed": report["public_real_merge_corpus_executed"],
+                "public_replayed_merges": report["public_real_merge_corpus"]["replayed_merges"],
                 "different_clean_tree_count": report["different_clean_tree_count"],
                 "steps_logged": runner.steps,
             },

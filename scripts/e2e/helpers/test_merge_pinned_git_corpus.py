@@ -4,8 +4,15 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
+import sys
 import tempfile
+import types
 import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.e2e.helpers import merge_pinned_git_corpus as corpus
 
@@ -146,6 +153,76 @@ class TestMergePinnedGitCorpus(unittest.TestCase):
         self.assertNotIn(corpus.TENANT, redacted)
         self.assertNotIn(corpus.REPO_ID, redacted)
         self.assertNotIn(corpus.PRINCIPAL, redacted)
+
+    def test_public_corpus_manifest_and_explicit_commit_fail_closed(self) -> None:
+        self.assertEqual(len(corpus.PUBLIC_REAL_MERGE_CORPUS), 6)
+        all_ids = [cid for entry in corpus.PUBLIC_REAL_MERGE_CORPUS for cid in entry["merge_commits"]]
+        self.assertEqual(len(all_ids), 18)
+        self.assertEqual(len(set(all_ids)), 18)
+        for cid in all_ids:
+            self.assertEqual(len(cid), 40)
+            int(cid, 16)
+        self.assertIn("merge.directoryRenames=conflict", corpus.__doc__ or "")
+        self.assertEqual(corpus.GIT_MERGE_CONFIG["merge.directoryRenames"], "conflict")
+
+        with tempfile.TemporaryDirectory(prefix="lzcdj-pub-unit-") as td:
+            root = pathlib.Path(td)
+            repo = root / "sample.git"
+            corpus.init_bare_repo_structure(repo, "sha1")
+            t1 = corpus.write_raw_tree(repo, "sha1", {b"a.txt": ("100644", b"one\n")})
+            c1 = corpus.write_commit(repo, "sha1", t1, [], "root")
+            t2 = corpus.write_raw_tree(repo, "sha1", {b"a.txt": ("100644", b"two\n")})
+            c2 = corpus.write_commit(repo, "sha1", t2, [c1], "single-parent")
+            (repo / "refs" / "heads" / "main").write_text(c2 + "\n", encoding="utf-8")
+
+            self.assertEqual(corpus.resolve_public_repo_path(root, "sample"), repo)
+            with self.assertRaises(RuntimeError):
+                corpus.resolve_public_repo_path(root, "does-not-exist")
+
+            # Construct a minimal runner stub using host git to exercise explicit commit_ids validation.
+            stub = object.__new__(corpus.CorpusRunner)
+            stub.work = root
+            stub.seed = 1
+            stub.profiles = ("path-v1",)
+            stub.pinned_git_bin = pathlib.Path("/usr/bin/git")
+
+            # Missing commit ID MUST raise (never silently count skipped_unreadable).
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                stub.run_real_history_replay(repo, commit_ids=["deadbeef" * 5])
+
+            # Single-parent (non-merge) commit ID MUST raise.
+            with self.assertRaisesRegex(RuntimeError, "not a two-parent merge"):
+                stub.run_real_history_replay(repo, commit_ids=[c2])
+
+        # Verify report explicitly discloses whether the public real merge corpus ran.
+        fake_runner = types.SimpleNamespace(
+            seed=1,
+            git_sha="deadbeef",
+            fg_digest="a" * 64,
+            oracle_receipt_sha256="b" * 64,
+            profiles=("path-v1",),
+        )
+        syn = [
+            {
+                "case": "c",
+                "object_format": "sha1",
+                "profile": "path-v1",
+                "outcome": "same_tree",
+                "detail": "exact_tree_match",
+            }
+        ]
+        rep_no_pub = corpus.build_report(runner=fake_runner, synthetic_records=syn, real_replays=[])
+        self.assertFalse(rep_no_pub["public_real_merge_corpus_executed"])
+        self.assertIn("did not run", rep_no_pub["public_real_merge_corpus_note"])
+
+        rep_with_pub = corpus.build_report(
+            runner=fake_runner,
+            synthetic_records=syn,
+            real_replays=[],
+            public_replays=[{"replayed_count": 3, "records": syn}],
+        )
+        self.assertTrue(rep_with_pub["public_real_merge_corpus_executed"])
+        self.assertEqual(rep_with_pub["public_real_merge_corpus"]["replayed_merges"], 3)
 
 
 if __name__ == "__main__":
