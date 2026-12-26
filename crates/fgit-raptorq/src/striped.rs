@@ -32,15 +32,15 @@ use std::time::Duration;
 
 use asupersync::EncodingPipeline;
 use asupersync::config::EncodingConfig;
-use asupersync::decoding::{DecodingConfig, DecodingPipeline, RejectReason, SymbolAcceptResult};
-use asupersync::security::{AuthenticatedSymbol, AuthenticationTag, SecurityContext};
+use asupersync::decoding::{DecodingConfig, DecodingPipeline};
+use asupersync::security::{AuthenticationTag, SecurityContext};
 use asupersync::types::resource::{PoolConfig, SymbolPool};
 use asupersync::types::{ObjectId, ObjectParams, Symbol, SymbolId, SymbolKind};
 use fgit_crypto::{DigestHasher, GitObjectKind, Sha1Hasher, Sha256Hasher, sha256_digest};
 use fgit_object_fabric::ObjectKind;
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
 
-use crate::{ProtectedKeyMetadata, RaptorRefusal};
+use crate::{Fed, ProtectedKeyMetadata, RaptorRefusal, feed};
 
 /// Registry durable-class identifier for systematic `(k, m)` striped + chunked custody.
 pub const STRIPED_DURABLE_CLASS: &str = "DUR-002-STRIPED-V2";
@@ -118,8 +118,10 @@ impl StripeGeometry {
     /// Placing `ceil(k_symbols / k) + 2` repair symbols on each repair shard
     /// guarantees that losing ANY `m` shards (all systematic, all repair, or
     /// mixed) leaves either all `k_symbols` systematic symbols intact (zero
-    /// decode required) or at least `k_symbols + 2` symbols for deterministic
-    /// RFC 6330 reconstruction, while keeping `(k = 6, m = 2)` at `~1.41x`.
+    /// decode required) or at least `k_symbols + 2` symbols, while keeping
+    /// `(k = 6, m = 2)` at `~1.41x`. RFC 6330 does not promise that every such
+    /// set has a solution. For all block sizes and the layouts of 3 to 18
+    /// folders, `every_tolerated_loss_is_repaired` tries each loss.
     #[must_use]
     pub const fn repair_symbols_per_repair_shard(self, k_symbols: u16) -> u16 {
         let max_sys_per_shard = k_symbols.div_ceil(self.k);
@@ -952,18 +954,8 @@ pub fn decode_chunk_striped(
             if !live() {
                 return Err(RaptorRefusal::DecodeFailed);
             }
-            match decoder
-                .feed(AuthenticatedSymbol::from_parts(symbol, tag))
-                .map_err(|_| RaptorRefusal::DecodeFailed)?
-            {
-                SymbolAcceptResult::Rejected(RejectReason::AuthenticationFailed) => {
-                    return Err(RaptorRefusal::AuthenticationRejected);
-                }
-                SymbolAcceptResult::Rejected(_) => return Err(RaptorRefusal::DecodeFailed),
-                SymbolAcceptResult::BlockComplete { .. } => break,
-                SymbolAcceptResult::Accepted { .. }
-                | SymbolAcceptResult::DecodingStarted { .. }
-                | SymbolAcceptResult::Duplicate => {}
+            if feed(&mut decoder, symbol, tag)? == Fed::BlockSolved {
+                break;
             }
         }
         let decoded = decoder

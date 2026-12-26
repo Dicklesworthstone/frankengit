@@ -1055,6 +1055,45 @@ pub fn protect_segment(
     Ok(ProtectedMicrosegment { scope, symbols })
 }
 
+/// What one more symbol did for its block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fed {
+    /// The decoder keeps the symbol. The block has no solution yet.
+    Kept,
+    /// The decoder had the symbol already.
+    Duplicate,
+    /// The block is solved and needs no further symbol.
+    BlockSolved,
+}
+
+/// Gives the decoder one more symbol.
+///
+/// The decoder solves a block as soon as it has as many symbols as the block has source symbols.
+/// About one such set in a hundred has no solution (RFC 6330). The decoder then answers
+/// `InsufficientRank`, keeps what it has, and solves again with the next symbol. So this answer asks
+/// for one more symbol; it does not say that the block is lost. When the symbols run out,
+/// `into_data` refuses.
+pub(crate) fn feed(
+    decoder: &mut DecodingPipeline,
+    symbol: Symbol,
+    tag: AuthenticationTag,
+) -> Result<Fed, RaptorRefusal> {
+    match decoder
+        .feed(AuthenticatedSymbol::from_parts(symbol, tag))
+        .map_err(|_| RaptorRefusal::DecodeFailed)?
+    {
+        SymbolAcceptResult::Accepted { .. }
+        | SymbolAcceptResult::DecodingStarted { .. }
+        | SymbolAcceptResult::Rejected(RejectReason::InsufficientRank) => Ok(Fed::Kept),
+        SymbolAcceptResult::Duplicate => Ok(Fed::Duplicate),
+        SymbolAcceptResult::BlockComplete { .. } => Ok(Fed::BlockSolved),
+        SymbolAcceptResult::Rejected(RejectReason::AuthenticationFailed) => {
+            Err(RaptorRefusal::AuthenticationRejected)
+        }
+        SymbolAcceptResult::Rejected(_) => Err(RaptorRefusal::DecodeFailed),
+    }
+}
+
 /// Reconstructs into quarantine and re-verifies every original segment commitment
 /// across all registered single-block and multi-block `RaptorSegmentTier`s.
 pub fn reconstruct_microsegment(
@@ -1094,25 +1133,15 @@ pub fn reconstruct_microsegment(
         if completed[sbn_idx] {
             continue;
         }
-        let result = decoder
-            .feed(AuthenticatedSymbol::from_parts(
-                scoped.symbol.clone(),
-                scoped.tag,
-            ))
-            .map_err(|_| RaptorRefusal::DecodeFailed)?;
-        match result {
-            SymbolAcceptResult::Rejected(RejectReason::AuthenticationFailed) => {
-                return Err(RaptorRefusal::AuthenticationRejected);
-            }
-            SymbolAcceptResult::Rejected(_) => return Err(RaptorRefusal::DecodeFailed),
-            SymbolAcceptResult::Accepted { .. } | SymbolAcceptResult::DecodingStarted { .. } => {
+        match feed(&mut decoder, scoped.symbol.clone(), scoped.tag)? {
+            Fed::Kept => {
                 per_block_available[sbn_idx] = per_block_available[sbn_idx].saturating_add(1);
                 if !scoped.symbol().kind().is_source() {
                     per_block_repair[sbn_idx] = per_block_repair[sbn_idx].saturating_add(1);
                 }
             }
-            SymbolAcceptResult::Duplicate => {}
-            SymbolAcceptResult::BlockComplete { .. } => {
+            Fed::Duplicate => {}
+            Fed::BlockSolved => {
                 if !completed[sbn_idx] {
                     completed[sbn_idx] = true;
                     completed_blocks = completed_blocks.saturating_add(1);

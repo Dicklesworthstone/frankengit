@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use asupersync::EncodingPipeline;
 use asupersync::config::EncodingConfig;
-use asupersync::decoding::{DecodingConfig, DecodingPipeline, RejectReason, SymbolAcceptResult};
-use asupersync::security::{AuthenticatedSymbol, AuthenticationTag, SecurityContext};
+use asupersync::decoding::{DecodingConfig, DecodingPipeline};
+use asupersync::security::{AuthenticationTag, SecurityContext};
 use asupersync::types::resource::{PoolConfig, SymbolPool};
 use asupersync::types::{ObjectId, ObjectParams, Symbol, SymbolId, SymbolKind};
 use fgit_crypto::{
@@ -46,7 +46,7 @@ use crate::striped::{
     CHUNK_BLOCK_BYTES, MAX_CHUNK_COUNT, MAX_DECODE_SCRATCH_BYTES, StreamingObjectVerifier,
     compute_chunks_merkle_root,
 };
-use crate::{ProtectedKeyMetadata, RaptorRefusal};
+use crate::{Fed, ProtectedKeyMetadata, RaptorRefusal, feed};
 
 /// Registry durable-class identifier for Hierarchical LRC `(k, l, g)` custody.
 pub const LRC_DURABLE_CLASS: &str = "DUR-002-LRC-V3";
@@ -1352,20 +1352,8 @@ pub fn reconstruct_chunk_lrc(
             SymbolKind::Source,
         );
         let tag = security.sign_symbol_tag(&sym);
-        let auth = AuthenticatedSymbol::from_parts(sym, tag);
-        match decoder.feed(auth) {
-            Ok(SymbolAcceptResult::BlockComplete { .. }) => {
-                break;
-            }
-            Ok(
-                SymbolAcceptResult::Accepted { .. }
-                | SymbolAcceptResult::DecodingStarted { .. }
-                | SymbolAcceptResult::Duplicate,
-            ) => {}
-            Ok(SymbolAcceptResult::Rejected(RejectReason::AuthenticationFailed)) => {
-                return Err(RaptorRefusal::AuthenticationRejected);
-            }
-            _ => return Err(RaptorRefusal::DecodeFailed),
+        if feed(&mut decoder, sym, tag)? == Fed::BlockSolved {
+            break;
         }
     }
 
@@ -1399,20 +1387,8 @@ pub fn reconstruct_chunk_lrc(
             if diff != 0 {
                 return Err(RaptorRefusal::AuthenticationRejected);
             }
-            let auth = AuthenticatedSymbol::from_parts(sym, tag);
-            match decoder.feed(auth) {
-                Ok(SymbolAcceptResult::BlockComplete { .. }) => {
-                    break 'outer;
-                }
-                Ok(
-                    SymbolAcceptResult::Accepted { .. }
-                    | SymbolAcceptResult::DecodingStarted { .. }
-                    | SymbolAcceptResult::Duplicate,
-                ) => {}
-                Ok(SymbolAcceptResult::Rejected(RejectReason::AuthenticationFailed)) => {
-                    return Err(RaptorRefusal::AuthenticationRejected);
-                }
-                _ => return Err(RaptorRefusal::DecodeFailed),
+            if feed(&mut decoder, sym, tag)? == Fed::BlockSolved {
+                break 'outer;
             }
         }
     }

@@ -5,6 +5,10 @@
 //! verification (SHA-1 & SHA-256), tampered-symbol & foreign-key refusal, and
 //! cooperative cancellation tests for `DUR-002-STRIPED-V2` (`frankengit-738g`).
 
+use std::num::NonZero;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use asupersync::security::SecurityContext;
 use fgit_object_fabric::ObjectKind;
 use fgit_raptorq::{
@@ -136,6 +140,107 @@ fn stripe_6_2_storage_overhead_is_strictly_below_1_45x_and_recovers_all_28_two_d
         refused.is_err(),
         "losing 3 domains with m=2 must fail closed"
     );
+}
+
+/// The length of a chunk whose only block has `symbols` source symbols, with small symbols if possible.
+fn chunk_length_for(symbols: usize, k: usize) -> usize {
+    if symbols <= k {
+        symbols * 64
+    } else if symbols <= 64 {
+        symbols * 128 - 1
+    } else {
+        symbols * 4_096 - 1
+    }
+}
+
+/// Loses every set of up to `m` folders (`m` is 1 or 2) of one layout, for one number of source
+/// symbols. Returns how many sets were tried, and those that could not be restored.
+fn lose_every_set(geometry: StripeGeometry, symbols: usize) -> (usize, Vec<String>) {
+    let security = SecurityContext::for_testing(0xFBD4);
+    let folders = usize::from(geometry.total_shards());
+    let length = chunk_length_for(symbols, usize::from(geometry.k));
+    let payload = deterministic_blob(length, symbols as u64);
+    let (manifest, shards) = encode_object_chunked_striped(
+        GitHashAlgorithm::Sha1,
+        ObjectKind::Blob,
+        &payload,
+        geometry,
+        key_meta(1, 0xD4),
+        &security,
+        &mut || true,
+    )
+    .expect("encode");
+    let width = usize::from(manifest.chunks[0].symbol_bytes);
+    assert_eq!(length.div_ceil(width), symbols, "{geometry:?}");
+
+    let (mut tried, mut failed) = (0, Vec::new());
+    for first in 0..folders {
+        for second in first..folders {
+            if first != second && geometry.m < 2 {
+                continue;
+            }
+            tried += 1;
+            let left: Vec<DomainShardBundle> = shards[0]
+                .iter()
+                .enumerate()
+                .filter(|(folder, _)| *folder != first && *folder != second)
+                .map(|(_, shard)| shard.clone())
+                .collect();
+            let restored = decode_chunk_striped(&manifest, 0, &left, &security, &mut || true);
+            if restored.as_ref() != Ok(&payload) {
+                let why = restored.map_or_else(|e| e.to_string(), |_| "other bytes".to_owned());
+                failed.push(format!(
+                    "{}+{}, {symbols} symbols, folders {first} and {second}: {why}",
+                    geometry.k, geometry.m
+                ));
+            }
+        }
+    }
+    (tried, failed)
+}
+
+/// Whether a loss can be repaired depends on the layout, on the number of source symbols of a block
+/// and on the lost folders, but not on the content: these decide the equations. `RaptorQ` promises a
+/// solution only with a high probability. A block has at most 128 source symbols here, so all cases
+/// can be tried instead.
+fn every_tolerated_loss_is_repaired(layouts: &[(u16, u16)]) {
+    let mut work: Vec<(StripeGeometry, usize)> = Vec::new();
+    for symbols in (1..=128).rev() {
+        for (k, m) in layouts {
+            work.push((StripeGeometry::new(*k, *m).expect("layout"), symbols));
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, NonZero::get);
+    let total = Mutex::new((0, Vec::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some((geometry, symbols)) = work.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    let (tried, failed) = lose_every_set(*geometry, *symbols);
+                    let mut total = total.lock().expect("no worker panicked");
+                    total.0 += tried;
+                    total.1.extend(failed);
+                }
+            });
+        }
+    });
+    let (tried, failed) = total.into_inner().expect("no worker panicked");
+    println!("{tried} losses tried, {} not repaired", failed.len());
+    assert!(failed.is_empty(), "not repaired:\n{}", failed.join("\n"));
+}
+
+#[test]
+fn every_loss_that_three_to_eight_folders_tolerate_is_repaired() {
+    every_tolerated_loss_is_repaired(&[(2, 1), (3, 1), (4, 1), (4, 2), (5, 2), (6, 2)]);
+}
+
+#[test]
+#[ignore = "takes long without optimisation"]
+fn every_loss_that_nine_to_eighteen_folders_tolerate_is_repaired() {
+    let layouts: Vec<(u16, u16)> = (7..=16).map(|k| (k, 2)).collect();
+    every_tolerated_loss_is_repaired(&layouts);
 }
 
 #[test]

@@ -24,15 +24,15 @@
 //! substituted for another.
 
 use asupersync::EncodingPipeline;
-use asupersync::decoding::{DecodingPipeline, RejectReason, SymbolAcceptResult};
-use asupersync::security::{AuthenticatedSymbol, AuthenticationTag, SecurityContext};
+use asupersync::decoding::DecodingPipeline;
+use asupersync::security::{AuthenticationTag, SecurityContext};
 use asupersync::types::{ObjectId, ObjectParams, Symbol};
 use fgit_crypto::{
     DigestHasher, EnvelopeError, IdentityDomain, Sha256Hasher, internal_id_preimage_header,
 };
 use fgit_types::{SchemaFamily, SchemaId};
 
-use crate::{RaptorRefusal, decoding_config, encoding_config, symbol_pool};
+use crate::{Fed, RaptorRefusal, decoding_config, encoding_config, feed, symbol_pool};
 
 /// Stable coding-profile identifier named by the durable-object registry.
 pub const PROFILE_ID: &str = "checkpoint_segment_v1";
@@ -417,24 +417,11 @@ pub fn reconstruct_checkpoint(
         .map_err(|_| RaptorRefusal::DecodeFailed)?;
     for scoped in symbols {
         validate_checkpoint_symbol(expected, scoped, source_symbols)?;
-        let result = decoder
-            .feed(AuthenticatedSymbol::from_parts(
-                scoped.symbol.clone(),
-                scoped.tag,
-            ))
-            .map_err(|_| RaptorRefusal::DecodeFailed)?;
-        match result {
-            SymbolAcceptResult::Rejected(RejectReason::AuthenticationFailed) => {
-                return Err(RaptorRefusal::AuthenticationRejected);
-            }
-            SymbolAcceptResult::Rejected(_) => return Err(RaptorRefusal::DecodeFailed),
-            SymbolAcceptResult::Accepted { .. }
-            | SymbolAcceptResult::DecodingStarted { .. }
-            | SymbolAcceptResult::Duplicate => {}
-            // One source block per profile: once complete, further repair
-            // symbols are redundant and feeding them would yield a terminal
-            // decoder state that is not a refusal of the candidate.
-            SymbolAcceptResult::BlockComplete { .. } => break,
+        // One source block per profile: once complete, further repair
+        // symbols are redundant and feeding them would yield a terminal
+        // decoder state that is not a refusal of the candidate.
+        if feed(&mut decoder, scoped.symbol.clone(), scoped.tag)? == Fed::BlockSolved {
+            break;
         }
     }
     let candidate = decoder
