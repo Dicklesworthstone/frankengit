@@ -23,29 +23,77 @@ fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
 
 fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
+  [--repair-store <external-dir> | --domain-store <dir>...]
+  [--key-file <private-key-file>] [--no-heal-domains]
   [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
   [--drop-source-symbols <N>]
 ```
 
-`fg repair protect` defaults to `striped-v2` (`DUR-002-STRIPED-V2`, systematic
-`(k, m)` multi-domain striping with default `k=6, m=2` requiring `8`
-`--domain-store` failure domains, ~1.413x measured storage overhead, and
-chunked protection for objects larger than `4.125 MiB`). When fewer than `k + m`
-failure domains are supplied, `fg repair protect` refuses with exit `2` and
-explains instead of silently falling back or claiming protection. Experimental
-LRC profiles remain opt-in and are never chosen by default.
+Give `fg repair run` the same folders as `fg repair protect`.
 
-Existing legacy unstriped stores (`multi-tier` and `microsegment`) remain
-readable and repairable with `fg repair run`. Legacy unstriped protection can
-still be requested explicitly with `--profile multi-tier` or
-`--profile microsegment`; if any object exceeds the `4.125 MiB` legacy segment
-ceiling, `fg repair protect` reports `"protection_complete": false` in its JSON
-output and exits `5` unless `--allow-oversized-skip` is passed explicitly.
+### What is covered, and where the repair data lies
+
+The folders that you name decide the layout. Nothing is chosen silently: the
+command prints the layout, its place and its cost before it writes.
+
+| Folders | Layout | May be lost | Largest covered object |
+| --- | --- | --- | --- |
+| none | one set of repair data inside the store (`multi-tier`) | damaged files; **not** the disk | 4.125 MiB |
+| one `--repair-store` | one set of repair data in that folder (`multi-tier`) | the store, or that folder | 4.125 MiB |
+| 3 to 5 `--domain-store` | every object cut into one piece per folder (`striped-v2`) | the store and any one folder | 1 GiB |
+| 6 to 18 `--domain-store` | the same with two spare pieces (`striped-v2`) | the store and any two folders | 1 GiB |
+
+One or two `--domain-store` folders are refused: two pieces of which either is
+enough would be two full copies, and `--repair-store` does that better. Each
+`--domain-store` folder must be on its own device, because a disk that holds two
+pieces takes both with it. `--stripe-k` and `--stripe-m` choose another split of
+the same number of folders. `--profile` selects a layout by name.
+
+**An object without repair data is always named.** The JSON result lists it under
+`not_protected` with its size, `protection_complete` is `false`, stderr names the
+first ten, and the exit status is `5`. `--allow-oversized-skip` accepts the gap
+and gives exit status `0`; the list stays in the result.
+
+Protection covers the objects that exist when it runs. Objects of a later push
+have no repair data until the next `fg repair protect`. `fg repair run` counts
+them under `objects_without_repair_data`; if one of them is lost, it is named
+under `not_repaired` with the reason, and all others are still restored.
+
+The LRC profiles are never chosen by default.
+
+### What it costs
+
+The repair data comes **in addition to** the store, which keeps its own copy of
+every object. `repair_data_per_mille` in the result is the size of the repair
+data divided by the size of the objects, in thousandths, and has the same
+meaning in every layout. Measured on
+[beads_rust](https://github.com/Dicklesworthstone/beads_rust), the files of commit
+`e69db8ba` without the history (4,341 objects, 223 MB before compression):
+
+| Layout | Repair data | Covered objects |
+| --- | --- | --- |
+| one set of repair data | 1.19 times the objects | 4,325 of 4,341 |
+| 3 folders (2+1) | 1.58 times | all |
+| 4 folders (3+1) | 1.42 times | all |
+| 5 folders with `--stripe-m 2` (3+2) | 1.82 times | all |
+| 6 folders (4+2) | 1.64 times | all |
+| 8 folders (6+2) | 1.49 times | all |
+
+Small objects cost more than large ones: every piece has a header, and every
+symbol in it has a 32-byte authentication tag. The pieces are also many small
+files, about 48,000 for this repository in eight folders, and each takes at least
+one block of the file system.
+
+Do not compare `total_storage_amplification_per_mille` between layouts. For one
+set of repair data it includes the store's own copy; for pieces it does not. The
+published pair of 2.19 and 1.41 comes from these two fields: counted the same
+way, the pair is 1.19 and 1.41, and pieces cost more disk, not less. What they buy
+is the loss of two folders together with the store, and files over 4.125 MiB.
 
 ### Converting an existing unstriped store to `striped-v2`
 
-Run `fg repair protect` with `k + m` `--domain-store` directories and
-`--migrate-from-unstriped`:
+Run `fg repair protect` with three or more `--domain-store` folders and
+`--migrate-from-unstriped`. With eight folders:
 
 ```sh
 frankengit repair protect "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" --trusted-local \
@@ -59,7 +107,11 @@ Migration encodes every object in the current closure into the striped failure
 domains, verifies readback of every manifest and shard digest across all
 `k + m` domains before writing the root-last `striped_profile.active` marker,
 and keeps legacy `.rq` custody intact on disk (`"legacy_unstriped_retained": true`)
-so old copies are never removed before the new ones are verified.
+so old copies are never removed before the new ones are verified. A conversion
+that is stopped or killed leaves the old repair data as it was and usable with
+`fg repair run`; run the same command again to finish it. That field looks only
+inside the store: old repair data on a spare disk (`--repair-store`) is not
+touched either, but the command does not know of it and reports `false`.
 
 `protect` reports the selected authority head, protected and skipped object
 counts, manifest identities, and exact storage-amplification quantities. `run`
@@ -132,7 +184,7 @@ still costs work proportional to the complete bounded inventory, so
 | Exit status | Meaning |
 | --- | --- |
 | `0` | The selected suffix completed with no unresolved suspects in this call (or `protect` completed with zero skipped objects / `--allow-oversized-skip`). |
-| `5` | `fg repair protect` under a legacy unstriped profile skipped one or more objects exceeding `4.125 MiB` without `--allow-oversized-skip` (`"protection_complete": false`). |
+| `5` | `fg repair protect` left out one or more objects that are too large for the layout, and `--allow-oversized-skip` was not given. They are listed under `not_protected`. |
 | `4` | This window completed cleanly and `next_cursor` selects remaining targets. |
 | `3` | This call has unresolved suspects, including dry-run repairable, refused or deferred repairs; this takes precedence over status 4. |
 | `2` | Invalid request, cancellation, stale basis, changed custody or another refusal. |
@@ -145,9 +197,12 @@ call, never a fabricated cumulative success across cursor submissions.
 
 ## Bounded coverage
 
-The current profile limits each encoded microsegment to 8 KiB, including record
+The 8 KiB limits in this section belong to `--profile microsegment`. The default
+layout `multi-tier` also takes larger objects, up to 4.125 MiB.
+
+The microsegment profile limits each encoded microsegment to 8 KiB, including record
 framing. An individual object that cannot fit is reported in
-`objects_oversized_skipped`. Protection reads object envelope metadata first and
+`objects_oversized_skipped` and named under `not_protected`. Protection reads object envelope metadata first and
 can skip an oversized body without buffering it. That metadata check gives no
 integrity or protection credit to the skipped payload. Every included body still
 takes the verified object-read path, under the node's read limit and the coding
@@ -251,6 +306,22 @@ failed liveness check returns `Cancelled`; a kernel `Interrupted` error while
 the callback remains live is an I/O refusal. Neither result is a clean-health
 report. Cancellation does not establish that previously completed placements
 were undone.
+
+### Pieces in several folders
+
+`fg repair protect` writes to all folders at the same time, in groups of about 64
+files per folder. The pieces of a group are durable before any of its
+descriptions is written, so a description never names a piece that a power cut
+lost.
+
+A run that is stopped, is killed, or reaches its time limit (300 seconds, or the
+value of `fg --timeout-secs`) keeps every finished file, and the same command goes
+on from there: a file that is there already with the same bytes is not written
+again. `files_written` in the result counts the new files, so a repeated run of a
+complete protection shows `0`. A killed run can leave one temporary file named
+`.striped.*.pending` in each folder; nothing reads it.
+
+`fg repair run --apply` keeps every restored object in the same way.
 
 ## Report accounting
 

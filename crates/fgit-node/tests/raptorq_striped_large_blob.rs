@@ -9,19 +9,21 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, KeyEpoch, git_object_id};
 use fgit_node::storage_maintenance::{
-    LrcPoRAuditOptions, LrcProtectOptions, LrcRepairOptions, RaptorKeyRing, RaptorProtectOptions,
-    RaptorSegmentProfileMode, StorageMaintenanceRefusal, StripedProtectOptions,
-    StripedRepairOptions, striped_profile_active_path,
+    LrcPoRAuditOptions, LrcProtectOptions, LrcRepairOptions, NodeRepairOptions, RaptorKeyRing,
+    RaptorProtectOptions, RaptorSegmentProfileMode, StorageMaintenanceRefusal,
+    StripedProtectOptions, StripedRepairOptions, UnprotectedObject, striped_profile_active_path,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_raptorq::{
     CHUNK_BLOCK_BYTES, LrcChunkedManifest, LrcGeometry, LrcManifestInputs, RaptorRefusal,
     STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry,
 };
+use fgit_runtime::{BudgetClass, BudgetPolicy, ClassLimits};
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
 };
@@ -51,11 +53,23 @@ impl Drop for Scratch {
     }
 }
 
+/// An unoptimised build codes some of these objects for longer than the 15 s an ordinary request may use.
+/// The commands that run these operations take their limit from the operator instead.
+fn patient_budgets() -> BudgetPolicy {
+    BudgetPolicy::finite_defaults()
+        .with_class_limits(
+            BudgetClass::Database,
+            ClassLimits::finite(Duration::from_secs(600), 1_000_000, 50_000_000),
+        )
+        .expect("finite limits")
+}
+
 fn open_node(root: &Path, name: &str, format: GitHashAlgorithm) -> (OneNode, PathBuf) {
     let storage_root = root.join(name);
     let config = NodeConfig::new(storage_root.clone(), TENANT, REPO)
         .with_object_format(format)
-        .with_worker_threads(2);
+        .with_worker_threads(2)
+        .with_runtime_budgets(patient_budgets());
     let (mut node, _) = OneNode::init(config).expect("init OneNode");
     let head = node
         .runtime()
@@ -804,7 +818,7 @@ fn striped_6_2_protects_and_recovers_10mib_and_normal_objects_under_1_45x_in_sha
         tampered_d2[original_d2.len() / 2] ^= 0xA5;
         fs::write(&d2_shard, &tampered_d2).expect("write tampered d2 shard");
 
-        let err_3loss = node
+        let three_lost = node
             .runtime()
             .block_on(node.repair_raptorq_striped_in(
                 &node.request_context(),
@@ -813,17 +827,17 @@ fn striped_6_2_protects_and_recovers_10mib_and_normal_objects_under_1_45x_in_sha
                     domain_stores: domains.clone(),
                     geometry: StripeGeometry::preset_6_2(),
                     allow_logical_domain_test_only: true,
+                    heal_missing_domains: false,
                     key_file: Some(key_path.clone()),
                     ..StripedRepairOptions::default()
                 },
             ))
-            .expect_err("losing 2 domains + tampering 3rd must fail closed");
-        assert!(matches!(
-            err_3loss,
-            StorageMaintenanceRefusal::Raptor(
-                RaptorRefusal::AuthenticationRejected | RaptorRefusal::DecodeFailed
-            )
-        ));
+            .expect("an object that cannot be restored does not end the run");
+        // The small objects were lost with it, and their pieces are intact.
+        assert_eq!(three_lost.objects_repaired, protect.objects_protected - 1);
+        assert_eq!(three_lost.repairs_refused, 1);
+        assert_eq!(three_lost.unrepaired.len(), 1);
+        assert_eq!(three_lost.unrepaired[0].oid, large_oid);
         assert!(node.read_git_object(large_oid).is_err());
         // Restore domain-02 so exactly 2 domains (domain-00 & domain-06) remain wiped.
         fs::write(&d2_shard, &original_d2).expect("restore d2 shard");
@@ -1141,5 +1155,361 @@ fn cancelled_striped_repair_mid_chunk_leaves_zero_pending_files_and_no_partial_w
     // Primary 8 MiB blob was NOT partially written.
     assert!(node.read_git_object(large_oid).is_err());
 
+    node.shutdown().expect("shutdown");
+}
+
+/// Adds one commit with one new file on a second branch and returns its objects.
+fn add_later_branch(node: &OneNode, git_dir: &Path, format: GitHashAlgorithm) -> Vec<GitOid> {
+    let blob = write_loose_object(
+        git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        b"pushed after the protection run\n",
+    );
+    let tree = write_tree(
+        git_dir,
+        format,
+        vec![("100644", "later.txt".to_owned(), blob)],
+    );
+    let commit = write_commit(git_dir, format, tree, &[], "later", 1_700_000_100);
+    fs::remove_file(git_dir.join("refs/heads/main")).expect("only the new branch is imported");
+    fs::write(git_dir.join("refs/heads/later"), format!("{commit}\n")).expect("ref later");
+    seed_node(node, git_dir, b"seed-later");
+    let mut added = vec![blob, tree, commit];
+    added.sort();
+    added
+}
+
+fn wipe_primary(storage_root: &Path) {
+    for folder in ["objects", "segments", "manifests"] {
+        let _ = remove_all_files_recursively(&storage_root.join(folder));
+    }
+}
+
+#[test]
+fn objects_added_after_the_protection_do_not_hold_up_the_others() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("later-push");
+        let (node, storage_root) = open_node(&scratch.0, "node", format);
+        let (git_dir, large_oid, large_payload, _) =
+            seed_repo_with_large_blob(&scratch.0, format, 5 * 1024 * 1024, 7);
+        seed_node(&node, &git_dir, b"seed-first");
+        let domains = domain_dirs(&scratch.0, 3);
+        let geometry = StripeGeometry::new(2, 1).expect("two and one");
+        let request = node.request_context();
+        let protected = node
+            .runtime()
+            .block_on(node.protect_raptorq_striped_in(
+                &request,
+                StripedProtectOptions {
+                    domain_stores: domains.clone(),
+                    geometry,
+                    allow_logical_domain_test_only: true,
+                    ..StripedProtectOptions::default()
+                },
+            ))
+            .expect("protect");
+        assert_eq!(protected.objects_protected, 5);
+        assert!(protected.unprotected.is_empty());
+        let added = add_later_branch(&node, &git_dir, format);
+        let repair = |apply| {
+            node.runtime()
+                .block_on(node.repair_raptorq_striped_in(
+                    &request,
+                    StripedRepairOptions {
+                        apply,
+                        domain_stores: domains.clone(),
+                        geometry,
+                        allow_logical_domain_test_only: true,
+                        ..StripedRepairOptions::default()
+                    },
+                ))
+                .expect("repair")
+        };
+
+        // Intact, only without repair data.
+        let healthy = repair(false);
+        assert_eq!(healthy.objects_missing_or_corrupt, 0);
+        assert_eq!(healthy.without_repair_data, added);
+        assert!(healthy.unrepaired.is_empty());
+
+        // The store and one folder are lost: everything protected comes back, and
+        // exactly the later objects are named as lost.
+        wipe_primary(&storage_root);
+        fs::remove_dir_all(&domains[0]).expect("lose one folder");
+        let restored = repair(true);
+        assert_eq!(restored.objects_missing_or_corrupt, 8);
+        assert_eq!(restored.objects_repaired, 5);
+        assert!(restored.without_repair_data.is_empty());
+        let named: Vec<GitOid> = restored.unrepaired.iter().map(|lost| lost.oid).collect();
+        assert_eq!(named, added);
+        assert_eq!(restored.repairs_refused, 3);
+        let large = node.read_git_object(large_oid).expect("restored file");
+        assert_eq!(large.payload(), large_payload.as_slice());
+        node.shutdown().expect("shutdown");
+    }
+}
+
+#[test]
+fn a_damaged_description_of_the_pieces_is_written_again() {
+    let scratch = Scratch::new("description");
+    let (node, storage_root) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
+    let (git_dir, large_oid, _, _) =
+        seed_repo_with_large_blob(&scratch.0, GitHashAlgorithm::Sha1, 128 * 1024, 11);
+    seed_node(&node, &git_dir, b"seed-description");
+    let domains = domain_dirs(&scratch.0, 3);
+    let geometry = StripeGeometry::new(2, 1).expect("two and one");
+    let request = node.request_context();
+    node.runtime()
+        .block_on(node.protect_raptorq_striped_in(
+            &request,
+            StripedProtectOptions {
+                domain_stores: domains.clone(),
+                geometry,
+                allow_logical_domain_test_only: true,
+                ..StripedProtectOptions::default()
+            },
+        ))
+        .expect("protect");
+    let repair = || {
+        node.runtime()
+            .block_on(node.repair_raptorq_striped_in(
+                &request,
+                StripedRepairOptions {
+                    apply: true,
+                    domain_stores: domains.clone(),
+                    geometry,
+                    allow_logical_domain_test_only: true,
+                    ..StripedRepairOptions::default()
+                },
+            ))
+            .expect("repair")
+    };
+    // The description is kept in m + 1 = 2 folders. One copy is damaged and
+    // repaired; then the folder with the other copy is lost together with the store.
+    let copy = |folder: &PathBuf| {
+        folder
+            .join("striped_v2/manifests")
+            .join(format!("{large_oid}.fgcm"))
+    };
+    let intact = fs::read(copy(&domains[0])).expect("description");
+    fs::write(copy(&domains[0]), &intact[..intact.len() / 2]).expect("damage it");
+    repair();
+    assert!(fs::read(copy(&domains[0])).expect("written again") == intact);
+    fs::remove_dir_all(&domains[1]).expect("lose the other copy");
+    wipe_primary(&storage_root);
+    let restored = repair();
+    assert_eq!(restored.objects_repaired, 5);
+    assert!(restored.unrepaired.is_empty());
+
+    // Folders without any repair data are a mistake, not a clean result.
+    let empty: Vec<PathBuf> = (0..3)
+        .map(|i| scratch.0.join(format!("unmounted-{i}")))
+        .collect();
+    let refused = node
+        .runtime()
+        .block_on(node.repair_raptorq_striped_in(
+            &request,
+            StripedRepairOptions {
+                domain_stores: empty,
+                geometry,
+                allow_logical_domain_test_only: true,
+                ..StripedRepairOptions::default()
+            },
+        ))
+        .expect_err("empty folders must refuse");
+    assert!(matches!(
+        refused,
+        StorageMaintenanceRefusal::InvalidQuery(reason) if reason.contains("mounted")
+    ));
+    node.shutdown().expect("shutdown");
+}
+
+#[test]
+fn a_repeated_protection_writes_only_what_is_missing() {
+    let scratch = Scratch::new("repeated");
+    let (node, storage_root) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha256);
+    let (git_dir, large_oid, large_payload, _) =
+        seed_repo_with_large_blob(&scratch.0, GitHashAlgorithm::Sha256, 9 * 1024 * 1024, 19);
+    seed_node(&node, &git_dir, b"seed-repeated");
+    let domains = domain_dirs(&scratch.0, 3);
+    let geometry = StripeGeometry::new(2, 1).expect("two and one");
+    let request = node.request_context();
+    let protect = |checks: usize| {
+        let asked = AtomicUsize::new(0);
+        node.runtime()
+            .block_on(node.protect_raptorq_striped_controlled_in(
+                &request,
+                StripedProtectOptions {
+                    domain_stores: domains.clone(),
+                    geometry,
+                    allow_logical_domain_test_only: true,
+                    ..StripedProtectOptions::default()
+                },
+                &mut || asked.fetch_add(1, Ordering::Relaxed) < checks,
+            ))
+    };
+    let first = protect(usize::MAX).expect("protect");
+    // Three folders with a piece of every chunk, and two copies of each description.
+    let files = 3 * first.chunks_created + 2 * first.objects_protected;
+    assert_eq!(first.files_written, files);
+    let again = protect(usize::MAX).expect("protect again");
+    assert_eq!(again.files_written, 0);
+    assert_eq!(
+        again.total_striped_stored_bytes,
+        first.total_striped_stored_bytes
+    );
+
+    // One piece is damaged and one is missing: exactly these two are written.
+    let piece = |folder: usize, chunk: usize| {
+        domains[folder]
+            .join("striped_v2/shards")
+            .join(format!("{large_oid}.c{chunk:04}.d{folder:02}.fgrs"))
+    };
+    let intact = fs::read(piece(1, 2)).expect("a piece of the last chunk");
+    fs::write(piece(1, 2), vec![0; intact.len()]).expect("same size, other bytes");
+    fs::remove_file(piece(0, 1)).expect("lose a piece");
+    assert_eq!(protect(usize::MAX).expect("protect").files_written, 2);
+    assert!(fs::read(piece(1, 2)).expect("written again") == intact);
+
+    // A stopped run leaves no temporary file, and the next one completes it.
+    for folder in &domains {
+        remove_all_files_recursively(folder);
+    }
+    assert!(matches!(
+        protect(30),
+        Err(StorageMaintenanceRefusal::Cancelled)
+    ));
+    assert_eq!(count_pending_files(&scratch.0), 0);
+    protect(usize::MAX).expect("complete it");
+    wipe_primary(&storage_root);
+    remove_all_files_recursively(&domains[2]);
+    let restored = node
+        .runtime()
+        .block_on(node.repair_raptorq_striped_in(
+            &request,
+            StripedRepairOptions {
+                apply: true,
+                domain_stores: domains.clone(),
+                geometry,
+                allow_logical_domain_test_only: true,
+                ..StripedRepairOptions::default()
+            },
+        ))
+        .expect("repair");
+    assert!(restored.unrepaired.is_empty());
+    let large = node.read_git_object(large_oid).expect("restored file");
+    assert!(large.payload() == large_payload.as_slice());
+    node.shutdown().expect("shutdown");
+}
+
+#[test]
+fn one_set_of_repair_data_names_the_objects_it_leaves_out() {
+    let scratch = Scratch::new("left-out");
+    let (node, _) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha256);
+    let length = 5 * 1024 * 1024;
+    let (git_dir, large_oid, _, _) =
+        seed_repo_with_large_blob(&scratch.0, GitHashAlgorithm::Sha256, length, 13);
+    seed_node(&node, &git_dir, b"seed-left-out");
+    let report = node
+        .runtime()
+        .block_on(node.protect_raptorq_microsegments_in(
+            &node.request_context(),
+            RaptorProtectOptions::multi_tier(),
+        ))
+        .expect("protect");
+    assert_eq!(report.objects_protected, 4);
+    assert_eq!(report.objects_oversized_skipped, 1);
+    assert_eq!(
+        report.unprotected,
+        [UnprotectedObject {
+            oid: large_oid,
+            bytes: length as u64
+        }]
+    );
+    node.shutdown().expect("shutdown");
+}
+
+#[test]
+fn a_conversion_stopped_at_any_point_keeps_the_old_repair_data_usable() {
+    let scratch = Scratch::new("conversion");
+    let (node, storage_root) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
+    let (git_dir, large_oid, large_payload, _) =
+        seed_repo_with_large_blob(&scratch.0, GitHashAlgorithm::Sha1, 128 * 1024, 17);
+    seed_node(&node, &git_dir, b"seed-conversion");
+    let request = node.request_context();
+    let old_folder = scratch.0.join("old-repair-data");
+    node.runtime()
+        .block_on(node.protect_raptorq_microsegments_in(
+            &request,
+            RaptorProtectOptions {
+                repair_store: Some(old_folder.clone()),
+                ..RaptorProtectOptions::multi_tier()
+            },
+        ))
+        .expect("one set of repair data");
+    let convert = |folders: Vec<PathBuf>, checks: usize| {
+        let asked = AtomicUsize::new(0);
+        let result = node
+            .runtime()
+            .block_on(node.protect_raptorq_striped_controlled_in(
+                &request,
+                StripedProtectOptions {
+                    domain_stores: folders,
+                    geometry: StripeGeometry::new(2, 1).expect("two and one"),
+                    allow_logical_domain_test_only: true,
+                    migrate_from_unstriped: true,
+                    ..StripedProtectOptions::default()
+                },
+                &mut || asked.fetch_add(1, Ordering::Relaxed) < checks,
+            ));
+        (result, asked.into_inner())
+    };
+    let (done, all_checks) = convert(domain_dirs(&scratch.0.join("whole"), 3), usize::MAX);
+    assert!(done.expect("a whole conversion").migration_activated);
+    let active = striped_profile_active_path(&storage_root);
+    fs::remove_file(&active).expect("back to the state before the conversion");
+    assert!(all_checks > 50, "{all_checks} points");
+
+    // About thirty of the points, and the last ten one by one: they lie around the
+    // step that records the new layout.
+    let points = (0..all_checks)
+        .step_by(all_checks / 30 + 1)
+        .chain(all_checks - 10..all_checks);
+    for point in points {
+        let folders = domain_dirs(&scratch.0.join(format!("stopped-{point}")), 3);
+        let (stopped, _) = convert(folders, point);
+        if let Err(refusal) = &stopped {
+            assert!(
+                matches!(refusal, StorageMaintenanceRefusal::Cancelled),
+                "{point}: {refusal}"
+            );
+        }
+        assert_eq!(
+            active.exists(),
+            stopped.is_ok(),
+            "point {point}: recorded only when complete"
+        );
+        if stopped.is_ok() {
+            fs::remove_file(&active).expect("back again");
+        }
+        wipe_primary(&storage_root);
+        let restored = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &request,
+                NodeRepairOptions {
+                    apply: true,
+                    repair_store: Some(old_folder.clone()),
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("restore the lost store from the old repair data");
+        assert_eq!(restored.objects_repaired, 5, "point {point}");
+        assert_eq!(restored.health.repairs_refused, 0, "point {point}");
+    }
+    let large = node.read_git_object(large_oid).expect("restored file");
+    assert_eq!(large.payload(), large_payload.as_slice());
     node.shutdown().expect("shutdown");
 }

@@ -48,10 +48,10 @@ pub use gc::{NodeGcOptions, NodeGcReport};
 pub use raptorq_repair::{
     FailureDomainIsolation, LrcPoRAuditOptions, LrcPoRAuditReport, LrcProtectOptions,
     LrcProtectReport, LrcRepairOptions, LrcRepairReport, MAX_NODE_REPAIR_CURSOR_BYTES,
-    MAX_NODE_REPAIR_PAGES, NodeRepairCursor, NodeRepairCursorRefusal, NodeRepairOptions,
-    NodeRepairReport, RaptorKeyRing, RaptorProtectOptions, RaptorProtectReport,
+    MAX_NODE_REPAIR_PAGES, MAX_STRIPED_OBJECT_BYTES, NodeRepairCursor, NodeRepairCursorRefusal,
+    NodeRepairOptions, NodeRepairReport, RaptorKeyRing, RaptorProtectOptions, RaptorProtectReport,
     RaptorSegmentProfileMode, StripedProtectOptions, StripedProtectReport, StripedRepairOptions,
-    StripedRepairReport, striped_profile_active_path,
+    StripedRepairReport, UnprotectedObject, UnrepairedObject, striped_profile_active_path,
 };
 
 /// Typed refusal across GC, RaptorQ protection, scrub/repair, and compaction.

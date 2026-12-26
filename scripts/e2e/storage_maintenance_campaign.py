@@ -190,26 +190,22 @@ def run_format(binary: str, algorithm: str) -> dict:
         require(unknown_pack.exists(), "unknown foreign pack must be retained by gc --apply")
         require(unknown_idx.exists(), "unknown foreign index must be retained by gc --apply")
 
-        # 3. Default `fg repair protect` refuses without k+m failure domains
-        #    (striped-v2 default); explicit legacy `--profile multi-tier` still
-        #    protects the unstriped store and reports protection_complete.
-        plain_protect = run_raw(binary, ["repair", "protect", *common])
-        require(
-            plain_protect.returncode == 2,
-            f"plain fg repair protect must refuse with exit 2 without k+m domains, got {plain_protect.returncode}: {plain_protect.stderr}",
+        # 3. Plain `fg repair protect` writes one set of repair data. Pieces over
+        #    folders need three of them; with one the refusal names the way that works.
+        one_folder = run_raw(
+            binary, ["repair", "protect", *common, "--domain-store", str(root / "only-folder")]
         )
         require(
-            "striped-v2" in plain_protect.stderr,
-            f"plain fg repair protect must explain striped-v2 default: {plain_protect.stderr}",
+            one_folder.returncode == 2 and "--repair-store" in one_folder.stderr,
+            f"one --domain-store must refuse and name --repair-store: {one_folder.returncode} {one_folder.stderr}",
         )
-        protect = document(
-            invoke(binary, ["repair", "protect", *common, "--profile", "multi-tier"])
-        )
+        protect = document(invoke(binary, ["repair", "protect", *common]))
         require(
             protect["schema"] == "frankengit.cli.repair_protect.v1",
             f"unexpected protect schema: {protect}",
         )
         require(protect["protection_complete"] is True, "expected protection_complete=true")
+        require(protect["not_protected"] == [], "expected every object to be named as protected")
         require(protect["objects_protected"] >= 2, "expected >=2 objects protected")
         require(protect["microsegments_created"] >= 1, "expected >=1 protected microsegment")
         snapshot_token = protect["snapshot_token"]

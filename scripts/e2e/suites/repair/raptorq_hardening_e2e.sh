@@ -252,13 +252,15 @@ def run_format(fg_bin: str, alg: str) -> dict:
             common = [str(storage), TENANT, REPOSITORY, "--trusted-local", "--object-format", alg]
 
             # 2) Distinct failure-domain path AND distinct device refusal controls
-            run_fg(
+            # The reason is checked too: exit 2 alone also fits a command that refuses everything.
+            in_tree = run_fg(
                 fg_bin,
                 ["repair", "protect", *common, "--require-distinct-failure-domain", "--key-file", str(key_file)],
                 2,
                 "refuse in-tree store",
             )
-            run_fg(
+            require("explicit external repair_store" in in_tree.stderr, in_tree.stderr)
+            nested = run_fg(
                 fg_bin,
                 [
                     "repair", "protect", *common,
@@ -269,7 +271,8 @@ def run_format(fg_bin: str, alg: str) -> dict:
                 2,
                 "refuse nested store",
             )
-            run_fg(
+            require("overlaps primary storage_root" in nested.stderr, nested.stderr)
+            same_device = run_fg(
                 fg_bin,
                 [
                     "repair", "protect", *common,
@@ -281,6 +284,7 @@ def run_format(fg_bin: str, alg: str) -> dict:
                 2,
                 "refuse same-device store under --require-distinct-device",
             )
+            require("same filesystem device" in same_device.stderr, same_device.stderr)
 
             # 3) Permitted independent-device protect across distinct st_dev
             t0 = time.monotonic()

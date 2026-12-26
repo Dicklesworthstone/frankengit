@@ -288,7 +288,7 @@ fn real_fg_binary_raptorq_hardening_cross_domain_rotation_revocation_sha1_and_sh
         );
 
         // 2. Failure-domain refusal twins: default in-tree and nested store must refuse.
-        expect_exit(
+        let (_, in_tree) = expect_exit(
             fg(&[
                 "repair",
                 "protect",
@@ -305,8 +305,12 @@ fn real_fg_binary_raptorq_hardening_cross_domain_rotation_revocation_sha1_and_sh
             2,
             "protect refuses in-tree store under --require-distinct-failure-domain",
         );
+        assert!(
+            in_tree.contains("explicit external repair_store"),
+            "{in_tree}"
+        );
         let nested_store = storage.join("nested-raptorq");
-        expect_exit(
+        let (_, nested) = expect_exit(
             fg(&[
                 "repair",
                 "protect",
@@ -325,6 +329,7 @@ fn real_fg_binary_raptorq_hardening_cross_domain_rotation_revocation_sha1_and_sh
             2,
             "protect refuses nested store under --require-distinct-failure-domain",
         );
+        assert!(nested.contains("overlaps primary storage_root"), "{nested}");
         assert!(
             !nested_store.exists(),
             "refused nested repair store must not be created on disk"
@@ -591,6 +596,97 @@ fn real_fg_binary_raptorq_hardening_cross_domain_rotation_revocation_sha1_and_sh
         println!(
             "RAPTORQ_HARDENING_CLI_RECEIPT: {{\"format\":\"{fmt_str}\",\"objects_protected\":{objects_protected},\"raw_bytes\":{raw_bytes},\"symbol_bytes\":{symbol_bytes},\"persisted_bytes\":{persisted_bytes},\"amp_per_mille\":{amp_per_mille},\"protect_ms\":{protect_ms},\"repair_ms\":{repair_ms},\"bundle_sha256\":\"{}\",\"bundle_identical\":true,\"revoked_refused\":true,\"erased_purged\":true}}",
             lowercase_hex(&sha256_digest(&after_bytes)),
+        );
+    }
+}
+
+/// One disk, and one spare folder: both protect a repository, name what they
+/// leave out, and three folders cover that too.
+#[test]
+fn protection_needs_no_profile_and_names_the_files_it_leaves_out() {
+    for (fmt_str, algorithm) in [
+        ("sha1", GitHashAlgorithm::Sha1),
+        ("sha256", GitHashAlgorithm::Sha256),
+    ] {
+        let scratch = Scratch::new(&format!("default-{fmt_str}"));
+        let git_dir = scratch.0.join("source.git");
+        let storage = scratch.0.join("node");
+        build_mixed_git_fixture(&git_dir, algorithm);
+        // Over 4.125 MiB: one set of repair data has no segment for it.
+        let big = vec![0x5a_u8; 5 * 1024 * 1024];
+        let big_id = write_stored_zlib_loose_object(&git_dir, algorithm, GitObjectKind::Blob, &big);
+        let mut tree = b"100644 big.bin\0".to_vec();
+        tree.extend_from_slice(&oid_raw_bytes(big_id));
+        let tree = write_stored_zlib_loose_object(&git_dir, algorithm, GitObjectKind::Tree, &tree);
+        let commit = format!(
+            "tree {tree}\nauthor A <a@example.invalid> 1700000000 +0000\ncommitter A <a@example.invalid> 1700000000 +0000\n\nbig\n"
+        );
+        let commit = write_stored_zlib_loose_object(
+            &git_dir,
+            algorithm,
+            GitObjectKind::Commit,
+            commit.as_bytes(),
+        );
+        fs::write(git_dir.join("refs/heads/big"), format!("{commit}\n")).expect("ref big");
+        expect_exit(
+            fg(&["init", text(&storage), TENANT, REPOSITORY, fmt_str]),
+            0,
+            "fg init",
+        );
+        expect_exit(
+            fg(&[
+                "import",
+                text(&storage),
+                TENANT,
+                REPOSITORY,
+                ACTOR,
+                "default-protection",
+                text(&git_dir),
+            ]),
+            0,
+            "fg import",
+        );
+        let protect = |more: &[&str], exit: i32| {
+            let mut words = vec![
+                "repair",
+                "protect",
+                text(&storage),
+                TENANT,
+                REPOSITORY,
+                "--trusted-local",
+                "--object-format",
+                fmt_str,
+            ];
+            words.extend_from_slice(more);
+            expect_exit(fg(&words), exit, &format!("{fmt_str}: protect {more:?}"))
+        };
+        let missing = format!("\"not_protected\":[{{\"oid\":\"{big_id}\",\"bytes\":5242880}}]");
+        let spare = scratch.0.join("spare");
+        for more in [vec![], vec!["--repair-store", text(&spare)]] {
+            let (out, notes) = protect(&more, 5);
+            let doc = last_line(&out);
+            assert!(doc.contains(&missing), "{doc}");
+            assert!(doc.contains("\"protection_complete\":false"), "{doc}");
+            assert!(json_u64(doc, "objects_protected") > 5, "{doc}");
+            assert!(notes.contains(&big_id.to_string()), "{notes}");
+            let mut accepted = more.clone();
+            accepted.push("--allow-oversized-skip");
+            protect(&accepted, 0);
+        }
+        let folders: Vec<PathBuf> = (0..3).map(|i| scratch.0.join(format!("d{i}"))).collect();
+        let mut three = vec!["--allow-logical-domain-test-only"];
+        for folder in &folders {
+            three.extend(["--domain-store", text(folder)]);
+        }
+        let (out, notes) = protect(&three, 0);
+        let doc = last_line(&out);
+        assert!(doc.contains("\"protection_complete\":true"), "{doc}");
+        assert!(doc.contains("\"not_protected\":[]"), "{doc}");
+        assert_eq!(json_u64(doc, "stripe_k"), 2);
+        assert_eq!(json_u64(doc, "stripe_m"), 1);
+        assert!(
+            notes.contains("any 1 of the folders may be lost"),
+            "{notes}"
         );
     }
 }

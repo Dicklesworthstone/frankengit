@@ -6,13 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use fgit_object_fabric::fabric::StoreRefusal;
 use fgit_raptorq::{
     CHUNK_BLOCK_BYTES, ChunkedRaptorQManifest, DomainShardBundle, ProtectedKeyMetadata,
-    RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StripeGeometry, encode_chunk_striped,
-    encode_object_chunked_striped, reconstruct_object_chunked_striped,
+    RaptorRefusal, STRIPED_DURABLE_CLASS, STRIPED_PROFILE_ID, StreamingObjectVerifier,
+    StripeGeometry, encode_chunk_striped, reconstruct_object_chunked_striped,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
@@ -21,13 +22,16 @@ use super::super::{
     StorageMaintenanceRefusal, atomic_write_synced, hex_encode, native_object_type,
 };
 use super::{
-    RaptorKeyRing, check_distinct_device, ensure_live, paths_overlap,
+    RaptorKeyRing, UnprotectedObject, check_distinct_device, ensure_live, paths_overlap,
     resolve_store_path_without_creating,
 };
 use crate::{NodeRequestContext, OneNode};
 
 const LOGICAL_DOMAIN_NON_CLAIM: &str = "logical_domain_test_only";
 const ACTIVE_PROFILE_FILE: &str = "striped_profile.active";
+/// Largest object that gets striped repair data. Protecting and repairing hold a
+/// whole object and its pieces in memory, so larger objects are named instead.
+pub const MAX_STRIPED_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
 static PENDING_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Parameters for `OneNode::protect_raptorq_striped_in` (`DUR-002-STRIPED-V2`).
@@ -81,12 +85,17 @@ pub struct StripedProtectReport {
     pub non_claim: Option<&'static str>,
     pub objects_in_closure: usize,
     pub objects_protected: usize,
+    /// Every object of the closure that got no repair data, in ID order.
+    pub unprotected: Vec<UnprotectedObject>,
     pub chunked_large_objects_protected: usize,
     pub chunks_created: usize,
     pub raw_object_bytes: u64,
     pub total_striped_shard_bytes: u64,
     pub total_manifest_bytes: u64,
     pub total_striped_stored_bytes: u64,
+    /// Files that were not there yet with the same bytes. A repeated run of a
+    /// complete protection writes none.
+    pub files_written: usize,
     /// Total persisted bytes across all `k + m` domains (shards + manifests) vs
     /// raw object bytes, in per-mille (`< 1500` for `(6, 2)`).
     pub total_storage_amplification_per_mille: u64,
@@ -132,6 +141,14 @@ impl Default for StripedRepairOptions {
     }
 }
 
+/// An object that a repair run could not restore, or whose lost pieces it could
+/// not write again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnrepairedObject {
+    pub oid: GitOid,
+    pub reason: String,
+}
+
 /// Typed receipt emitted after one `DUR-002-STRIPED-V2` scrub/repair pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StripedRepairReport {
@@ -152,6 +169,11 @@ pub struct StripedRepairReport {
     pub domain_shards_healed: usize,
     pub dry_run_repairable_objects: usize,
     pub repairs_refused: usize,
+    /// The objects counted by `repairs_refused`, in ID order.
+    pub unrepaired: Vec<UnrepairedObject>,
+    /// Intact objects without repair data, in ID order: they were added after
+    /// the last protection run, or are larger than the profile takes.
+    pub without_repair_data: Vec<GitOid>,
     pub surviving_domains_min: usize,
 }
 
@@ -165,23 +187,28 @@ struct ValidatedDomains {
 /// RAII staging guard guaranteeing zero orphaned `.pending` temp files on
 /// cooperative Asupersync cancellation or I/O failure.
 struct PendingFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    armed: bool,
 }
 
 impl PendingFileGuard {
     const fn armed(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
-        self.path = None;
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for PendingFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -277,20 +304,172 @@ fn ensure_striped_domain_dirs(root: &Path) -> Result<(), StorageMaintenanceRefus
             detail: error.to_string(),
         })?;
     }
-    Ok(())
+    // The new names themselves must survive a power cut as well.
+    sync_striped_dir(&base)?;
+    sync_striped_dir(root)
 }
 
-fn write_file_atomic_cancellable(
-    dir: &Path,
-    dest: &Path,
-    bytes: &[u8],
+/// A group of new files is written when a folder has this many of them, or when
+/// all of them together have [`GROUP_BYTES`].
+const GROUP_FILES: usize = 64;
+const GROUP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Repair data of several objects that becomes durable together.
+///
+/// All folders work at the same time, and each syncs its directory once per group
+/// instead of once per file. The descriptions are written after every piece of the
+/// group is durable, so a description never names a piece that a power cut lost.
+struct PieceGroup<'a> {
+    roots: &'a [PathBuf],
+    pieces: Vec<Vec<(PathBuf, Vec<u8>)>>,
+    descriptions: Vec<Vec<(PathBuf, Vec<u8>)>>,
+    bytes: usize,
+    files_written: usize,
+}
+
+impl<'a> PieceGroup<'a> {
+    fn new(roots: &'a [PathBuf]) -> Self {
+        Self {
+            roots,
+            pieces: vec![Vec::new(); roots.len()],
+            descriptions: vec![Vec::new(); roots.len()],
+            bytes: 0,
+            files_written: 0,
+        }
+    }
+
+    fn add_piece(&mut self, folder: usize, dest: PathBuf, bytes: Vec<u8>) {
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        self.pieces[folder].push((dest, bytes));
+    }
+
+    fn add_description(&mut self, folder: usize, dest: PathBuf, bytes: Vec<u8>) {
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        self.descriptions[folder].push((dest, bytes));
+    }
+
+    fn is_full(&self) -> bool {
+        self.bytes >= GROUP_BYTES || self.pieces.iter().any(|files| files.len() >= GROUP_FILES)
+    }
+
+    fn write(
+        &mut self,
+        request: &NodeRequestContext,
+        caller_live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        for (below, files) in [
+            ("shards", &mut self.pieces),
+            ("manifests", &mut self.descriptions),
+        ] {
+            ensure_live(request, caller_live)?;
+            self.files_written = self.files_written.saturating_add(write_in_every_folder(
+                self.roots,
+                below,
+                files,
+                request,
+                caller_live,
+            )?);
+            files.iter_mut().for_each(Vec::clear);
+        }
+        self.bytes = 0;
+        ensure_live(request, caller_live)
+    }
+}
+
+/// Writes the files of each folder on a thread of its own and says how many were
+/// new. This thread waits and passes a cancellation on.
+fn write_in_every_folder(
+    roots: &[PathBuf],
+    below: &str,
+    files: &[Vec<(PathBuf, Vec<u8>)>],
     request: &NodeRequestContext,
     caller_live: &mut impl FnMut() -> bool,
-) -> Result<(), StorageMaintenanceRefusal> {
-    ensure_live(request, caller_live)?;
+) -> Result<usize, StorageMaintenanceRefusal> {
+    let stop = AtomicBool::new(false);
+    let write = |folder: usize| -> Result<usize, StorageMaintenanceRefusal> {
+        let dir = roots[folder].join("striped_v2").join(below);
+        let mut written = 0_usize;
+        for (dest, bytes) in &files[folder] {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            written += usize::from(place_file(&dir, dest, bytes)?);
+        }
+        if !files[folder].is_empty() {
+            // Also when nothing was new: an earlier run may have been killed
+            // between its last rename and this step.
+            sync_striped_dir(&dir)?;
+        }
+        Ok(written)
+    };
+    std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel();
+        for folder in 0..roots.len() {
+            let (write, report) = (&write, done.clone());
+            let started = std::thread::Builder::new()
+                .name("fgit-repair-data".to_owned())
+                .spawn_scoped(scope, move || {
+                    let _ = report.send(write(folder));
+                });
+            if started.is_err() {
+                let _ = done.send(write(folder));
+            }
+        }
+        drop(done);
+        let mut result = Ok(0_usize);
+        loop {
+            match finished.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(written)) => result = result.map(|sum| sum + written),
+                Ok(Err(refusal)) => {
+                    stop.store(true, Ordering::Relaxed);
+                    result = result.and(Err(refusal));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if ensure_live(request, caller_live).is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return result,
+            }
+        }
+    })
+}
+
+/// Puts one file in its place unless it is there already with the same bytes, and
+/// says whether it was new. The caller syncs the directory.
+fn place_file(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<bool, StorageMaintenanceRefusal> {
+    let same_size = fs::symlink_metadata(dest)
+        .is_ok_and(|found| found.is_file() && found.len() == bytes.len() as u64);
+    if same_size && fs::read(dest).is_ok_and(|found| found == bytes) {
+        return Ok(false);
+    }
+    let mut staged = stage_file(dir, bytes, &mut || Ok(()))?;
+    fs::rename(staged.path(), dest).map_err(|error| StorageMaintenanceRefusal::Io {
+        operation: "rename_striped_file",
+        detail: error.to_string(),
+    })?;
+    staged.disarm();
+    Ok(true)
+}
+
+fn sync_striped_dir(dir: &Path) -> Result<(), StorageMaintenanceRefusal> {
+    crate::durable_fs::sync_dir_strict(dir, "sync_striped_folder", "raptorq_repair_striped")
+        .map_err(|error| StorageMaintenanceRefusal::Io {
+            operation: "sync_striped_folder",
+            detail: error.to_string(),
+        })
+}
+
+/// Writes and syncs a new file under a temporary name in `dir`.
+fn stage_file(
+    dir: &Path,
+    bytes: &[u8],
+    live: &mut impl FnMut() -> Result<(), StorageMaintenanceRefusal>,
+) -> Result<PendingFileGuard, StorageMaintenanceRefusal> {
+    live()?;
     let seq = PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pending = dir.join(format!(".striped.{}.{seq}.pending", std::process::id()));
-    let mut guard = PendingFileGuard::armed(pending.clone());
+    let guard = PendingFileGuard::armed(pending);
 
     let mut open = OpenOptions::new();
     open.write(true).create_new(true);
@@ -300,30 +479,39 @@ fn write_file_atomic_cancellable(
         open.mode(0o600);
     }
     let mut file = open
-        .open(&pending)
+        .open(guard.path())
         .map_err(|error| StorageMaintenanceRefusal::Io {
             operation: "create_striped_pending",
             detail: error.to_string(),
         })?;
     for chunk in bytes.chunks(256 * 1024) {
-        ensure_live(request, caller_live)?;
+        live()?;
         file.write_all(chunk)
             .map_err(|error| StorageMaintenanceRefusal::Io {
                 operation: "write_striped_pending",
                 detail: error.to_string(),
             })?;
     }
-    ensure_live(request, caller_live)?;
+    live()?;
     file.sync_all()
         .map_err(|error| StorageMaintenanceRefusal::Io {
             operation: "sync_striped_pending",
             detail: error.to_string(),
         })?;
-    drop(file);
+    Ok(guard)
+}
 
+fn write_file_atomic_cancellable(
+    dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    request: &NodeRequestContext,
+    caller_live: &mut impl FnMut() -> bool,
+) -> Result<(), StorageMaintenanceRefusal> {
+    let mut staged = stage_file(dir, bytes, &mut || ensure_live(request, caller_live))?;
     ensure_live(request, caller_live)?;
     crate::durable_fs::rename_and_sync_dir(
-        &pending,
+        staged.path(),
         dest,
         "rename_striped_file",
         "raptorq_repair_striped",
@@ -332,7 +520,7 @@ fn write_file_atomic_cancellable(
         operation: "rename_striped_file",
         detail: error.to_string(),
     })?;
-    guard.disarm();
+    staged.disarm();
     Ok(())
 }
 
@@ -421,82 +609,106 @@ impl OneNode {
             .min(validated.roots.len());
 
         let mut objects_protected = 0_usize;
+        let mut unprotected: Vec<UnprotectedObject> = Vec::new();
         let mut chunked_large_objects_protected = 0_usize;
         let mut chunks_created = 0_usize;
         let mut raw_object_bytes = 0_u64;
         let mut total_striped_shard_bytes = 0_u64;
         let mut total_manifest_bytes = 0_u64;
         let mut written_manifests: Vec<(GitOid, Vec<u8>)> = Vec::with_capacity(closure_ids.len());
+        let mut group = PieceGroup::new(&validated.roots);
 
+        let object_limit = MAX_STRIPED_OBJECT_BYTES.min(self.max_object_bytes);
         for oid in closure_ids {
             ensure_live(request, caller_live)?;
-            let whole = self
-                .fabric
-                .read_whole_bounded(*oid, self.max_object_bytes)?;
+            let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
+            if header.payload_length > object_limit {
+                unprotected.push(UnprotectedObject {
+                    oid: *oid,
+                    bytes: header.payload_length,
+                });
+                continue;
+            }
+            let whole = self.fabric.read_whole_bounded(*oid, object_limit)?;
             ensure_live(request, caller_live)?;
             let payload = whole.object.payload();
             let kind = whole.object.envelope().object_kind();
             let format = oid.algorithm();
 
-            let mut encode_live = || caller_live() && request.is_live();
-            let (manifest, all_shards) = encode_object_chunked_striped(
-                format,
-                kind,
-                payload,
-                options.geometry,
-                key_meta,
-                &security,
-                &mut encode_live,
-            )
-            .map_err(|err| {
-                if !request.is_live() || !caller_live() {
-                    StorageMaintenanceRefusal::Cancelled
-                } else {
-                    StorageMaintenanceRefusal::Raptor(err)
-                }
-            })?;
-            if manifest.native_oid != *oid {
+            let mut verifier = StreamingObjectVerifier::new(format, kind, payload.len() as u64);
+            verifier.update(payload);
+            let (native_oid, payload_commitment) = verifier.finish()?;
+            if native_oid != *oid {
                 return Err(StorageMaintenanceRefusal::Raptor(
                     RaptorRefusal::CandidateCommitmentMismatch,
                 ));
             }
 
-            // Write shards body-first across the k + m distinct domain stores.
-            for (chunk_idx, chunk_shards) in all_shards.iter().enumerate() {
-                for (domain_idx, shard) in chunk_shards.iter().enumerate() {
-                    ensure_live(request, caller_live)?;
+            // One chunk at a time, so that a large object never has all of its
+            // pieces in memory. An empty object is one empty chunk.
+            let mut descriptors = Vec::with_capacity(payload.len().div_ceil(CHUNK_BLOCK_BYTES));
+            for start in (0..payload.len().max(1)).step_by(CHUNK_BLOCK_BYTES) {
+                let chunk = &payload[start..payload.len().min(start + CHUNK_BLOCK_BYTES)];
+                let chunk_index = u32::try_from(descriptors.len())
+                    .map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
+                let mut encode_live = || caller_live() && request.is_live();
+                let (descriptor, shards) = encode_chunk_striped(
+                    native_oid,
+                    chunk_index,
+                    start as u64,
+                    chunk,
+                    options.geometry,
+                    key_meta,
+                    &security,
+                    &mut encode_live,
+                )
+                .map_err(|err| {
+                    if !request.is_live() || !caller_live() {
+                        StorageMaintenanceRefusal::Cancelled
+                    } else {
+                        StorageMaintenanceRefusal::Raptor(err)
+                    }
+                })?;
+                for (domain_idx, shard) in shards.iter().enumerate() {
                     let wire = shard.encode();
-                    let shards_dir = validated.roots[domain_idx]
-                        .join("striped_v2")
-                        .join("shards");
+                    total_striped_shard_bytes =
+                        total_striped_shard_bytes.saturating_add(wire.len() as u64);
                     let dest = shard_file_path(
                         &validated.roots[domain_idx],
                         *oid,
-                        chunk_idx as u32,
+                        chunk_index,
                         domain_idx as u16,
                     );
-                    write_file_atomic_cancellable(&shards_dir, &dest, &wire, request, caller_live)?;
-                    total_striped_shard_bytes =
-                        total_striped_shard_bytes.saturating_add(wire.len() as u64);
+                    group.add_piece(domain_idx, dest, wire);
+                }
+                descriptors.push(descriptor);
+                if group.is_full() {
+                    group.write(request, caller_live)?;
                 }
             }
 
-            // Write the self-verifying ChunkedRaptorQManifest root-last to m + 1
-            // domains so ANY m simultaneous domain wipes still leave >= 1 manifest!
+            // The self-verifying description goes to m + 1 folders, so that any m
+            // lost folders still leave one.
+            let manifest = ChunkedRaptorQManifest::build(
+                format,
+                native_oid,
+                kind,
+                payload.len() as u64,
+                payload_commitment,
+                CHUNK_BLOCK_BYTES as u32,
+                options.geometry,
+                key_meta,
+                descriptors,
+            )?;
             let manifest_wire = manifest.encode();
-            for domain_root in validated.roots.iter().take(manifest_replicas) {
-                ensure_live(request, caller_live)?;
-                let manifests_dir = domain_root.join("striped_v2").join("manifests");
-                let dest = manifest_file_path(domain_root, *oid);
-                write_file_atomic_cancellable(
-                    &manifests_dir,
-                    &dest,
-                    &manifest_wire,
-                    request,
-                    caller_live,
-                )?;
+            for (folder, root) in validated.roots.iter().enumerate().take(manifest_replicas) {
                 total_manifest_bytes =
                     total_manifest_bytes.saturating_add(manifest_wire.len() as u64);
+                group.add_description(
+                    folder,
+                    manifest_file_path(root, *oid),
+                    manifest_wire.clone(),
+                );
             }
 
             raw_object_bytes = raw_object_bytes.saturating_add(payload.len() as u64);
@@ -509,6 +721,8 @@ impl OneNode {
                 written_manifests.push((*oid, manifest_wire));
             }
         }
+
+        group.write(request, caller_live)?;
 
         // Atomic opt-in DUR-002 -> DUR-002-STRIPED-V2 activation: verify readback
         // of every manifest and shard digest across all domains BEFORE writing the
@@ -602,12 +816,14 @@ impl OneNode {
             non_claim: validated.non_claim,
             objects_in_closure: closure_ids.len(),
             objects_protected,
+            unprotected,
             chunked_large_objects_protected,
             chunks_created,
             raw_object_bytes,
             total_striped_shard_bytes,
             total_manifest_bytes,
             total_striped_stored_bytes,
+            files_written: group.files_written,
             total_storage_amplification_per_mille,
             migration_activated,
             legacy_unstriped_retained,
@@ -669,7 +885,20 @@ impl OneNode {
             RaptorKeyRing::load_or_init_node_managed(&self.maintenance_root(), false)?
         };
 
+        if !validated
+            .roots
+            .iter()
+            .any(|root| root.join("striped_v2").join("manifests").is_dir())
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "none of the given folders holds striped repair data; check that all of them are mounted",
+            ));
+        }
+
         let closure_ids = materialized.selected_closure().closure().objects();
+        let manifest_replicas = usize::from(options.geometry.m)
+            .saturating_add(1)
+            .min(validated.roots.len());
         let retained: BTreeSet<GitOid> = closure_ids.iter().copied().collect();
         let mut verified_epochs: BTreeSet<u32> = BTreeSet::new();
         let mut objects_checked = 0_usize;
@@ -678,6 +907,8 @@ impl OneNode {
         let mut chunked_large_objects_repaired = 0_usize;
         let mut domain_shards_healed = 0_usize;
         let mut dry_run_repairable_objects = 0_usize;
+        let mut unrepaired: Vec<UnrepairedObject> = Vec::new();
+        let mut without_repair_data: Vec<GitOid> = Vec::new();
         let mut surviving_domains_min = validated.roots.len();
         let mut first_hook = Some(&mut before_revalidate);
 
@@ -693,10 +924,26 @@ impl OneNode {
             objects_checked = objects_checked.saturating_add(1);
 
             // Load verified ChunkedRaptorQManifest from any surviving domain replica.
-            let manifest = load_verified_manifest(&validated.roots, *oid)?;
-            if manifest.native_oid != *oid || manifest.geometry != options.geometry {
-                return Err(StorageMaintenanceRefusal::Raptor(
-                    RaptorRefusal::ManifestScopeMismatch,
+            // An object without one says nothing about the others, so it is named
+            // and the run goes on.
+            let manifest = match load_verified_manifest(&validated.roots, *oid) {
+                Ok(manifest) => manifest,
+                Err(reason) => {
+                    if self.primary_object_intact(*oid) {
+                        without_repair_data.push(*oid);
+                    } else {
+                        objects_missing_or_corrupt = objects_missing_or_corrupt.saturating_add(1);
+                        unrepaired.push(UnrepairedObject {
+                            oid: *oid,
+                            reason: reason.to_owned(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            if manifest.geometry != options.geometry {
+                return Err(StorageMaintenanceRefusal::InvalidQuery(
+                    "the repair data in these folders was written with other --stripe-k and --stripe-m values",
                 ));
             }
 
@@ -722,7 +969,14 @@ impl OneNode {
             let primary_healthy = self.check_primary_object_healthy(*oid, &manifest);
             let mut missing_domains_per_chunk: Vec<Vec<usize>> =
                 Vec::with_capacity(manifest.chunks.len());
-            let mut any_domain_missing = false;
+            let manifest_wire = manifest.encode();
+            let damaged_manifests: Vec<usize> = (0..manifest_replicas)
+                .filter(|&d_idx| {
+                    fs::read(manifest_file_path(&validated.roots[d_idx], *oid))
+                        .map_or(true, |bytes| bytes != manifest_wire)
+                })
+                .collect();
+            let mut any_domain_missing = !damaged_manifests.is_empty();
             for chunk in &manifest.chunks {
                 let mut missing = Vec::new();
                 let mut present = 0_usize;
@@ -792,7 +1046,17 @@ impl OneNode {
                 if !request.is_live() || !caller_live() {
                     return Err(StorageMaintenanceRefusal::Cancelled);
                 }
-                return Err(StorageMaintenanceRefusal::Raptor(raptor_err));
+                // Too few intact pieces are left for this object. The others may still
+                // have enough.
+                unrepaired.push(UnrepairedObject {
+                    oid: *oid,
+                    reason: if primary_healthy {
+                        "the object is intact, but too few of its pieces are left to write the lost ones again; run fg repair protect".to_owned()
+                    } else {
+                        raptor_err.to_string()
+                    },
+                });
+                continue;
             }
 
             // Invoke optional drill hook before final live authority revalidation.
@@ -859,24 +1123,18 @@ impl OneNode {
             // chunks and the manifest's verified key context so full k + m
             // redundancy is restored cleanly!
             if options.heal_missing_domains && any_domain_missing {
-                let manifest_wire = manifest.encode();
-                let manifest_replicas = usize::from(options.geometry.m)
-                    .saturating_add(1)
-                    .min(validated.roots.len());
-                for (d_idx, domain_root) in validated.roots.iter().enumerate() {
+                for domain_root in &validated.roots {
                     ensure_striped_domain_dirs(domain_root)?;
-                    if d_idx < manifest_replicas {
-                        let mp = manifest_file_path(domain_root, *oid);
-                        if fs::symlink_metadata(&mp).is_err() {
-                            write_file_atomic_cancellable(
-                                &domain_root.join("striped_v2").join("manifests"),
-                                &mp,
-                                &manifest_wire,
-                                request,
-                                caller_live,
-                            )?;
-                        }
-                    }
+                }
+                for &d_idx in &damaged_manifests {
+                    let domain_root = &validated.roots[d_idx];
+                    write_file_atomic_cancellable(
+                        &domain_root.join("striped_v2").join("manifests"),
+                        &manifest_file_path(domain_root, *oid),
+                        &manifest_wire,
+                        request,
+                        caller_live,
+                    )?;
                 }
                 for (chunk_idx, missing_domains) in missing_domains_per_chunk.iter().enumerate() {
                     if missing_domains.is_empty() {
@@ -934,9 +1192,32 @@ impl OneNode {
             chunked_large_objects_repaired,
             domain_shards_healed,
             dry_run_repairable_objects,
-            repairs_refused: 0,
+            repairs_refused: unrepaired.len(),
+            unrepaired,
+            without_repair_data,
             surviving_domains_min,
         })
+    }
+
+    /// Whether the stored object still has the bytes its ID names. An object too
+    /// large for this profile is not read; only its envelope is checked.
+    fn primary_object_intact(&self, oid: GitOid) -> bool {
+        let Ok(header) = self.fabric.read_header_bounded(oid, u64::MAX) else {
+            return false;
+        };
+        if header.payload_length > MAX_STRIPED_OBJECT_BYTES.min(self.max_object_bytes) {
+            return true;
+        }
+        let Ok(whole) = self.fabric.read_whole_bounded(oid, header.payload_length) else {
+            return false;
+        };
+        native_object_type(whole.object.envelope().object_kind())
+            .ok()
+            .and_then(|kind| {
+                self.verified_git_object(kind, whole.object.payload().to_vec())
+                    .ok()
+            })
+            .is_some_and(|object| object.identity() == oid)
     }
 
     fn check_primary_object_healthy(&self, oid: GitOid, manifest: &ChunkedRaptorQManifest) -> bool {
@@ -959,31 +1240,29 @@ impl OneNode {
     }
 }
 
+/// Reads one object's manifest from the first folder that has it intact, or says
+/// why there is none.
 fn load_verified_manifest(
     domain_roots: &[PathBuf],
     oid: GitOid,
-) -> Result<ChunkedRaptorQManifest, StorageMaintenanceRefusal> {
+) -> Result<ChunkedRaptorQManifest, &'static str> {
     let mut saw_corrupt = false;
     for root in domain_roots {
         let mp = manifest_file_path(root, oid);
         match fs::read(&mp) {
             Ok(bytes) => match ChunkedRaptorQManifest::decode_verified(&bytes) {
-                Ok(manifest) => return Ok(manifest),
-                Err(_) => saw_corrupt = true,
+                Ok(manifest) if manifest.native_oid == oid => return Ok(manifest),
+                Ok(_) | Err(_) => saw_corrupt = true,
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => saw_corrupt = true,
         }
     }
-    if saw_corrupt {
-        Err(StorageMaintenanceRefusal::Raptor(
-            RaptorRefusal::CandidateCommitmentMismatch,
-        ))
+    Err(if saw_corrupt {
+        "the description of its pieces is damaged in every folder"
     } else {
-        Err(StorageMaintenanceRefusal::Fabric(Box::new(
-            StoreRefusal::ObjectAbsent,
-        )))
-    }
+        "no repair data; it was added after the last protection run"
+    })
 }
 
 fn load_surviving_shards(
@@ -1079,5 +1358,82 @@ mod durability_tests {
         );
         let _ = node.shutdown();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_group_is_complete_in_every_folder_or_leaves_no_description() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let top = std::env::temp_dir().join(format!(
+            "fg-striped-group-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (node, _) = crate::OneNode::init(crate::NodeConfig::new(
+            top.join("repo"),
+            fgit_types::TenantId::from_bytes([0x11; 16]),
+            fgit_types::RepositoryId::from_bytes([0x22; 16]),
+        ))
+        .unwrap();
+        let request = node.request_context();
+        let folders: Vec<PathBuf> = (0..3).map(|n| top.join(format!("d{n}"))).collect();
+        for folder in &folders {
+            ensure_striped_domain_dirs(folder).unwrap();
+        }
+        let names = |below: &str| -> usize {
+            folders
+                .iter()
+                .map(|folder| {
+                    fs::read_dir(folder.join("striped_v2").join(below))
+                        .unwrap()
+                        .count()
+                })
+                .sum()
+        };
+        let write = |live: &mut dyn FnMut() -> bool| {
+            let mut group = PieceGroup::new(&folders);
+            for (number, folder) in folders.iter().enumerate() {
+                for piece in 0..4 {
+                    let dest = folder.join(format!("striped_v2/shards/{piece}"));
+                    group.add_piece(number, dest, vec![piece; 1000]);
+                }
+                let dest = folder.join("striped_v2/manifests/m");
+                group.add_description(number, dest, b"description".to_vec());
+            }
+            group
+                .write(&request, &mut || live())
+                .map(|()| group.files_written)
+        };
+
+        // The pieces of one folder are not durable: no folder gets a description.
+        {
+            let _fail = crate::durable_fs::ScopedDirSyncFailure::fail_next(1);
+            let refusal = write(&mut || true).expect_err("a failed folder sync is an error");
+            assert!(matches!(refusal, StorageMaintenanceRefusal::Io { .. }));
+        }
+        assert_eq!(names("manifests"), 0);
+
+        // Stopped after the pieces: the same.
+        let mut asked = 0;
+        let stopped = write(&mut || {
+            asked += 1;
+            asked < 2
+        });
+        assert!(matches!(stopped, Err(StorageMaintenanceRefusal::Cancelled)));
+        assert_eq!((names("shards"), names("manifests")), (12, 0));
+
+        // The next run adds what is missing, and one more adds nothing.
+        assert_eq!(write(&mut || true).unwrap(), 3);
+        assert_eq!(write(&mut || true).unwrap(), 0);
+        let damaged = folders[1].join("striped_v2/shards/2");
+        fs::write(&damaged, vec![9; 1000]).unwrap();
+        assert_eq!(write(&mut || true).unwrap(), 1);
+        assert_eq!(fs::read(&damaged).unwrap(), vec![2; 1000]);
+        assert_eq!(
+            (names("shards"), names("manifests")),
+            (12, 3),
+            "no temporary file is left"
+        );
+        let _ = node.shutdown();
+        let _ = fs::remove_dir_all(&top);
     }
 }

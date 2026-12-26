@@ -171,6 +171,7 @@ suites-repair-compaction_e2e	frankengit-root-doctrine-x2mv.4.87	g3	scripts/e2e/s
 suites-repair-lrc_por_e2e	frankengit-1vgmt	single-node	scripts/e2e/suites/repair/lrc_por_e2e.sh	linux	optional	fault	pass
 suites-repair-raptorq_hardening_e2e	frankengit-fg077-raptorq-permeation-2zav.1	g3	scripts/e2e/suites/repair/raptorq_hardening_e2e.sh	linux	required	fault	pass
 suites-repair-raptorq_striped_large_blob_e2e	frankengit-738g	single-node	scripts/e2e/suites/repair/raptorq_striped_large_blob_e2e.sh	linux	optional	fault	pass
+suites-repair-repair_protection_default	frankengit-default-repair-protection-fkbd4	single-node	scripts/e2e/suites/repair/repair_protection_default.sh	linux	optional	fault	pass
 suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	scripts/e2e/suites/repair/scrub_scheduler.sh	linux	required	mechanism	pass
 suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	scripts/e2e/suites/repair/storage_maintenance_e2e.sh	linux	required	mechanism	pass
 suites-runner-hostile_corpus	frankengit-fg034b-ci-corpus-kzi	g4	scripts/e2e/suites/runner/hostile_corpus.sh	linux	required	security	pass

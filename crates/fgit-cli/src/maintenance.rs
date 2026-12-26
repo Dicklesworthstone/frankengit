@@ -5,11 +5,12 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use fgit_node::storage_maintenance::{
     MAX_NODE_REPAIR_PAGES, NodeCompactionOptions, NodeGcOptions, NodeRepairCursor,
     NodeRepairOptions, RaptorKeyRing, RaptorProtectOptions, RaptorSegmentProfileMode,
-    StripedProtectOptions, StripedRepairOptions,
+    StorageMaintenanceRefusal, StripedProtectOptions, StripedRepairOptions, UnprotectedObject,
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_raptorq::StripeGeometry;
@@ -55,29 +56,32 @@ const REPAIR_USAGE: &str = "usage: fg repair keygen <private-key-file>
          [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
          [--drop-source-symbols <N>]
 
-`protect` defaults to DUR-002-STRIPED-V2 (`striped-v2`, systematic (k, m)
-multi-domain striping + 4 MiB Merkle-bound ChunkedRaptorQManifest for arbitrary
-large blobs at <1.5x total storage across k+m strictly distinct failure domains,
-default k=6 m=2 -> 8 `--domain-store` directories). With fewer failure domains,
-`protect` refuses and explains instead of claiming protection. To convert an
-existing legacy unstriped store safely without removing old copies before
-readback verification completes, pass `--migrate-from-unstriped` with k+m
-`--domain-store` directories. Legacy unstriped profiles (`--profile multi-tier`
-or `--profile microsegment`) remain available explicitly; skipping any object
-exceeding their 4.125 MiB ceiling reports `\"protection_complete\":false` and
-exits 5 unless `--allow-oversized-skip` is passed. LRC profiles remain opt-in
-and are never selected by default.
+`protect` writes repair data for every object. The folders decide the layout:
+  no --domain-store      one set of repair data (profile multi-tier), inside the
+                         store or in --repair-store <dir>. Objects over 4.125 MiB
+                         are not covered.
+  3 to 18 --domain-store the objects are cut into pieces over the folders
+                         (profile striped-v2). With 3 to 5 folders any one may be
+                         lost, with 6 or more any two; --stripe-k and --stripe-m
+                         choose another split. Each folder needs its own device.
+                         Objects over 1 GiB are not covered.
+The result names every object without repair data under \"not_protected\", and the
+exit status is then 5 unless --allow-oversized-skip is given. --profile selects a
+layout by name. --migrate-from-unstriped changes to pieces: every piece is read
+back before the store records the new layout, and the old repair data stays.
+LRC profiles are never selected by default.
 `run` drives fgit-repair's ScrubWorker + RaptorQ quarantine repair (dry-run by
-default); existing legacy unstriped stores remain readable and repairable
-without `--profile`. Pass --apply to restore damaged/missing objects only after
+default). Give it the same folders as `protect`: --domain-store for pieces,
+--repair-store or nothing for one set of repair data. An object without repair
+data is named and does not hold up the others. Pass --apply to restore damaged/missing objects only after
 verifying symbol MACs, original commitments, and revalidating the live
 RepositoryAuthorityHead.
 Repair validates the complete sorted inventory (at most 65536 entries), then loads
 at most 512 targets and 8 MiB of decoded target storage per page. --max-targets
 is an additional upper bound. A moved head, revoked/unknown key epoch, or changed
 custody refuses success.
-Exit 0: complete and clean/repaired; 5: incomplete protection (oversized objects
-skipped without --allow-oversized-skip); 4: more targets remain;
+Exit 0: complete and clean/repaired; 5: some objects got no repair data (and
+--allow-oversized-skip was not given); 4: more targets remain;
 3: suspect targets remain or dry-run repairable (takes precedence over 4); 2: error.";
 
 const COMPACT_USAGE: &str =
@@ -93,14 +97,21 @@ CAS with anti-rollback activation, and optionally pass --reclaim-loose (or run
 `fg gc --apply`) to reclaim superseded loose object files after fresh readback.
 Exit 0: ok; 2: error or refusal.";
 
+/// No import path stores a larger object (`fg backup restore --max-blob-bytes`).
+const LARGEST_STORED_OBJECT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
 fn open_service_node(
     storage: PathBuf,
     tenant: TenantId,
     repository: RepositoryId,
     format: GitHashAlgorithm,
 ) -> Result<OneNode, String> {
+    // These commands read each object's envelope and take or leave the object by
+    // its size. The server's limit for one object must not end them.
     let mut node = OneNode::open_existing(
-        NodeConfig::new(storage, tenant, repository).with_object_format(format),
+        NodeConfig::new(storage, tenant, repository)
+            .with_object_format(format)
+            .with_max_object_bytes(LARGEST_STORED_OBJECT_BYTES),
     )
     .map_err(|e| e.to_string())?;
     node.bring_into_service_at_current_head()
@@ -588,55 +599,35 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     if !trusted {
         return Err("--trusted-local is required for fg repair".into());
     }
-    let effective_striped = if protect_mode {
-        // `fg repair protect` defaults to `striped-v2` whenever no legacy
-        // unstriped profile (`--profile multi-tier|microsegment`) was chosen.
-        striped_profile || segment_profile_mode.is_none()
-    } else {
-        striped_profile
-    };
-    if effective_striped {
+    let striped = segment_profile_mode.is_none()
+        && (striped_profile
+            || !domain_stores.is_empty()
+            || stripe_k.is_some()
+            || stripe_m.is_some());
+    if striped {
         if repair_store.is_some()
             || failure_domain_label.is_some()
             || require_distinct_failure_domain
             || require_distinct_device
             || repair_overhead_per_mille.is_some()
-            || allow_oversized_skip
             || max_targets.is_some()
             || max_pages.is_some()
             || cursor.is_some()
             || drop_source_symbols.is_some()
         {
-            return Err(if striped_profile {
-                "unstriped repair flags cannot be combined with --profile striped-v2".into()
-            } else {
-                "fg repair protect defaults to striped-v2 (1.413x overhead, full large-object support across k+m failure domains); legacy unstriped flags require explicitly passing --profile multi-tier or --profile microsegment".into()
-            });
+            return Err("--repair-store, --failure-domain, --require-distinct-*, --repair-overhead-per-mille, --max-targets, --max-pages, --cursor and --drop-source-symbols belong to one set of repair data; they cannot be combined with --domain-store folders or --profile striped-v2".into());
         }
-        let geometry = StripeGeometry::new(stripe_k.unwrap_or(6), stripe_m.unwrap_or(2))
-            .map_err(|e| e.to_string())?;
-        if domain_stores.len() != usize::from(geometry.total_shards()) {
-            let required = geometry.total_shards();
-            return Err(if striped_profile {
-                format!(
-                    "--profile striped-v2 requires exactly {required} --domain-store directories (k={} + m={}), got {}",
-                    geometry.k,
-                    geometry.m,
-                    domain_stores.len()
-                )
-            } else {
-                format!(
-                    "fg repair protect defaults to striped-v2, which requires {required} separate --domain-store failure domains (k={} + m={}), got {}; refusing to claim protection with fewer failure domains (supply {required} --domain-store directories, or opt into legacy unstriped custody explicitly with --profile multi-tier or --profile microsegment)",
-                    geometry.k,
-                    geometry.m,
-                    domain_stores.len()
-                )
-            });
-        }
+        let geometry = stripes_for(domain_stores.len(), stripe_k, stripe_m)?;
         let format = format.unwrap_or(GitHashAlgorithm::Sha1);
         let node = open_service_node(storage, tenant, repository, format)?;
+        let begun = Instant::now();
         let request = fgit_cli::command_request_context(&node);
         if protect_mode {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "fg repair protect: {}",
+                striped_plan(geometry)
+            );
             let result = node.runtime().block_on(node.protect_raptorq_striped_in(
                 &request,
                 StripedProtectOptions {
@@ -650,10 +641,16 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                 },
             ));
             let close = node.shutdown().err().map(|e| e.to_string());
-            let report = result.map_err(|e| e.to_string())?;
+            let report = result.map_err(|e| {
+                failure_text(
+                    &e,
+                    begun.elapsed(),
+                    "the finished repair data is kept, and the same command goes on from there",
+                )
+            })?;
             let non_claim_json = report.non_claim.map_or_else(|| "null".to_owned(), quote);
             let line = format!(
-                "{{\"schema\":\"frankengit.cli.repair_protect_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"domain_count\":{},\"key_epoch\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"objects_in_closure\":{},\"objects_protected\":{},\"chunked_large_objects_protected\":{},\"chunks_created\":{},\"raw_object_bytes\":{},\"total_striped_shard_bytes\":{},\"total_manifest_bytes\":{},\"total_striped_stored_bytes\":{},\"total_storage_amplification_per_mille\":{},\"migration_activated\":{},\"legacy_unstriped_retained\":{},\"node_closed\":{}}}",
+                "{{\"schema\":\"frankengit.cli.repair_protect_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"domain_count\":{},\"key_epoch\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"objects_in_closure\":{},\"objects_protected\":{},\"chunked_large_objects_protected\":{},\"chunks_created\":{},\"raw_object_bytes\":{},\"total_striped_shard_bytes\":{},\"total_manifest_bytes\":{},\"total_striped_stored_bytes\":{},\"files_written\":{},\"total_storage_amplification_per_mille\":{},\"repair_data_per_mille\":{},\"migration_activated\":{},\"legacy_unstriped_retained\":{},\"protection_complete\":{},\"not_protected\":{},\"node_closed\":{}}}",
                 quote(&report.authority_head.to_string()),
                 quote(&head_token(report.authority_head)),
                 quote(report.durable_class),
@@ -671,16 +668,24 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                 report.total_striped_shard_bytes,
                 report.total_manifest_bytes,
                 report.total_striped_stored_bytes,
+                report.files_written,
                 report.total_storage_amplification_per_mille,
+                per_mille(report.total_striped_stored_bytes, report.raw_object_bytes),
                 report.migration_activated,
                 report.legacy_unstriped_retained,
+                report.unprotected.is_empty(),
+                unprotected_json(&report.unprotected),
                 close.is_none(),
             );
+            warn_unprotected(&report.unprotected, "1 GiB");
             writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
             if let Some(error) = close {
                 return Err(error);
             }
-            return Ok(0);
+            return Ok(protect_exit_code(
+                report.unprotected.len(),
+                allow_oversized_skip,
+            ));
         }
 
         let result = node.runtime().block_on(node.repair_raptorq_striped_in(
@@ -697,7 +702,7 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             },
         ));
         let close = node.shutdown().err().map(|e| e.to_string());
-        let report = result.map_err(|e| e.to_string())?;
+        let report = result.map_err(|e| failure_text(&e, begun.elapsed(), RESTORED_IS_KEPT))?;
         let non_claim_json = report.non_claim.map_or_else(|| "null".to_owned(), quote);
         let epochs_json = format!(
             "[{}]",
@@ -708,8 +713,21 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let not_repaired_json = format!(
+            "[{}]",
+            report
+                .unrepaired
+                .iter()
+                .map(|object| format!(
+                    "{{\"oid\":{},\"reason\":{}}}",
+                    quote(&object.oid.to_string()),
+                    quote(&object.reason)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let line = format!(
-            "{{\"schema\":\"frankengit.cli.repair_run_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"key_epochs_verified\":{epochs_json},\"objects_checked\":{},\"objects_missing_or_corrupt\":{},\"objects_repaired\":{},\"chunked_large_objects_repaired\":{},\"domain_shards_healed\":{},\"dry_run_repairable_objects\":{},\"repairs_refused\":{},\"surviving_domains_min\":{},\"node_closed\":{}}}",
+            "{{\"schema\":\"frankengit.cli.repair_run_striped.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"durable_class\":{},\"coding_profile\":{},\"stripe_k\":{},\"stripe_m\":{},\"all_distinct_devices\":{},\"non_claim\":{non_claim_json},\"key_epochs_verified\":{epochs_json},\"objects_checked\":{},\"objects_missing_or_corrupt\":{},\"objects_repaired\":{},\"chunked_large_objects_repaired\":{},\"domain_shards_healed\":{},\"dry_run_repairable_objects\":{},\"repairs_refused\":{},\"not_repaired\":{},\"objects_without_repair_data\":{},\"surviving_domains_min\":{},\"node_closed\":{}}}",
             quote(&report.authority_head.to_string()),
             quote(&head_token(report.authority_head)),
             report.generation,
@@ -726,9 +744,18 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             report.domain_shards_healed,
             report.dry_run_repairable_objects,
             report.repairs_refused,
+            not_repaired_json,
+            report.without_repair_data.len(),
             report.surviving_domains_min,
             close.is_none(),
         );
+        if !report.without_repair_data.is_empty() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "warning: {} object(s) are intact but have no repair data, mostly because they were added after the last fg repair protect; run it again to cover them",
+                report.without_repair_data.len()
+            );
+        }
         writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
         if let Some(error) = close {
             return Err(error);
@@ -744,13 +771,11 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         || migrate_from_unstriped
         || no_heal_domains
     {
-        return Err(
-            "--stripe-k, --stripe-m, --domain-store, --allow-logical-domain-test-only, --migrate-from-unstriped, and --no-heal-domains require --profile striped-v2"
-                .into(),
-        );
+        return Err("--stripe-k, --stripe-m, --allow-logical-domain-test-only, --migrate-from-unstriped and --no-heal-domains need --domain-store folders, and none of them can be combined with --profile multi-tier or microsegment".into());
     }
     let format = format.unwrap_or(GitHashAlgorithm::Sha1);
     let node = open_service_node(storage, tenant, repository, format)?;
+    let begun = Instant::now();
     let request = fgit_cli::command_request_context(&node);
 
     if protect_mode {
@@ -765,6 +790,15 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                 .unwrap_or(RaptorSegmentProfileMode::MultiTier),
             ..RaptorProtectOptions::default()
         };
+        let object_ceiling = match protect_opts.segment_profile_mode {
+            RaptorSegmentProfileMode::MultiTier => "4.125 MiB",
+            RaptorSegmentProfileMode::MicrosegmentOnly => "8 KiB",
+        };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "fg repair protect: {}",
+            single_plan(protect_opts.repair_store.as_deref(), object_ceiling)
+        );
         if let Some(overhead) = repair_overhead_per_mille {
             protect_opts.repair_overhead_per_mille = overhead;
         }
@@ -772,10 +806,16 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             .runtime()
             .block_on(node.protect_raptorq_microsegments_in(&request, protect_opts));
         let close = node.shutdown().err().map(|e| e.to_string());
-        let report = result.map_err(|e| e.to_string())?;
-        let protection_complete = report.objects_oversized_skipped == 0;
+        let report = result.map_err(|e| {
+            failure_text(
+                &e,
+                begun.elapsed(),
+                "this layout starts from the beginning each time",
+            )
+        })?;
+        let protection_complete = report.unprotected.is_empty();
         let line = format!(
-            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"protection_complete\":{},\"oversized_skip_allowed\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"total_storage_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
+            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"protection_complete\":{},\"oversized_skip_allowed\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"total_storage_amplification_per_mille\":{},\"repair_data_per_mille\":{},\"coding_beats_triple_replica\":{},\"not_protected\":{},\"node_closed\":{}}}",
             quote(&report.authority_head.to_string()),
             quote(&head_token(report.authority_head)),
             quote(report.durable_class),
@@ -801,22 +841,18 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             report.triple_replica_bytes,
             report.coding_amplification_per_mille,
             report.total_storage_amplification_per_mille,
+            per_mille(report.persisted_bundle_bytes, report.raw_object_bytes),
             report.coding_beats_triple_replica,
+            unprotected_json(&report.unprotected),
             close.is_none(),
         );
-        if !protection_complete {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "warning: fg repair protect skipped {} object(s) exceeding the 4.125 MiB legacy unstriped RaptorQ segment ceiling; primary loss of those objects will NOT be recoverable from external custody (use default striped-v2 across k+m failure domains for full large-object protection, or pass --allow-oversized-skip to accept incomplete protection)",
-                report.objects_oversized_skipped
-            );
-        }
+        warn_unprotected(&report.unprotected, object_ceiling);
         writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
         if let Some(error) = close {
             return Err(error);
         }
-        return Ok(legacy_protect_exit_code(
-            report.objects_oversized_skipped,
+        return Ok(protect_exit_code(
+            report.unprotected.len(),
             allow_oversized_skip,
         ));
     }
@@ -898,11 +934,120 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     })
 }
 
-const fn legacy_protect_exit_code(
-    objects_oversized_skipped: usize,
-    allow_oversized_skip: bool,
-) -> u8 {
-    if objects_oversized_skipped > 0 && !allow_oversized_skip {
+/// How many pieces hold data (k) and how many are spare (m) when the objects are
+/// cut into one piece per folder.
+fn stripes_for(folders: usize, k: Option<u16>, m: Option<u16>) -> Result<StripeGeometry, String> {
+    if folders < 3 {
+        return Err(format!(
+            "pieces need at least three --domain-store folders, each on its own device, got {folders}; to write one set of repair data use --repair-store <dir> instead"
+        ));
+    }
+    let count = u16::try_from(folders).map_err(|_| "too many --domain-store folders".to_owned())?;
+    let (k, m) = match (k, m) {
+        (Some(k), Some(m)) => (k, m),
+        (Some(k), None) => (k, count.saturating_sub(k)),
+        (None, m) => {
+            let m = m.unwrap_or(if count < 6 { 1 } else { 2 });
+            (count.saturating_sub(m), m)
+        }
+    };
+    let geometry = StripeGeometry::new(k, m).map_err(|_| {
+        format!(
+            "{folders} --domain-store folders would give {k} pieces with data and {m} spare ones; allowed are 2 to 16 with data (--stripe-k) and 1 to 8 spare (--stripe-m)"
+        )
+    })?;
+    if geometry.total_shards() != count {
+        return Err(format!(
+            "--stripe-k {k} and --stripe-m {m} need {} --domain-store folders, got {folders}",
+            geometry.total_shards()
+        ));
+    }
+    Ok(geometry)
+}
+
+fn striped_plan(geometry: StripeGeometry) -> String {
+    let ratio = geometry.theoretical_ratio_per_mille();
+    format!(
+        "cutting every object into {} pieces, one per folder (profile striped-v2); any {} of the folders may be lost; the pieces take at least {}.{:02} times the size of the objects, in addition to the store",
+        geometry.total_shards(),
+        geometry.m,
+        ratio / 1_000,
+        ratio % 1_000 / 10
+    )
+}
+
+fn single_plan(repair_store: Option<&std::path::Path>, object_ceiling: &str) -> String {
+    let place = repair_store.map_or_else(
+        || "inside the store: this helps against damaged files, not against the loss of the disk (use --repair-store <dir> on another device for that)".to_owned(),
+        |dir| format!("in {}", dir.display()),
+    );
+    format!(
+        "writing one set of repair data {place}; it takes about 1.2 times the size of the objects, more for small ones, in addition to the store; objects over {object_ceiling} are not covered"
+    )
+}
+
+fn per_mille(part: u64, whole: u64) -> u64 {
+    part.saturating_mul(1_000).checked_div(whole).unwrap_or(0)
+}
+
+fn unprotected_json(objects: &[UnprotectedObject]) -> String {
+    let rows: Vec<String> = objects
+        .iter()
+        .map(|object| {
+            format!(
+                "{{\"oid\":{},\"bytes\":{}}}",
+                quote(&object.oid.to_string()),
+                object.bytes
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+fn warn_unprotected(objects: &[UnprotectedObject], object_ceiling: &str) {
+    const NAMED: usize = 10;
+    if objects.is_empty() {
+        return;
+    }
+    let mut names: Vec<String> = objects
+        .iter()
+        .take(NAMED)
+        .map(|object| format!("{} ({} bytes)", object.oid, object.bytes))
+        .collect();
+    if objects.len() > NAMED {
+        names.push(format!(
+            "and {} more, all named in the result",
+            objects.len() - NAMED
+        ));
+    }
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "warning: {} object(s) over {object_ceiling} have no repair data and cannot be restored if the store loses them: {}. Three or more --domain-store folders on separate devices cover objects up to 1 GiB; --allow-oversized-skip accepts the gap",
+        objects.len(),
+        names.join(", ")
+    );
+}
+
+const RESTORED_IS_KEPT: &str =
+    "the restored objects are kept, and the same command goes on from there";
+
+/// Why a repair command failed. One that reached its time limit names the limit,
+/// the option, and what a repeated run finds.
+fn failure_text(error: &StorageMaintenanceRefusal, took: Duration, then: &str) -> String {
+    let limit = fgit_cli::command_timeout_duration();
+    if matches!(error, StorageMaintenanceRefusal::Cancelled) && took >= limit {
+        format!(
+            "stopped at the time limit of {} s; {then}. A longer limit: fg --timeout-secs {} repair ...",
+            fgit_cli::decimal_seconds(limit),
+            limit.as_secs().max(1).saturating_mul(4)
+        )
+    } else {
+        error.to_string()
+    }
+}
+
+const fn protect_exit_code(unprotected: usize, allow_oversized_skip: bool) -> u8 {
+    if unprotected > 0 && !allow_oversized_skip {
         5
     } else {
         0
@@ -1113,42 +1258,31 @@ mod tests {
         bad_overhead.extend(s(&["--repair-overhead-per-mille", "10"]));
         assert!(run_repair(&bad_overhead).is_err());
 
-        // Plain `fg repair protect` defaults to striped-v2 and refuses with
-        // fewer than k+m (8) failure domains instead of silently claiming
-        // legacy protection.
-        let plain_err =
-            run_repair(&s(&base)).expect_err("plain protect must refuse without 8 domains");
-        assert!(
-            plain_err.contains("striped-v2") && plain_err.contains("8 separate --domain-store"),
-            "unexpected plain protect refusal: {plain_err}"
-        );
-
-        // Fewer than k+m domains under default striped-v2 refuses and explains.
-        let mut seven_domains = s(&base);
-        for i in 0..7 {
-            seven_domains.extend(s(&["--domain-store", &format!("/tmp/d{i}")]));
+        // One set of repair data and pieces over folders cannot be mixed.
+        let mut both = s(&base);
+        both.extend(s(&["--repair-store", "/tmp/ext"]));
+        for i in 0..3 {
+            both.extend(s(&["--domain-store", &format!("/tmp/d{i}")]));
         }
-        let seven_err = run_repair(&seven_domains).expect_err("7 domains must refuse for k=6,m=2");
-        assert!(seven_err.contains("got 7") && seven_err.contains("striped-v2"));
+        let refusal = run_repair(&both).expect_err("two layouts at once must refuse");
+        assert!(refusal.contains("--domain-store"), "{refusal}");
 
-        // Legacy unstriped flags without explicit `--profile multi-tier|microsegment`
-        // refuse rather than silently falling back from striped-v2.
-        let mut implicit_legacy = s(&base);
-        implicit_legacy.extend(s(&["--repair-store", "/tmp/ext"]));
-        let legacy_err = run_repair(&implicit_legacy)
-            .expect_err("unstriped flags without --profile must refuse");
-        assert!(
-            legacy_err.contains("--profile multi-tier")
-                && legacy_err.contains("--profile microsegment"),
-            "unexpected implicit legacy refusal: {legacy_err}"
-        );
+        // One or two folders are too few for pieces; the message says what to use.
+        for folders in 1..3 {
+            let mut few = s(&base);
+            for i in 0..folders {
+                few.extend(s(&["--domain-store", &format!("/tmp/d{i}")]));
+            }
+            let refusal = run_repair(&few).expect_err("too few folders must refuse");
+            assert!(refusal.contains("--repair-store"), "{refusal}");
+        }
 
         // Striped-v2 flags on explicit `--profile multi-tier` are refused.
         let mut stray_striped = s(&base);
         stray_striped.extend(s(&["--profile", "multi-tier", "--stripe-k", "6"]));
         assert!(run_repair(&stray_striped).is_err());
 
-        // Mixing unstriped --repair-store or --allow-oversized-skip with striped-v2 is refused.
+        // Mixing unstriped --repair-store with striped-v2 is refused.
         let mut mixed = s(&base);
         mixed.extend(s(&[
             "--profile",
@@ -1157,10 +1291,6 @@ mod tests {
             "/tmp/ext",
         ]));
         assert!(run_repair(&mixed).is_err());
-
-        let mut striped_skip = s(&base);
-        striped_skip.extend(s(&["--profile", "striped-v2", "--allow-oversized-skip"]));
-        assert!(run_repair(&striped_skip).is_err());
 
         // Striped-v2 requires exactly k + m --domain-store flags.
         let mut too_few_domains = s(&base);
@@ -1176,11 +1306,72 @@ mod tests {
         ]));
         assert!(run_repair(&too_few_domains).is_err());
 
-        // Skipping any object under legacy unstriped protection exits non-zero (5)
-        // unless `--allow-oversized-skip` is explicitly set.
-        assert_eq!(legacy_protect_exit_code(0, false), 0);
-        assert_eq!(legacy_protect_exit_code(0, true), 0);
-        assert_eq!(legacy_protect_exit_code(1, false), 5);
-        assert_eq!(legacy_protect_exit_code(3, true), 0);
+        // An object without repair data gives exit 5 unless the operator accepts it.
+        assert_eq!(protect_exit_code(0, false), 0);
+        assert_eq!(protect_exit_code(0, true), 0);
+        assert_eq!(protect_exit_code(1, false), 5);
+        assert_eq!(protect_exit_code(3, true), 0);
+    }
+
+    #[test]
+    fn a_run_out_of_time_names_the_limit_and_the_option() {
+        let stopped = StorageMaintenanceRefusal::Cancelled;
+        let limit = fgit_cli::command_timeout_duration();
+        let text = failure_text(&stopped, limit, RESTORED_IS_KEPT);
+        let seconds = limit.as_secs();
+        for part in [
+            format!("time limit of {seconds} s"),
+            format!("--timeout-secs {}", seconds * 4),
+            "goes on from there".to_owned(),
+        ] {
+            assert!(text.contains(&part), "{text}");
+        }
+        // A stop before the limit, and any other error, keep their own words.
+        let early = limit.saturating_sub(Duration::from_secs(1));
+        assert_eq!(
+            failure_text(&stopped, early, RESTORED_IS_KEPT),
+            stopped.to_string()
+        );
+        let other = StorageMaintenanceRefusal::InvalidQuery("something else");
+        assert_eq!(
+            failure_text(&other, limit, RESTORED_IS_KEPT),
+            other.to_string()
+        );
+    }
+
+    #[test]
+    fn the_number_of_folders_decides_the_pieces() {
+        let chosen =
+            |folders, k, m| stripes_for(folders, k, m).map(|geometry| (geometry.k, geometry.m));
+        for (folders, expected) in [
+            (0, None),
+            (1, None),
+            (2, None),
+            (3, Some((2, 1))),
+            (4, Some((3, 1))),
+            (5, Some((4, 1))),
+            (6, Some((4, 2))),
+            (7, Some((5, 2))),
+            (8, Some((6, 2))),
+            (9, Some((7, 2))),
+            (18, Some((16, 2))),
+            (19, None),
+        ] {
+            assert_eq!(
+                chosen(folders, None, None).ok(),
+                expected,
+                "{folders} folders"
+            );
+        }
+        assert_eq!(chosen(6, Some(3), Some(3)), Ok((3, 3)));
+        assert_eq!(chosen(6, Some(5), None), Ok((5, 1)));
+        assert_eq!(chosen(6, None, Some(3)), Ok((3, 3)));
+        let refusal = chosen(7, Some(6), Some(2)).expect_err("seven folders for eight pieces");
+        assert!(
+            refusal.contains("need 8") && refusal.contains("got 7"),
+            "{refusal}"
+        );
+        assert!(chosen(3, Some(3), None).is_err(), "no spare piece");
+        assert!(chosen(3, None, Some(2)).is_err(), "one piece with data");
     }
 }

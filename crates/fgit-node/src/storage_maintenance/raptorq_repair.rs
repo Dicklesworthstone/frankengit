@@ -71,8 +71,8 @@ pub use lrc_por::{
     LrcRepairReport,
 };
 pub use striped::{
-    StripedProtectOptions, StripedProtectReport, StripedRepairOptions, StripedRepairReport,
-    striped_profile_active_path,
+    MAX_STRIPED_OBJECT_BYTES, StripedProtectOptions, StripedProtectReport, StripedRepairOptions,
+    StripedRepairReport, UnrepairedObject, striped_profile_active_path,
 };
 
 /// Maximum explicit page budget in one repair call. The inventory has the same
@@ -152,6 +152,14 @@ pub struct FailureDomainIsolation {
     pub same_device_warning: bool,
 }
 
+/// An object that a protection run left without repair data because it is larger
+/// than the chosen profile takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnprotectedObject {
+    pub oid: GitOid,
+    pub bytes: u64,
+}
+
 /// Receipt and measured storage-amplification metrics from RaptorQ protection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RaptorProtectReport {
@@ -164,6 +172,8 @@ pub struct RaptorProtectReport {
     pub objects_in_closure: usize,
     pub objects_protected: usize,
     pub objects_oversized_skipped: usize,
+    /// Every object of the closure that got no repair data, in ID order.
+    pub unprotected: Vec<UnprotectedObject>,
     pub microsegments_created: usize,
     pub tier0_microsegments_created: usize,
     pub tier1_medium_segments_created: usize,
@@ -874,7 +884,7 @@ impl OneNode {
         let closure_ids = materialized.selected_closure().closure().objects();
 
         let mut objects_protected = 0_usize;
-        let mut objects_oversized_skipped = 0_usize;
+        let mut unprotected: Vec<UnprotectedObject> = Vec::new();
         let mut raw_object_bytes = 0_u64;
         let mut microsegment_bytes = 0_u64;
         let mut raptorq_symbol_bytes = 0_u64;
@@ -1003,7 +1013,10 @@ impl OneNode {
                             )?;
                             builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
                         }
-                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                        unprotected.push(UnprotectedObject {
+                            oid: *oid,
+                            bytes: header.payload_length,
+                        });
                         continue;
                     }
                     let whole = self.fabric.read_whole_bounded(
@@ -1049,14 +1062,19 @@ impl OneNode {
                                     current_batch.push(record);
                                 }
                                 Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
-                                    objects_oversized_skipped =
-                                        objects_oversized_skipped.saturating_add(1);
+                                    unprotected.push(UnprotectedObject {
+                                        oid: *oid,
+                                        bytes: header.payload_length,
+                                    });
                                 }
                                 Err(refusal) => return Err(refusal.into()),
                             }
                         }
                         Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
-                            objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                            unprotected.push(UnprotectedObject {
+                                oid: *oid,
+                                bytes: header.payload_length,
+                            });
                         }
                         Err(refusal) => return Err(refusal.into()),
                     }
@@ -1097,7 +1115,10 @@ impl OneNode {
                     let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
                     ensure_live(request, caller_live)?;
                     if header.payload_length > large_payload_ceiling {
-                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                        unprotected.push(UnprotectedObject {
+                            oid: *oid,
+                            bytes: header.payload_length,
+                        });
                         continue;
                     }
                     let whole = self
@@ -1191,9 +1212,10 @@ impl OneNode {
                                                         FabricError::SegmentTooLarge
                                                         | FabricError::RecordTooLarge,
                                                     ) => {
-                                                        objects_oversized_skipped =
-                                                            objects_oversized_skipped
-                                                                .saturating_add(1);
+                                                        unprotected.push(UnprotectedObject {
+                                                            oid: *oid,
+                                                            bytes: header.payload_length,
+                                                        });
                                                     }
                                                     Err(refusal) => return Err(refusal.into()),
                                                 }
@@ -1244,8 +1266,10 @@ impl OneNode {
                                     Err(
                                         FabricError::SegmentTooLarge | FabricError::RecordTooLarge,
                                     ) => {
-                                        objects_oversized_skipped =
-                                            objects_oversized_skipped.saturating_add(1);
+                                        unprotected.push(UnprotectedObject {
+                                            oid: *oid,
+                                            bytes: header.payload_length,
+                                        });
                                     }
                                     Err(refusal) => return Err(refusal.into()),
                                 }
@@ -1330,7 +1354,8 @@ impl OneNode {
             },
             objects_in_closure: closure_ids.len(),
             objects_protected,
-            objects_oversized_skipped,
+            objects_oversized_skipped: unprotected.len(),
+            unprotected,
             microsegments_created: manifest_ids.len(),
             tier0_microsegments_created,
             tier1_medium_segments_created,

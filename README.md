@@ -811,7 +811,7 @@ unknown outcome. A legacy local journal cannot establish canonical completion.
 
 ### 8. Repair is an authority-governed mutation
 
-**Status: opt-in.** Nothing is protected until you run `fg repair protect`. By default it leaves out objects above 4.125 MiB, with a warning, and keeps one local set of repair data.
+**Status: opt-in.** Nothing is protected until you run `fg repair protect`. Without folders it keeps one set of repair data inside the store, which helps against damaged files but not against the loss of the disk; `--repair-store` puts it on another disk. Objects above 4.125 MiB are then not covered: the command names them and ends with exit status 5. Three or more `--domain-store` folders on separate disks cover files up to 1 GiB and the loss of a disk together with the store. [Costs and layouts](docs/NATIVE_RAPTORQ_REPAIR.md#what-is-covered-and-where-the-repair-data-lies).
 
 RaptorQ and replicas may reconstruct bytes, but decoder success is not acceptance. Recovered bytes must verify their original length, digest, internal/Git/LFS/package identity, manifest/Merkle closure, tenant namespace, and structural codec.
 
