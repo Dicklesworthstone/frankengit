@@ -750,9 +750,13 @@ fn uxo2_exceeding_65536_decision_batches_refuses_legacy_walk_and_selects_in_o1_u
             batch.committed_rcrs[0].tx_id = tx_id;
             batch.committed_rcrs[0].repository_sequence = next_repo_seq;
             batch.committed_rcrs[0].parent_rcr_id = prev_rcr_id;
+            // The decision names the record that it committed, as in a real batch.
+            let rcr_id = crate::repository_commit_id(&batch.committed_rcrs[0]).unwrap();
+            batch.decisions[0].outcome = DecisionOutcome::Committed {
+                repository_commit_id: rcr_id,
+            };
             batch.batch_evidence_root = fgit_chronicle::batch_evidence_root(&batch).unwrap();
 
-            let rcr_id = crate::repository_commit_id(&batch.committed_rcrs[0]).unwrap();
             let batch_id = fgit_authority::decision_batch_identity(&batch).unwrap();
             let batch_bytes = fgit_codec::encode_body(&batch).unwrap();
             store.overlay.insert(
@@ -976,7 +980,9 @@ fn uxo2_corpus_pushes_deletes_merges_pr_events_and_imports_match_walk_oracle() {
             let node_config = test_config(scratch.path().to_path_buf())
                 .with_object_format(format)
                 .with_root_layout(layout);
-            let (node, _) = OneNode::init(node_config.clone()).unwrap();
+            let (mut node, _) = OneNode::init(node_config.clone()).unwrap();
+            // Pull requests are admitted only by a repository that is in service.
+            node.bring_into_service(HeadGeneration::FIRST).unwrap();
 
             // 1. Initial push on refs/heads/main.
             let b_main = put_object(

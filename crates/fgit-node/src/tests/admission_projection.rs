@@ -4,7 +4,10 @@
 //! this is deterministic native regression coverage, not a load campaign.
 
 use super::*;
-use crate::{ADMISSION_REF_STATE_KEY_PREFIX, async_projection_unavailable};
+use crate::{
+    ADMISSION_REF_STATE_KEY_PREFIX, DurableAdmissionMaterializer, admission_cache_scope,
+    async_projection_unavailable,
+};
 use fgit_admission::ProjectionFailure;
 use fgit_authority::{
     AuthenticatedHead, AuthorityFailure, AuthorityLimits, AuthorityVersionToken, CasOutcome,
@@ -217,9 +220,13 @@ fn authority_read_interruption_survives_snapshot_history_and_delivery_adapters()
             for fault in [Fault::Cancel, Fault::Deadline] {
                 let store = ReadFault::new(&node, prefix, fault);
                 let interrupted = node.request_context();
+                // The node's own materializer has verified this head already and
+                // answers a delivery root that did not change without a read. One
+                // that has seen nothing must read every body, as after a restart.
+                let cold = DurableAdmissionMaterializer::new(admission_cache_scope().unwrap());
                 let error = node
                     .runtime()
-                    .block_on(node.admission_materializer.materialize_exact_in(
+                    .block_on(cold.materialize_exact_in(
                         &store,
                         interrupted.authority(),
                         node.repository_id(),
