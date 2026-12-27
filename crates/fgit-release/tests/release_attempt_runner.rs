@@ -131,7 +131,7 @@ fn append_only_journal_recovers_the_completed_prefix_after_a_crash_tail() {
             &release_key(),
         )
         .expect("failure is a journalled target outcome");
-    assert!(matches!(outcome, MatrixOutcome::Failed { ref target } if target == "linux"));
+    assert!(matches!(outcome, MatrixOutcome::Failed { ref target, .. } if target == "linux"));
     let complete_length = fs::metadata(journal.journal_path())
         .expect("journal metadata")
         .len();
@@ -451,6 +451,43 @@ fn cancellation_leaves_resumable_evidence_and_no_manifest_root() {
 }
 
 #[test]
+fn a_failure_names_its_reason_and_a_long_reason_in_any_script_is_cut_not_a_panic() {
+    // Three bytes per character: 256 bytes end inside one.
+    let long = "\u{6f22}".repeat(100);
+    for (seed, detail, expected) in [
+        (21, "test lane failed", "test lane failed"),
+        (22, long.as_str(), &long[..255]),
+    ] {
+        let root = TempRoot::new("failure-reason");
+        let stage = root.path().join("stage");
+        fs::create_dir(&stage).expect("stage directory");
+        let matrix = TargetMatrix::new(attempt(seed), vec![target("linux", &stage, &["fg"])])
+            .expect("matrix");
+        let mut journal =
+            AttemptJournal::create(root.path(), matrix.clone()).expect("create journal");
+        let outcome = journal
+            .run_matrix(
+                &mut ScriptedStep {
+                    results: vec![TargetStepResult::Failed {
+                        detail: detail.to_owned(),
+                    }],
+                },
+                &release_key(),
+            )
+            .expect("failure is a journalled target outcome");
+        assert_eq!(
+            outcome,
+            MatrixOutcome::Failed {
+                target: "linux".to_owned(),
+                detail: expected.to_owned(),
+            }
+        );
+        drop(journal);
+        AttemptJournal::open(root.path(), matrix).expect("the journal reads back");
+    }
+}
+
+#[test]
 fn failed_target_provably_withholds_the_manifest_root() {
     let root = TempRoot::new("failed");
     let stage = root.path().join("stage");
@@ -469,7 +506,7 @@ fn failed_target_provably_withholds_the_manifest_root() {
             &release_key(),
         )
         .expect("target failure should be retained, not erased");
-    assert!(matches!(outcome, MatrixOutcome::Failed { ref target } if target == "linux"));
+    assert!(matches!(outcome, MatrixOutcome::Failed { ref target, .. } if target == "linux"));
     assert!(matches!(
         journal.emit_manifest(&release_key()),
         Err(AttemptRunnerRefusal::ManifestWithheld { ref target, state: "failed" }) if target == "linux"

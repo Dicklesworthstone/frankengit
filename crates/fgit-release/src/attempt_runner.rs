@@ -481,7 +481,8 @@ pub enum MatrixOutcome {
     /// Every target passed and the local root-last manifest was written.
     Completed { manifest: SignedReleaseManifest },
     /// A target failed; its journal evidence was retained and no root was made.
-    Failed { target: String },
+    /// `detail` is the reason as the journal holds it.
+    Failed { target: String, detail: String },
     /// Cancellation stopped new target work and retained resumable evidence.
     Cancelled { target: String },
 }
@@ -768,9 +769,11 @@ impl AttemptJournal {
                     self.record_target_passed(&target, runner_receipt)?;
                 }
                 TargetStepResult::Failed { detail } => {
-                    self.record_target_failed(&target, detail)?;
+                    let detail = bounded_detail(detail);
+                    self.record_target_failed(&target, detail.clone())?;
                     return Ok(MatrixOutcome::Failed {
                         target: target.name.clone(),
+                        detail,
                     });
                 }
                 TargetStepResult::Cancelled => {
@@ -881,7 +884,7 @@ impl AttemptJournal {
         self.ensure_new_target(target.name())?;
         self.append(JournalEvent::TargetFailed {
             target: target.name.clone(),
-            detail: bounded_detail(detail),
+            detail,
         })
     }
 
@@ -1565,10 +1568,9 @@ fn io_refusal(
     }
 }
 
+/// Cuts at a character boundary: a build error can quote a path or a source line in any script.
 fn bounded_detail(mut detail: String) -> String {
-    if detail.len() > MAX_TARGET_TEXT_BYTES {
-        detail.truncate(MAX_TARGET_TEXT_BYTES);
-    }
+    detail.truncate(detail.floor_char_boundary(MAX_TARGET_TEXT_BYTES));
     detail
 }
 

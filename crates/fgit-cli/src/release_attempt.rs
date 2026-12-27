@@ -263,6 +263,12 @@ impl RunnerTargetStep {
         }
     }
 
+    /// Where the build's error output for `target` goes.
+    fn stderr_log(&self, target: &str) -> PathBuf {
+        let name = format!("{}.stderr.log", sanitize_filename(target));
+        self.config.logs_dir.join(name)
+    }
+
     #[cfg(target_os = "linux")]
     fn execute_host_build(&mut self, target: &TargetSpec) -> TargetStepResult {
         use fgit_runner::workflow::{TrustedCommandOutcome, run_trusted_command};
@@ -298,7 +304,7 @@ impl RunnerTargetStep {
 
         let safe_name = sanitize_filename(target.name());
         let stdout_path = self.config.logs_dir.join(format!("{safe_name}.stdout.log"));
-        let stderr_path = self.config.logs_dir.join(format!("{safe_name}.stderr.log"));
+        let stderr_path = self.stderr_log(target.name());
         let stdout_file = match File::create(&stdout_path) {
             Ok(file) => file,
             Err(error) => {
@@ -321,6 +327,8 @@ impl RunnerTargetStep {
             .args(&cargo_args)
             .current_dir(&self.config.repo_root)
             .env("CARGO_TARGET_DIR", &self.config.cargo_target_dir)
+            // The output goes to log files, and the first error of it into the report.
+            .env("CARGO_TERM_COLOR", "never")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
@@ -360,9 +368,9 @@ impl RunnerTargetStep {
             .and_then(|status| status.code())
             .unwrap_or(-1);
         if exit_code != 0 {
-            let tail = read_tail_excerpt(&stderr_path, 160);
+            let excerpt = read_error_excerpt(&stderr_path, 160);
             return TargetStepResult::Failed {
-                detail: format!("cargo build exited {exit_code}: {tail}"),
+                detail: format!("cargo build exited {exit_code}: {excerpt}"),
             };
         }
 
@@ -498,21 +506,21 @@ fn sanitize_filename(target: &str) -> String {
         .collect()
 }
 
-fn read_tail_excerpt(path: &Path, max_chars: usize) -> String {
+/// The first error cargo printed, or its last words if no line starts with `error`. Cargo ends a
+/// failed build with a count of errors or a general hint, neither of which says what went wrong.
+fn read_error_excerpt(path: &Path, max_chars: usize) -> String {
     let Ok(bytes) = fs::read(path) else {
         return "stderr unavailable".to_owned();
     };
     let text = String::from_utf8_lossy(&bytes);
-    let compact: String = text
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
+    text.lines()
+        .find(|line| line.starts_with("error"))
+        .or_else(|| text.lines().rev().find(|line| !line.trim().is_empty()))
         .unwrap_or("no diagnostic output")
         .trim()
         .chars()
         .take(max_chars)
-        .collect();
-    compact
+        .collect()
 }
 
 fn compute_runner_receipt_digest(
@@ -965,11 +973,19 @@ fn run_attempt_execute(args: &[String]) -> Result<u8, String> {
             );
             Ok(EXIT_OK)
         }
-        Ok(MatrixOutcome::Failed { target }) => {
+        Ok(MatrixOutcome::Failed { target, detail }) => {
+            // A failure before the build starts leaves no log to point at.
+            let log = Some(executor.stderr_log(&target))
+                .filter(|path| path.is_file())
+                .map_or_else(
+                    || "null".to_owned(),
+                    |path| json_quote(&path.display().to_string()),
+                );
             eprintln!(
-                "{{\"type\":\"release_attempt_failed\",\"schema_version\":1,\"attempt_id\":{},\"failed_target\":{},\"journal_path\":{},\"manifest_emitted\":false}}",
+                "{{\"type\":\"release_attempt_failed\",\"schema_version\":1,\"attempt_id\":{},\"failed_target\":{},\"reason\":{},\"build_log_path\":{log},\"journal_path\":{},\"manifest_emitted\":false}}",
                 json_quote(&attempt_hex),
                 json_quote(&target),
+                json_quote(&detail),
                 json_quote(&journal.journal_path().display().to_string()),
             );
             Ok(EXIT_BUILD_FAILED)
