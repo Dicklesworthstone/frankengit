@@ -254,11 +254,11 @@ fn real_node_sharded_cold_ingestion_shard_invariance_oversized_skip_and_acl_sha1
         let commit = write_commit(&git_dir, format, root_tree, "cold ingestion seed");
         fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main ref");
 
-        let req = node.request_context();
+        // One request for each step, as each command has: its time limit is meant for one.
         let imp = node
             .runtime()
             .block_on(node.import_loose_git_directory_durable_in(
-                &req,
+                &node.request_context(),
                 &git_dir,
                 OWNER,
                 b"cold-seed",
@@ -284,7 +284,7 @@ fn real_node_sharded_cold_ingestion_shard_invariance_oversized_skip_and_acl_sha1
         let m32 = node
             .runtime()
             .block_on(node.build_sharded_cold_index_in(
-                &req,
+                &node.request_context(),
                 &main_ref,
                 cfg_32,
                 Some(&scratch.0.join("staging-32")),
@@ -293,7 +293,7 @@ fn real_node_sharded_cold_ingestion_shard_invariance_oversized_skip_and_acl_sha1
         let m512 = node
             .runtime()
             .block_on(node.build_sharded_cold_index_in(
-                &req,
+                &node.request_context(),
                 &main_ref,
                 cfg_512,
                 Some(&scratch.0.join("staging-512")),
