@@ -943,6 +943,15 @@ impl SharedLedgerState {
         Ok(())
     }
 
+    /// Whether `requested` fits into what `class` has left of its service floor.
+    fn within_service_floor(&self, class: ServiceClass, requested: ResourceVector) -> bool {
+        let floor = self.profile.policy(class).service_floor;
+        self.class_in_flight(class)
+            .ok()
+            .and_then(|used| used.combine(&requested).ok())
+            .is_some_and(|claimed| floor.first_deficit(&claimed).is_none())
+    }
+
     const fn rotation_rank(&self, class: ServiceClass) -> usize {
         match class.background_slot() {
             None => 0,
@@ -1091,14 +1100,10 @@ impl SharedLedgerState {
         }
         let _ = self.dispatch_ready(now_tick, now_ms);
         if self.queued_count(class) > 0 {
-            let err = self.check_admissible(class, requested).err().unwrap_or(
-                JointBudgetRefusal::CapacityExhausted {
-                    class,
-                    grade: Grade::FailureDomainSlots,
-                    available: 0,
-                    requested: requested.get(Grade::FailureDomainSlots).max(1),
-                },
-            );
+            let err = self
+                .check_admissible(class, requested)
+                .err()
+                .unwrap_or(JointBudgetRefusal::BehindEarlierRequest { class });
             self.counters[class.index()].total_refused =
                 self.counters[class.index()].total_refused.saturating_add(1);
             return Err(err);
@@ -1236,14 +1241,12 @@ impl SharedLedgerState {
             {
                 return Ok(*lease);
             }
-            let refusal = self.check_admissible(w.class, w.requested).err().unwrap_or(
-                JointBudgetRefusal::CapacityExhausted {
-                    class: w.class,
-                    grade: Grade::FailureDomainSlots,
-                    available: 0,
-                    requested: w.requested.get(Grade::FailureDomainSlots).max(1),
-                },
-            );
+            // Every waiter that is first in its class and fits was just admitted. One that
+            // fits and still waits is behind another.
+            let refusal = self
+                .check_admissible(w.class, w.requested)
+                .err()
+                .unwrap_or(JointBudgetRefusal::BehindEarlierRequest { class: w.class });
             self.counters[w.class.index()].total_refused = self.counters[w.class.index()]
                 .total_refused
                 .saturating_add(1);
@@ -1571,7 +1574,8 @@ impl JointBudgetLedgerRecovery {
 pub enum BudgetControllerMode {
     /// Default adaptive governor: `fgit_statistics::lyapunov::LyapunovGovernor`
     /// coupled to integer Mondrian conformal recalibration and `>= 10x`
-    /// timescale-separation guard.
+    /// timescale-separation guard. Under foreground pressure it defers
+    /// background work beyond a class's service floor, never within it.
     #[default]
     Lyapunov,
     /// Explicit A/B rollback comparator: static conserved service floors only.
@@ -1678,6 +1682,17 @@ struct GovernanceStepDecision {
     throttle_background: bool,
 }
 
+/// What one request meets: the load of the shared ledger, and whether the
+/// request would take its class beyond its service floor.
+#[derive(Clone, Copy, Debug)]
+struct GovernanceLoad {
+    fg_waiters: usize,
+    fg_inflight: usize,
+    bg_inflight: usize,
+    bg_waiters: usize,
+    beyond_floor: bool,
+}
+
 #[derive(Debug)]
 struct LyapunovBudgetGovernance {
     mode: BudgetControllerMode,
@@ -1753,16 +1768,11 @@ impl LyapunovBudgetGovernance {
         }
     }
 
-    fn compute_potential_v(
-        fg_waiters: usize,
-        fg_inflight: usize,
-        bg_inflight: usize,
-        bg_waiters: usize,
-    ) -> i64 {
-        let fg_w = i64::try_from(fg_waiters).unwrap_or(i64::MAX / 32);
-        let fg_i = i64::try_from(fg_inflight).unwrap_or(i64::MAX / 32);
-        let bg_i = i64::try_from(bg_inflight).unwrap_or(i64::MAX / 32);
-        let bg_w = i64::try_from(bg_waiters).unwrap_or(i64::MAX / 32);
+    fn compute_potential_v(load: GovernanceLoad) -> i64 {
+        let fg_w = i64::try_from(load.fg_waiters).unwrap_or(i64::MAX / 32);
+        let fg_i = i64::try_from(load.fg_inflight).unwrap_or(i64::MAX / 32);
+        let bg_i = i64::try_from(load.bg_inflight).unwrap_or(i64::MAX / 32);
+        let bg_w = i64::try_from(load.bg_waiters).unwrap_or(i64::MAX / 32);
         fg_w.saturating_mul(16)
             .saturating_add(fg_i.saturating_mul(4))
             .saturating_add(bg_i.saturating_mul(2))
@@ -1773,13 +1783,10 @@ impl LyapunovBudgetGovernance {
     fn observe_step(
         &mut self,
         class: ServiceClass,
-        fg_waiters: usize,
-        fg_inflight: usize,
-        bg_inflight: usize,
-        bg_waiters: usize,
+        load: GovernanceLoad,
         residual_us: i64,
     ) -> GovernanceStepDecision {
-        let v = Self::compute_potential_v(fg_waiters, fg_inflight, bg_inflight, bg_waiters);
+        let v = Self::compute_potential_v(load);
         self.observations = self.observations.saturating_add(1);
         self.potential_v = v;
         if v > self.peak_potential_v {
@@ -1852,10 +1859,14 @@ impl LyapunovBudgetGovernance {
             self.fallback_reason = "none";
         }
 
-        let foreground_under_pressure =
-            fg_waiters > 0 || (fg_inflight > 0 && v > self.governor.config().congestion_threshold);
-        let throttle_background =
-            class != ServiceClass::Foreground && foreground_under_pressure && self.fallback_active;
+        let foreground_under_pressure = load.fg_waiters > 0
+            || (load.fg_inflight > 0 && v > self.governor.config().congestion_threshold);
+        // Capacity within a service floor is set aside for its class. Refusing
+        // it would starve that class without giving foreground work anything.
+        let throttle_background = class != ServiceClass::Foreground
+            && load.beyond_floor
+            && foreground_under_pressure
+            && self.fallback_active;
         if throttle_background {
             self.background_throttled_count = self.background_throttled_count.saturating_add(1);
             self.foreground_protected_count = self.foreground_protected_count.saturating_add(1);
@@ -1922,23 +1933,13 @@ impl SharedLyapunovGovernance {
     fn observe_step(
         &self,
         class: ServiceClass,
-        fg_waiters: usize,
-        fg_inflight: usize,
-        bg_inflight: usize,
-        bg_waiters: usize,
+        load: GovernanceLoad,
         residual_us: i64,
     ) -> GovernanceStepDecision {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .observe_step(
-                class,
-                fg_waiters,
-                fg_inflight,
-                bg_inflight,
-                bg_waiters,
-                residual_us,
-            )
+            .observe_step(class, load, residual_us)
     }
 }
 
@@ -1972,6 +1973,7 @@ impl NodeJointBudget {
     fn observe_shared_state(
         &self,
         class: ServiceClass,
+        requested: ResourceVector,
         state: &SharedLedgerState,
         residual_us: i64,
     ) -> GovernanceStepDecision {
@@ -1995,33 +1997,14 @@ impl NodeJointBudget {
             .iter()
             .filter(|l| l.class != ServiceClass::Foreground)
             .count();
-        self.observe_counts(
-            class,
+        let load = GovernanceLoad {
             fg_waiters,
             fg_inflight,
             bg_inflight,
             bg_waiters,
-            residual_us,
-        )
-    }
-
-    fn observe_counts(
-        &self,
-        class: ServiceClass,
-        fg_waiters: usize,
-        fg_inflight: usize,
-        bg_inflight: usize,
-        bg_waiters: usize,
-        residual_us: i64,
-    ) -> GovernanceStepDecision {
-        self.lyapunov.observe_step(
-            class,
-            fg_waiters,
-            fg_inflight,
-            bg_inflight,
-            bg_waiters,
-            residual_us,
-        )
+            beyond_floor: !state.within_service_floor(class, requested),
+        };
+        self.lyapunov.observe_step(class, load, residual_us)
     }
 
     pub(crate) fn lyapunov_snapshot(&self) -> LyapunovBudgetSnapshot {
@@ -2621,7 +2604,8 @@ impl OneNode {
     }
 
     /// Feeds one direct governance observation (for calibration-drift and
-    /// overload verification tests) and returns the updated snapshot.
+    /// overload verification tests) and returns the updated snapshot. The
+    /// observed request counts as one beyond its class's service floor.
     #[must_use]
     pub fn observe_lyapunov_governance_step(
         &self,
@@ -2632,14 +2616,17 @@ impl OneNode {
         bg_waiters: usize,
         residual_us: i64,
     ) -> (bool, LyapunovBudgetSnapshot) {
-        let decision = self.joint_budget.observe_counts(
-            class,
+        let load = GovernanceLoad {
             fg_waiters,
             fg_inflight,
             bg_inflight,
             bg_waiters,
-            residual_us,
-        );
+            beyond_floor: true,
+        };
+        let decision = self
+            .joint_budget
+            .lyapunov
+            .observe_step(class, load, residual_us);
         (
             decision.throttle_background,
             self.lyapunov_budget_snapshot(),
@@ -2659,20 +2646,14 @@ impl OneNode {
         let pid_ns_inode = current_pid_ns_inode();
         let lease = self.with_shared_joint_budget(true, |state, now_ms| {
             let tick = state.current_tick(now_ms);
-            let gov = self.joint_budget.observe_shared_state(class, state, 5_000);
+            let gov = self
+                .joint_budget
+                .observe_shared_state(class, requested, state, 5_000);
             if gov.throttle_background {
                 state.counters[class.index()].total_refused = state.counters[class.index()]
                     .total_refused
                     .saturating_add(1);
-                return Ok((
-                    Err(JointBudgetRefusal::CapacityExhausted {
-                        class,
-                        grade: Grade::FailureDomainSlots,
-                        available: 0,
-                        requested: requested.get(Grade::FailureDomainSlots).max(1),
-                    }),
-                    true,
-                ));
+                return Ok((Err(JointBudgetRefusal::BurstDeferred { class }), true));
             }
             Ok((
                 state.try_admit_immediate(
@@ -2704,9 +2685,11 @@ impl OneNode {
     ///   on every wake step, cancelling the waiter cleanly across processes with
     ///   zero stranded grants.
     /// - Bounds maximum wait by the class's declared `max_wait_ticks` (plus one
-    ///   escalation grace window of `max_wait_ticks`) measured in monotonic
-    ///   5 ms wall-clock ticks so sustained overload always terminates with a
-    ///   typed [`JointBudgetRefusal`] rather than hanging.
+    ///   escalation grace window of `max_wait_ticks`) so sustained overload
+    ///   always terminates with a typed [`JointBudgetRefusal`] rather than
+    ///   hanging. The bound counts checks of the shared ledger, 5 ms apart.
+    ///   Each check also writes the ledger to disk, so where that is slow the
+    ///   wait takes longer than the same number of ticks.
     pub async fn acquire_joint_budget_permit_in(
         &self,
         request: &NodeRequestContext,
@@ -2729,21 +2712,15 @@ impl OneNode {
         let (initial, max_wait_ticks) = self.with_shared_joint_budget(true, |state, now_ms| {
             let tick = state.current_tick(now_ms);
             let max_wait = state.profile.policy(class).max_wait_ticks;
-            let gov = self.joint_budget.observe_shared_state(class, state, 5_000);
+            let gov = self
+                .joint_budget
+                .observe_shared_state(class, requested, state, 5_000);
             if gov.throttle_background {
                 state.counters[class.index()].total_refused = state.counters[class.index()]
                     .total_refused
                     .saturating_add(1);
                 return Ok((
-                    (
-                        Err(JointBudgetRefusal::CapacityExhausted {
-                            class,
-                            grade: Grade::FailureDomainSlots,
-                            available: 0,
-                            requested: requested.get(Grade::FailureDomainSlots).max(1),
-                        }),
-                        max_wait,
-                    ),
+                    (Err(JointBudgetRefusal::BurstDeferred { class }), max_wait),
                     true,
                 ));
             }
@@ -3158,6 +3135,142 @@ mod tests {
         permit.complete_full();
         let _ = node.shutdown();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_request_that_fits_but_is_not_first_says_so_instead_of_naming_a_shortage() {
+        let slots = |n| ResourceVector::single(Grade::FailureDomainSlots, n);
+        let policy = ClassBudgetPolicy {
+            service_floor: slots(1),
+            max_request: slots(2),
+            max_wait_ticks: 10,
+            max_queued: 4,
+        };
+        let profile = JointBudgetProfile::new(slots(5), policy, policy, policy, policy).unwrap();
+        let class = ServiceClass::Repair;
+        let (pid, ticks, ns) = (
+            std::process::id(),
+            current_pid_start_ticks(),
+            current_pid_ns_inode(),
+        );
+        let now_ms = 10_000_000_u64;
+        let mut state = SharedLedgerState::new(&profile, true, now_ms);
+        state
+            .try_admit_immediate(class, slots(1), 1, now_ms, pid, ticks, ns)
+            .expect("the guaranteed slot");
+        // Two more slots would take the floor of another class, so this one waits.
+        let wide = state
+            .try_admit_or_enqueue(class, slots(2), 1, now_ms, pid, ticks, ns)
+            .expect("room in the queue")
+            .expect_err("two slots do not fit");
+        assert!(state.check_admissible(class, slots(1)).is_ok());
+        let expected = JointBudgetRefusal::BehindEarlierRequest { class };
+        assert_eq!(
+            state
+                .try_admit_immediate(class, slots(1), 1, now_ms, pid, ticks, ns)
+                .map(|lease| lease.lease_id),
+            Err(expected)
+        );
+        let narrow = state
+            .try_admit_or_enqueue(class, slots(1), 1, now_ms, pid, ticks, ns)
+            .expect("room in the queue")
+            .expect_err("the wide request goes first");
+        assert_eq!(
+            state
+                .timeout_waiter(narrow, 2, now_ms)
+                .map(|lease| lease.lease_id),
+            Err(expected)
+        );
+        assert!(expected.is_retryable());
+        assert!(expected.to_string().contains("goes first"), "{expected}");
+        // A request that really does not fit still names the grade and the true numbers.
+        assert_eq!(
+            state
+                .timeout_waiter(wide, 2, now_ms)
+                .map(|lease| lease.lease_id),
+            Err(JointBudgetRefusal::FloorProtected {
+                class,
+                grade: Grade::FailureDomainSlots,
+                available: 4,
+                required_with_other_floors: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn two_writers_on_one_slot_take_turns_however_long_each_holds_it() {
+        let slot = ResourceVector::single(Grade::FailureDomainSlots, 1);
+        let policy = ClassBudgetPolicy {
+            service_floor: slot,
+            max_request: slot,
+            max_wait_ticks: 40,
+            max_queued: 16,
+        };
+        let total = ResourceVector::single(Grade::FailureDomainSlots, 4);
+        let profile = JointBudgetProfile::new(total, policy, policy, policy, policy).unwrap();
+        let (pid, ticks, ns) = (
+            std::process::id(),
+            current_pid_start_ticks(),
+            current_pid_ns_inode(),
+        );
+        let now_ms = 10_000_000_u64;
+        let writer = ServiceClass::Foreground;
+        // Shorter than the age bound, and far beyond it as on a slow disk.
+        for held in [1_u64, 40, 300] {
+            let mut state = SharedLedgerState::new(&profile, true, now_ms);
+            let mut tick = 1;
+            let mut holder = state
+                .try_admit_immediate(writer, slot, tick, now_ms, pid, ticks, ns)
+                .expect("the free slot");
+            let mut waiting = state
+                .try_admit_or_enqueue(writer, slot, tick, now_ms, pid, ticks, ns)
+                .expect("room in the queue")
+                .expect_err("the slot is taken");
+            for turn in 0..6 {
+                // The slots of the other classes are theirs, whatever the writers do.
+                for class in ServiceClass::BACKGROUND {
+                    let lease = state
+                        .try_admit_immediate(class, slot, tick, now_ms, pid, ticks, ns)
+                        .unwrap_or_else(|error| panic!("{class} in turn {turn}: {error}"));
+                    assert!(state.settle_lease_owned(
+                        lease.lease_id,
+                        pid,
+                        ticks,
+                        ns,
+                        SharedSettlement::Completed,
+                        slot,
+                        tick,
+                        now_ms,
+                    ));
+                }
+                tick += held;
+                assert!(state.settle_lease_owned(
+                    holder.lease_id,
+                    pid,
+                    ticks,
+                    ns,
+                    SharedSettlement::Completed,
+                    slot,
+                    tick,
+                    now_ms,
+                ));
+                // The writer that just finished asks again at once and goes to the back.
+                let again = state
+                    .try_admit_or_enqueue(writer, slot, tick, now_ms, pid, ticks, ns)
+                    .expect("room in the queue")
+                    .expect_err("the other writer waited and is next");
+                holder = state
+                    .poll_waiter(waiting, tick, now_ms)
+                    .expect("the writer that waited has the slot");
+                waiting = again;
+            }
+            let waited =
+                |class: ServiceClass| state.counters[class.index()].max_observed_wait_ticks;
+            assert_eq!(waited(writer), held, "one turn of the other, never two");
+            for class in ServiceClass::BACKGROUND {
+                assert_eq!(waited(class), 0, "{class} never waited");
+            }
+        }
     }
 
     #[test]

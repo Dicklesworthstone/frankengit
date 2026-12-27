@@ -985,10 +985,18 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             peak_wait_ticks >= 1,
             "{domain}: feasible joint load must exercise real slot queueing (peak_wait_ticks={peak_wait_ticks})"
         );
-        assert!(
-            peak_wait_ticks <= profile.policy(ServiceClass::Foreground).max_wait_ticks * 2,
-            "{domain}: feasible peak wait ({peak_wait_ticks} ticks) must stay within starvation bound"
-        );
+        // One worker of each background class and one slot set aside for it: nothing to wait for.
+        // The two foreground writers share one slot, so each waits for a whole write of the other.
+        // How long that takes depends on the disk; the latency envelope below bounds it. That they
+        // take turns is proven with a controlled clock in
+        // `two_writers_on_one_slot_take_turns_however_long_each_holds_it`.
+        for class in ServiceClass::BACKGROUND {
+            assert_eq!(
+                jb.class(class).max_observed_wait_ticks,
+                0,
+                "{domain}: {class} waited although its own slot was free"
+            );
+        }
         assert!(
             joint_fg_p99_us <= control_fg_p99_us.saturating_mul(25).max(1_500_000),
             "{domain}: foreground p99 under joint load ({joint_fg_p99_us} us) exceeded bounded envelope vs control ({control_fg_p99_us} us)"

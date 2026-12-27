@@ -14,7 +14,7 @@ use fgit_node::{
     BudgetControllerMode, CasWitnessCoordinator, NodeConfig, OneNode, ServiceClass,
     cas_witness_telemetry_snapshot, reset_cas_witness_telemetry,
 };
-use fgit_resource::{Grade, JointBudgetProfile, ResourceVector};
+use fgit_resource::{Grade, JointBudgetProfile, JointBudgetRefusal, ResourceVector};
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 use fgit_witness::footprint::{Footprint, Scope};
 use fgit_witness::ladder::{Observations, Rung};
@@ -116,6 +116,80 @@ fn lyapunov_governor_protects_foreground_and_supports_static_rollback_in_sha1_an
         assert_eq!(snap_static.fallback_reason, "rollback_static");
         node_static.shutdown().expect("shutdown static node");
         let _ = std::fs::remove_dir_all(&root_static);
+    }
+}
+
+#[test]
+fn foreground_pressure_defers_background_bursts_but_never_the_guaranteed_share() {
+    for (tag, fmt) in [
+        ("sha1", GitHashAlgorithm::Sha1),
+        ("sha256", GitHashAlgorithm::Sha256),
+    ] {
+        for mode in [BudgetControllerMode::Lyapunov, BudgetControllerMode::Static] {
+            let label = format!("floor-{}-{tag}", mode.as_str());
+            let (root, node) = open_node(&label, fmt, mode);
+            let one_slot = ResourceVector::single(Grade::FailureDomainSlots, 1);
+            let floor = |class| {
+                JointBudgetProfile::default_node_profile()
+                    .policy(class)
+                    .service_floor
+                    .get(Grade::FailureDomainSlots)
+            };
+            let take = |class| node.try_acquire_joint_permit(class, one_slot);
+            let throttled = || node.lyapunov_budget_snapshot().background_throttled_count;
+
+            // The load only grows from here on, which the governor answers with its fallback.
+            let pressure: Vec<_> = (0..4)
+                .map(|_| take(ServiceClass::Foreground).expect("foreground permit"))
+                .collect();
+            for class in [
+                ServiceClass::Repair,
+                ServiceClass::Checkpoint,
+                ServiceClass::Outbox,
+            ] {
+                let before = throttled();
+                let guaranteed: Vec<_> = (0..floor(class))
+                    .map(|slot| {
+                        take(class).unwrap_or_else(|error| {
+                            panic!("{label}: {class} slot {slot} of its own share: {error}")
+                        })
+                    })
+                    .collect();
+                assert_eq!(throttled(), before, "{label}: nothing was held back");
+
+                // The pool still has shared headroom, so only the governor can say no.
+                let burst = take(class);
+                if mode == BudgetControllerMode::Lyapunov {
+                    let error = burst.expect_err("a burst waits for the foreground");
+                    assert_eq!(error, JointBudgetRefusal::BurstDeferred { class });
+                    assert!(error.is_retryable());
+                    let text = error.to_string();
+                    assert!(text.contains("guaranteed share"), "{text}");
+                    assert_eq!(throttled(), before + 1);
+                } else {
+                    burst
+                        .expect("static floors allow the burst")
+                        .complete_full();
+                }
+                for permit in guaranteed {
+                    permit.complete_full();
+                }
+            }
+            for permit in pressure {
+                permit.complete_full();
+            }
+
+            // Without foreground work a burst is welcome again.
+            let idle: Vec<_> = (0..=floor(ServiceClass::Checkpoint))
+                .map(|_| take(ServiceClass::Checkpoint).expect("a burst into an idle pool"))
+                .collect();
+            drop(idle);
+            let after = node.joint_budget_diagnostics();
+            assert_eq!(after.total_outstanding_permits, 0, "{label}");
+            assert!(after.pool_conserved, "{label}");
+            node.shutdown().expect("clean shutdown");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 

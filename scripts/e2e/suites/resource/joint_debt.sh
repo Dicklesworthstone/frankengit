@@ -22,7 +22,7 @@ readonly ORACLE_TEST='joint_budget_oracle'
 readonly NODE_TEST='joint_debt_controller'
 readonly CLI_E2E_TEST='joint_debt_cli'
 readonly EXPECTED_ORACLE_TESTS=6
-readonly EXPECTED_NODE_TESTS=3
+readonly EXPECTED_NODE_TESTS=5
 readonly RECEIPT_PREFIX='JOINT_DEBT_RECEIPT_NDJSON: '
 readonly CLI_RECEIPT_PREFIX='JOINT_DEBT_CLI_RECEIPT_NDJSON: '
 
@@ -142,7 +142,7 @@ main() {
   fge_assert_exit 'FG-6CYF-E2E-020' 0 "${node_exit}" \
     'real SHA-1 and SHA-256 OneNode repositories satisfy feasible queueing fairness, overload protection, cancel drain, recovery, cold restart, and cross-node dead-PID reclamation'
   fge_assert_contains 'FG-6CYF-E2E-021' "${node_output}" "${EXPECTED_NODE_TESTS} passed" \
-    'all three multi-controller and cross-node real-repository tests passed'
+    'all five multi-controller, cross-node and ledger recovery real-repository tests passed'
   fge_assert_contains 'FG-6CYF-E2E-022' "${node_output}" '0 ignored' \
     'no real-repository multi-controller test was skipped'
 

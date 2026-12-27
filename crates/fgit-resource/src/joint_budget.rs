@@ -438,6 +438,11 @@ pub enum JointBudgetRefusal {
         available: u64,
         requested: u64,
     },
+    /// A background class already uses its service floor and foreground work is under pressure.
+    /// More would be a burst into shared headroom, where foreground work comes first.
+    BurstDeferred { class: ServiceClass },
+    /// The request itself would fit, but an earlier one of the same class still waits and goes first.
+    BehindEarlierRequest { class: ServiceClass },
     /// Caller cancelled while waiting for or draining this permit.
     Cancelled { class: ServiceClass },
     /// Controller has already closed for shutdown.
@@ -456,7 +461,11 @@ impl JointBudgetRefusal {
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::QueueFull { .. } | Self::FloorProtected { .. } | Self::CapacityExhausted { .. }
+            Self::QueueFull { .. }
+                | Self::FloorProtected { .. }
+                | Self::CapacityExhausted { .. }
+                | Self::BurstDeferred { .. }
+                | Self::BehindEarlierRequest { .. }
         )
     }
 }
@@ -540,6 +549,14 @@ impl fmt::Display for JointBudgetRefusal {
             } => write!(
                 f,
                 "{class} capacity exhausted in grade {grade}: available={available}, requested={requested}"
+            ),
+            Self::BurstDeferred { class } => write!(
+                f,
+                "{class} request deferred: {class} already uses its guaranteed share, and foreground work is under pressure"
+            ),
+            Self::BehindEarlierRequest { class } => write!(
+                f,
+                "{class} request deferred: an earlier {class} request is waiting and goes first"
             ),
             Self::Cancelled { class } => write!(f, "{class} joint budget wait cancelled"),
             Self::Closed => f.write_str(

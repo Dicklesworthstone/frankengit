@@ -11,6 +11,10 @@ All four service classes (`foreground`, `repair`, `checkpoint`, `outbox`) share 
 - `<storage_root>/maintenance/joint-budget.v1` — private (`0600`) conserved ledger serialized atomically via `0600` temp file + `sync_all` + `rename` + parent directory `sync_all`.
 - `<storage_root>/maintenance/joint-budget.v1.lock` — private (`0600`) exclusive `flock(2)` coordinator inside `<storage_root>/maintenance/` (`0700`).
 
+Each class has a guaranteed share, its service floor. No other class can use it. What is left over is shared headroom, and a class that takes more than its share bursts into it.
+
+`fg serve-http` starts with `--budget-controller lyapunov`. When foreground work is under pressure and the load does not fall, this governor holds back bursts of repair, checkpoint and outbox work. It never holds back work within the guaranteed share, so a busy server still repairs, checkpoints and delivers. A burst that it holds back is refused with "already uses its guaranteed share, and foreground work is under pressure". The caller can try again later. With `--budget-controller static` only the shares count, and bursts use free headroom at any time.
+
 The ledger is strictly non-authoritative coordination state: it never replaces `RepositoryAuthorityHead`, never introduces a second executor or truth store, and never weakens publication durability or cancellation semantics.
 
 ## 2. Single-Host Constraint and Liveness Semantics
