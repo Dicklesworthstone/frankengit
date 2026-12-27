@@ -286,7 +286,11 @@ head or required index position with 409, a resource/output limit with 413, and
 an expired or cancelled native request with 408. Refusals contain no packet or
 source excerpts. `expected_commit`, unsupported selection profiles, transaction keys,
 caller-selected identities, duplicate fields and unknown fields are rejected.
-The existing `source/context-initial` endpoint retains its original response;
+`refine_mode`, `refine_budget_ms` and `celf_token_budget` are refused as
+`unsupported_agent_context_refinement`: this document has no place for the outcome
+of a refinement, so a token budget would have no effect. Use the
+`source/context-initial` endpoint for those options.
+That endpoint retains its original response;
 it does not silently acquire Agent Protocol semantics.
 
 `fgit_node::source_agent_context_json` exposes this same grammar and implementation
@@ -341,7 +345,9 @@ After the normal initialization handshake, a tool request is:
 
 MCP uses `reference` for the HTTP `ref` field and arrays `terms_hex`,
 `path_prefixes_hex` and `symbol_kinds` for the repeated form fields. Other
-supported options have the same names as the HTTP table above. The selected
+supported options have the same names as the HTTP table above. The refinement
+options of `frankengit_source_context` are not offered here and are refused as
+`unknown_argument`. The selected
 node supplies `object_format`; clients cannot replace it. The complete native
 JSON document is limited to 1 MiB, including all source and evidence, and the
 existing MCP transport envelope remains independently bounded. No truncated

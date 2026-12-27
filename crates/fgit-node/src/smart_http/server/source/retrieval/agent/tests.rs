@@ -61,6 +61,28 @@ fn agent_context_has_a_closed_bounded_non_mutating_grammar() {
 }
 
 #[test]
+fn options_that_the_document_cannot_follow_are_refused_instead_of_ignored() {
+    for option in [
+        "refine_mode=hybrid",
+        "refine_mode=lexical-only",
+        "refine_budget_ms=0",
+        "refine_budget_ms=50",
+        "celf_token_budget=2000",
+    ] {
+        let input = format!("{BASE}&{option}");
+        assert_eq!(
+            parse(&input, 1024 * 1024).err().unwrap().code,
+            "unsupported_agent_context_refinement",
+            "{option}"
+        );
+        // An ordinary context read follows the same option.
+        let fields = parse_form(input.as_bytes(), 200).unwrap();
+        let ordinary = context::command_fields(fields, GitHashAlgorithm::Sha1).unwrap();
+        assert!(ordinary.refinement.is_some(), "{option}");
+    }
+}
+
+#[test]
 fn agent_route_is_a_source_read_and_preserves_framing_and_method_rules() {
     let wire = concat!(
         "POST /r.git/api/v1/source/agent-context HTTP/1.1\r\nHost: local\r\n",

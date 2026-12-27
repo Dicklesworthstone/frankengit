@@ -396,6 +396,7 @@ pub(super) const ENTRY: McpToolEntry = McpToolEntry {
         "unknown_argument",
         "unknown_initial_field",
         "unsupported_agent_context_precondition",
+        "unsupported_agent_context_refinement",
         "unsupported_agent_context_selection",
         "unsupported_context_selection",
         "unsupported_index_source",

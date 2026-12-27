@@ -12,6 +12,14 @@ use fgit_types::PrincipalId;
 
 pub(super) const NAME: &str = "frankengit_agent_context";
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Arguments of the other context tools that this document cannot follow: it is not bound to one
+/// commit by the caller, and it has no place for the outcome of a refinement.
+const NOT_OFFERED: [&str; 4] = [
+    "expected_commit",
+    "refine_mode",
+    "refine_budget_ms",
+    "celf_token_budget",
+];
 const DOCUMENT_LIMITS: json::Limits = json::Limits {
     input: MAX_OUTPUT_BYTES,
     depth: 24,
@@ -29,7 +37,7 @@ pub(super) fn tool() -> Tool {
 }
 
 fn fields(args: &Object) -> Result<Vec<(String, String)>, ToolError> {
-    if args.contains_key("expected_commit") {
+    if NOT_OFFERED.iter().any(|name| args.contains_key(*name)) {
         return Err(ToolError::invalid("unknown_argument"));
     }
     if string(args, "context_selection")?
@@ -298,7 +306,9 @@ fn input_schema() -> Value {
     let Some(Value::Object(properties)) = schema.get_mut("properties") else {
         unreachable!()
     };
-    properties.remove("expected_commit");
+    for name in NOT_OFFERED {
+        properties.remove(name);
+    }
     properties.insert(
         "context_selection".into(),
         object([
@@ -376,6 +386,9 @@ mod tests {
             "capability",
             "storage_root",
             "expected_commit",
+            "refine_mode",
+            "refine_budget_ms",
+            "celf_token_budget",
         ] {
             let mut forbidden = permitted.clone();
             forbidden.insert(field.into(), text("caller-selected"));
@@ -420,8 +433,11 @@ mod tests {
     fn schema_exposes_only_bounded_read_selectors() {
         let schema = input_schema();
         let properties = schema.object().unwrap()["properties"].object().unwrap();
-        for field in ["sponsor", "principal", "run_id", "expected_commit"] {
-            assert!(!properties.contains_key(field));
+        for field in ["sponsor", "principal", "run_id"]
+            .into_iter()
+            .chain(NOT_OFFERED)
+        {
+            assert!(!properties.contains_key(field), "{field}");
         }
         assert_eq!(
             properties["context_selection"].object().unwrap()["enum"],

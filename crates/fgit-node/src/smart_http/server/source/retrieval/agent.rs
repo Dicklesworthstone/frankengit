@@ -45,6 +45,11 @@ fn command_fields(
             "expected_commit" => {
                 return Err(ApiError::bad("unsupported_agent_context_precondition"));
             }
+            // This document has no place for a refinement outcome, so nothing here can follow these
+            // options. Accepting a token budget would make an unbudgeted packet look like a budgeted one.
+            "refine_mode" | "refine_budget_ms" | "celf_token_budget" => {
+                return Err(ApiError::bad("unsupported_agent_context_refinement"));
+            }
             "sponsor" | "sponsor_id" | "principal" | "principal_id" | "run_id" => {
                 return Err(ApiError::bad("caller_selected_agent_identity"));
             }
