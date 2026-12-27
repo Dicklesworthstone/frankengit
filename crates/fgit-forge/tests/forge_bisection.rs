@@ -80,11 +80,13 @@ const fn test_repo_id() -> RepositoryId {
 fn dummy_head_body(repo_id: RepositoryId, latest_seq: u64) -> RepositoryAuthorityHeadBody {
     RepositoryAuthorityHeadBody {
         repository_id: repo_id,
-        generation: HeadGeneration::try_new(1).unwrap(),
+        // `create_test_history` publishes one head for each decision.
+        generation: HeadGeneration::try_new(latest_seq).unwrap(),
         predecessor_head_id: None,
         decision_tail_id: None,
         latest_decision_sequence: DecisionSequence::try_new(latest_seq).ok(),
-        latest_committed_rcr_id: None,
+        // Every decision of `create_test_history` is a commit, and the selected head names the last one.
+        latest_committed_rcr_id: Some(fake_commit_id(latest_seq as u8)),
         latest_repository_sequence: None,
         ref_root: fake_digest(0x11),
         forge_position_root: fake_digest(0x22),
@@ -200,7 +202,7 @@ fn test_seeded_monotone_predicates_converge_in_logarithmic_bound() {
     let flip_point = 47u64;
     let history = create_test_history(total_decisions, Some(flip_point));
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
 
     let context = BisectionContext {
@@ -270,7 +272,7 @@ fn test_deterministic_receipt_invariance() {
     let flip_point = 23u64;
     let history = create_test_history(total_decisions, Some(flip_point));
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
 
     let context = BisectionContext {
@@ -335,7 +337,7 @@ fn test_bisection_vs_linear_oracle_across_all_flip_positions() {
     for flip in 1..=total_decisions {
         let history = create_test_history(total_decisions, Some(flip));
         let head_body = dummy_head_body(test_repo_id(), total_decisions);
-        let head_id = fake_head_id(0x55);
+        let head_id = fake_head_id(total_decisions as u8);
 
         let context = BisectionContext {
             head_id,
@@ -393,7 +395,7 @@ fn test_no_transition_boundary_conditions() {
     // No flip anywhere (never merged)
     let history = create_test_history(total_decisions, None);
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
 
     let context = BisectionContext {
@@ -442,7 +444,7 @@ fn test_no_transition_boundary_conditions() {
 fn test_non_monotone_detection_and_typed_refusal() {
     let total_decisions = 10u64;
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
     let history = create_test_history(total_decisions, None);
 
@@ -502,7 +504,7 @@ fn test_bounded_segmented_and_linear_search_fallback() {
     let flip_point = 17u64;
     let history = create_test_history(total_decisions, Some(flip_point));
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
 
     let context = BisectionContext {
@@ -564,7 +566,7 @@ fn test_budget_exhaustion_refusal() {
     let total_decisions = 100u64;
     let history = create_test_history(total_decisions, Some(80));
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
 
     let context = BisectionContext {
@@ -619,7 +621,7 @@ fn test_revoked_disclosure_policy_filtering() {
     let total_decisions = 10u64;
     let history = create_test_history(total_decisions, Some(5));
     let head_body = dummy_head_body(test_repo_id(), total_decisions);
-    let head_id = fake_head_id(0x55);
+    let head_id = fake_head_id(total_decisions as u8);
     let base_refs = BTreeMap::new();
 
     // Revoke all access for unauthorized actor

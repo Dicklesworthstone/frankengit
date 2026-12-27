@@ -674,14 +674,16 @@ fn build_linear_history(
     Vec<HistoricalBatch>,
 ) {
     let repo = repo_id();
-    let mut batches = Vec::with_capacity(len as usize);
-    for seq in 1..=len {
-        let dec_seq = DecisionSequence::try_new(seq).expect("seq");
-        let rcr_id = RepositoryCommitId::from_digest(
+    let commit_id = |seq: u64| {
+        RepositoryCommitId::from_digest(
             DigestAlgorithmId::try_new(2).expect("sha256"),
             CodecVersion::new(1, 0),
             DigestBytes::try_new(&[seq as u8; 32]).expect("32"),
-        );
+        )
+    };
+    let mut batches = Vec::with_capacity(len as usize);
+    for seq in 1..=len {
+        let dec_seq = DecisionSequence::try_new(seq).expect("seq");
         batches.push(HistoricalBatch {
             batch_id: batch_id_for(seq),
             resulting_head_id: head_id_for(0xF0, seq),
@@ -695,7 +697,7 @@ fn build_linear_history(
                     decision_sequence: dec_seq,
                     tx_id: tx_id_for(seq),
                     outcome: DecisionOutcome::Committed {
-                        repository_commit_id: rcr_id,
+                        repository_commit_id: commit_id(seq),
                     },
                 }],
                 committed_rcrs: Vec::new(),
@@ -719,7 +721,7 @@ fn build_linear_history(
         predecessor_head_id: (len > 1).then(|| head_id_for(0xF0, len - 1)),
         decision_tail_id: Some(batch_id_for(len)),
         latest_decision_sequence: Some(DecisionSequence::try_new(len).expect("len")),
-        latest_committed_rcr_id: None,
+        latest_committed_rcr_id: Some(commit_id(len)),
         latest_repository_sequence: None,
         ref_root: digest_u64(0x11, len),
         forge_position_root: digest_u64(0x22, len),

@@ -57,7 +57,7 @@ fn check_pattern(values: &[bool]) {
     let head = dummy_head_body(test_repo_id(), values.len() as u64);
     let refs = BTreeMap::new();
     let context = BisectionContext {
-        head_id: fake_head_id(4),
+        head_id: fake_head_id(values.len() as u8),
         head_body: &head,
         available_capsules: &[],
         historical_batches: &history,
@@ -193,10 +193,10 @@ fn snapshot_absence_corruption_and_atomic_interiors_have_typed_refusals() {
     let head = dummy_head_body(test_repo_id(), 3);
     let refs = BTreeMap::new();
     let mut history = create_test_history(3, None);
-    let project = |history: &[HistoricalBatch], at| {
+    let project_at = |head: &RepositoryAuthorityHeadBody, id, history: &[HistoricalBatch], at| {
         BisectionContext {
-            head_id: fake_head_id(4),
-            head_body: &head,
+            head_id: fake_head_id(id),
+            head_body: head,
             available_capsules: &[],
             historical_batches: history,
             base_refs: &refs,
@@ -205,7 +205,28 @@ fn snapshot_absence_corruption_and_atomic_interiors_have_typed_refusals() {
         }
         .project_sequence(seq(at))
     };
+    let project = |history: &[HistoricalBatch], at| project_at(&head, 3, history, at);
     assert!(project(&history, 2).is_ok());
+    assert!(project(&history, 3).is_ok());
+    // The selected head must be the one that this history ends with: its last commit, its
+    // generation and its identity.
+    let mut no_commit = head.clone();
+    no_commit.latest_committed_rcr_id = None;
+    let mut other_commit = head.clone();
+    other_commit.latest_committed_rcr_id = Some(fake_commit_id(2));
+    let mut other_generation = head.clone();
+    other_generation.generation = HeadGeneration::try_new(4).unwrap();
+    for (other_head, id) in [
+        (&no_commit, 3),
+        (&other_commit, 3),
+        (&other_generation, 3),
+        (&head, 4),
+    ] {
+        assert!(matches!(
+            project_at(other_head, id, &history, 3),
+            Err(BisectionRefusal::CorruptSnapshot { sequence: 3, .. })
+        ));
+    }
     assert!(matches!(
         project(&history, 4),
         Err(BisectionRefusal::MissingPosition { sequence: 4 })
@@ -222,8 +243,11 @@ fn snapshot_absence_corruption_and_atomic_interiors_have_typed_refusals() {
         Err(BisectionRefusal::CorruptSnapshot { sequence: 2, .. })
     ));
     history[1].batch.repository_id = test_repo_id();
+    // One batch that decides positions 2 and 3 publishes the head of position 3.
     let third = history.pop().unwrap();
     history[1].batch.decisions.extend(third.batch.decisions);
+    history[1].resulting_head_id = third.resulting_head_id;
+    history[1].resulting_head_generation = third.resulting_head_generation;
     assert!(matches!(
         project(&history, 2),
         Err(BisectionRefusal::AmbiguousRange { .. })
@@ -286,7 +310,7 @@ fn cancellation_and_probe_exhaustion_cannot_become_a_no_match_answer() {
     let head = dummy_head_body(test_repo_id(), 2);
     let refs = BTreeMap::new();
     let context = BisectionContext {
-        head_id: fake_head_id(4),
+        head_id: fake_head_id(2),
         head_body: &head,
         available_capsules: &[],
         historical_batches: &history,
@@ -345,7 +369,7 @@ fn execute_bisection_refuses_missing_position_corrupt_snapshot_and_ambiguous_ran
                search_range: BisectionRange,
                shape: MonotonicityShape| {
         let context = BisectionContext {
-            head_id: fake_head_id(0x44),
+            head_id: fake_head_id(4),
             head_body: &head,
             available_capsules: capsules,
             historical_batches: history,
@@ -396,19 +420,35 @@ fn execute_bisection_refuses_missing_position_corrupt_snapshot_and_ambiguous_ran
         }
     ));
 
-    // 2. MissingPosition (interior gap in history): refused on both monotone and linear shapes.
+    // 2. Interior gap in history: refused on both monotone and linear shapes. The linear scan meets
+    //    the missing position itself. The monotone search probes the far end first, and that state
+    //    cannot be rebuilt without the missing decision.
     let mut gapped = base_history.clone();
     gapped.remove(1); // removes seq 2
-    for shape in [monotone, linear] {
-        let missing = run(&gapped, &[], range(1, 4), shape);
-        assert_eq!(missing.transition_found, None);
-        assert!(matches!(
-            missing.termination,
-            BisectionTermination::Refused {
-                reason: BisectionRefusal::MissingPosition { sequence: 2 }
-            }
-        ));
-    }
+    let missing = run(&gapped, &[], range(1, 4), linear);
+    assert_eq!(missing.transition_found, None);
+    assert!(matches!(
+        missing.termination,
+        BisectionTermination::Refused {
+            reason: BisectionRefusal::MissingPosition { sequence: 2 }
+        }
+    ));
+    let beyond_gap = run(&gapped, &[], range(1, 4), monotone);
+    assert_eq!(beyond_gap.transition_found, None);
+    let BisectionTermination::Refused {
+        reason:
+            BisectionRefusal::CorruptSnapshot {
+                sequence: 4,
+                reason,
+            },
+    } = &beyond_gap.termination
+    else {
+        panic!(
+            "a gap before the probed state must be refused: {:?}",
+            beyond_gap.termination
+        );
+    };
+    assert!(reason.contains("decision gap"), "{reason}");
 
     // 3. CorruptSnapshot (foreign repository batch).
     let mut foreign_batch = base_history.clone();
@@ -504,7 +544,7 @@ fn satisfied_to_unsatisfied_monotone_matches_oracle_across_all_flips_and_uniform
     let head = dummy_head_body(test_repo_id(), total as u64);
     let refs = BTreeMap::new();
     let all_sat_ctx = BisectionContext {
-        head_id: fake_head_id(0x55),
+        head_id: fake_head_id(total as u8),
         head_body: &head,
         available_capsules: &[],
         historical_batches: &all_sat_history,
@@ -534,7 +574,7 @@ fn satisfied_to_unsatisfied_monotone_matches_oracle_across_all_flips_and_uniform
     // 2. Uniformly Unsatisfied across [1..=30] (flip at position 1) -> Converged at 1.
     let (all_unsat_history, predicate) = ref_history(&vec![false; total]);
     let all_unsat_ctx = BisectionContext {
-        head_id: fake_head_id(0x55),
+        head_id: fake_head_id(total as u8),
         head_body: &head,
         available_capsules: &[],
         historical_batches: &all_unsat_history,
@@ -563,7 +603,7 @@ fn satisfied_to_unsatisfied_monotone_matches_oracle_across_all_flips_and_uniform
         let values: Vec<bool> = (1..=total).map(|pos| pos < flip).collect();
         let (history, predicate) = ref_history(&values);
         let context = BisectionContext {
-            head_id: fake_head_id(0x55),
+            head_id: fake_head_id(total as u8),
             head_body: &head,
             available_capsules: &[],
             historical_batches: &history,
@@ -602,7 +642,7 @@ fn satisfied_to_unsatisfied_monotone_matches_oracle_across_all_flips_and_uniform
     let values: Vec<bool> = (1..=total).map(|pos| pos >= 12).collect();
     let (rev_history, predicate) = ref_history(&values);
     let rev_ctx = BisectionContext {
-        head_id: fake_head_id(0x55),
+        head_id: fake_head_id(total as u8),
         head_body: &head,
         available_capsules: &[],
         historical_batches: &rev_history,
@@ -663,7 +703,7 @@ fn declared_monotone_over_random_and_multi_flip_histories_documents_conditional_
         let (history, predicate) = ref_history(values);
         let head = dummy_head_body(test_repo_id(), n);
         let context = BisectionContext {
-            head_id: fake_head_id(0x66),
+            head_id: fake_head_id(n as u8),
             head_body: &head,
             available_capsules: &[],
             historical_batches: &history,
@@ -764,7 +804,7 @@ fn receipt_is_byte_identical_across_batch_input_order_and_concurrent_threads() {
         shape,
         &predicate,
         &BisectionContext {
-            head_id: fake_head_id(0x77),
+            head_id: fake_head_id(64),
             head_body: &head,
             available_capsules: &[],
             historical_batches: &ordered_history,
@@ -782,7 +822,7 @@ fn receipt_is_byte_identical_across_batch_input_order_and_concurrent_threads() {
             shape,
             &predicate,
             &BisectionContext {
-                head_id: fake_head_id(0x77),
+                head_id: fake_head_id(64),
                 head_body: &head,
                 available_capsules: &[],
                 historical_batches: variant,
@@ -816,7 +856,7 @@ fn receipt_is_byte_identical_across_batch_input_order_and_concurrent_threads() {
                     shape,
                     pr.as_ref(),
                     &BisectionContext {
-                        head_id: fake_head_id(0x77),
+                        head_id: fake_head_id(64),
                         head_body: hd.as_ref(),
                         available_capsules: &[],
                         historical_batches: h.as_ref(),
