@@ -75,6 +75,11 @@ ratifies four serving profiles for non-local access:
      clients are still admitted. Under `--trusted-proxy-profile` (where all
      forwarded connections arrive from the proxy's address), the per-peer bound
      is bypassed while `--max-pre-head-total` remains enforced.
+   - `--max-pre-head-total` also limits the complete requests that wait for a
+     worker, separately from the incomplete ones. The server therefore holds at
+     most twice this number less one, plus one per worker: 131 connections
+     with the defaults. Allow the process more file descriptors than that. Further
+     clients wait in the kernel's queue and are not turned away.
    - Once a complete HTTP head is received within `--head-timeout-secs`, any
      request body (such as a large `git-receive-pack` push over a slow link) is
      governed by `--session-timeout-secs` (default `300`) and dynamic session

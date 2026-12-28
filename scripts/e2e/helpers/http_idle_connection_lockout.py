@@ -126,6 +126,7 @@ class ServerHandle:
         label: str,
         extra_args: list[str] | None = None,
         trusted_proxy: bool = False,
+        prefix: list[str] | None = None,
     ) -> None:
         incarnation = read_incarnation(fg_bin, storage)
         creds = work / f"creds-{label}"
@@ -165,6 +166,7 @@ class ServerHandle:
             self.proxy_headers = [f"{PROXY_HEADER}: {PROXY_SECRET}"]
 
         cmd = [
+            *(prefix or []),
             fg_bin,
             "serve-http",
             str(storage),
