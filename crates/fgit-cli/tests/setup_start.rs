@@ -428,3 +428,73 @@ fn setup_start_refuses_foreign_dir_taken_port_and_running_lock_without_modifying
         token_snapshot
     );
 }
+
+/// The first two commands of the README. A newcomer sees nothing but the result, and a refusal in words even when
+/// stdout goes to a file.
+#[test]
+fn setup_init_and_claim_say_nothing_beside_their_result_and_explain_a_refusal() {
+    let scratch = ScratchDir::new("quiet");
+    let path = |name: &str| scratch.0.join(name).display().to_string();
+    let (store, config, stop) = (path("store"), path("config"), path("stop"));
+    let run = |args: &[&str]| {
+        let out = Command::new(fg_bin())
+            .arg("setup")
+            .args(args)
+            .output()
+            .expect("run fg setup");
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("UTF-8");
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let field = |json: &str, name: &str| {
+        let start = json
+            .split_once(&format!("\"{name}\":\""))
+            .unwrap_or_else(|| panic!("no {name} in {json}"))
+            .1;
+        start.split('"').next().expect("value").to_owned()
+    };
+
+    let (code, stdout, stderr) = run(&[
+        "init",
+        &store,
+        &config,
+        "--listen",
+        "127.0.0.1:0",
+        "--stop-file",
+        &stop,
+    ]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let token = field(&stdout, "setup_token");
+
+    // One character off: refused, and the reason is readable without stdout.
+    let last = if token.ends_with('0') { "1" } else { "0" };
+    let wrong = format!("{}{last}", &token[..token.len() - 1]);
+    let claim = |token: &str| {
+        run(&[
+            "claim",
+            &config,
+            "--idempotency-key",
+            "first",
+            "--token",
+            token,
+        ])
+    };
+    let (code, stdout, stderr) = claim(&wrong);
+    assert_eq!(code, Some(3), "{stdout}{stderr}");
+    let cause = field(&stdout, "refusal_cause");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("setup claim refused: "), "{stderr}");
+    assert!(
+        stderr.trim_end().ends_with(&format!("({cause})")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&wrong) && !stderr.contains(&token),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = claim(&token);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("\"outcome\":\"committed\""), "{stdout}");
+}

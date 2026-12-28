@@ -18,7 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use asupersync::util::{EntropySource, OsEntropy};
 use fgit_authority::IdempotencyKey;
@@ -37,9 +37,7 @@ use fgit_types::{
 
 use crate::bounded_file::read_private_regular_bytes;
 use crate::http_catalog::{format_catalog_field, parse_http_catalog};
-use crate::release_rc_commands::{
-    PackagingLogEvent, emit_log, hex_lower, parse_hex_32, write_atomic,
-};
+use crate::release_rc_commands::{hex_lower, parse_hex_32, write_atomic};
 
 /// Prefix of a one-time single-node setup token (`fg_setup_` + 64 lowercase hex).
 pub const SETUP_TOKEN_PREFIX: &str = "fg_setup_";
@@ -53,11 +51,6 @@ pub const MIN_SETUP_TOKEN_TTL_SECS: u64 = 60;
 pub const MAX_SETUP_TOKEN_TTL_SECS: u64 = 86_400;
 const MAX_SETUP_RECORD_BYTES: usize = 16 * 1024;
 const MAX_SETUP_KEY_BYTES: usize = 256;
-
-const BUILD_SHA: &str = match option_env!("RCH_BUILD_SOURCE") {
-    Some(value) => value,
-    None => concat!("fgit-cli/", env!("CARGO_PKG_VERSION")),
-};
 
 const SETUP_USAGE: &str = "\
 usage:
@@ -193,7 +186,6 @@ fn run_setup_init(args: &[String]) -> Result<u8, String> {
         }
         return Err(crate::program_name::format_usage(SETUP_USAGE));
     }
-    let started = Instant::now();
     let storage_root = abs_path_from_arg(&args[0], "storage-root")?;
     let config_dir = abs_path_from_arg(&args[1], "config-dir")?;
     let mut flags = BTreeMap::<&str, &str>::new();
@@ -312,18 +304,6 @@ fn run_setup_init(args: &[String]) -> Result<u8, String> {
         now_unix,
     })?;
 
-    emit_log(&PackagingLogEvent {
-        sha: BUILD_SHA,
-        artifact_sha256: &result.token_sha256,
-        target: &host_target(),
-        step: "setup_init",
-        elapsed_ms: elapsed_ms(started),
-        doctor_check: "none",
-        status: "pass",
-        outcome: "initialized",
-        refusal_cause: None,
-    });
-
     println!(
         "{{\"type\":\"setup_initialized\",\"schema_version\":1,\"setup_token\":{},\"token_sha256\":{},\"issued_at_unix\":{},\"expires_at_unix\":{},\"tenant_id\":{},\"repository_id\":{},\"incarnation_id\":{},\"route\":{},\"storage_root\":{},\"repo_root\":{},\"config_dir\":{},\"setup_token_file\":{},\"catalog_file\":{},\"credentials_file\":{},\"env_file\":{},\"installation_conf\":{}}}",
         json_quote(&result.setup_token),
@@ -354,7 +334,6 @@ fn run_setup_claim(args: &[String]) -> Result<u8, String> {
         }
         return Err(crate::program_name::format_usage(SETUP_USAGE));
     }
-    let started = Instant::now();
     let config_dir = abs_path_from_arg(&args[0], "config-dir")?;
     let mut flags = BTreeMap::<&str, &str>::new();
     let mut idx = 1;
@@ -414,17 +393,6 @@ fn run_setup_claim(args: &[String]) -> Result<u8, String> {
         now_unix,
     ) {
         Ok(result) => {
-            emit_log(&PackagingLogEvent {
-                sha: BUILD_SHA,
-                artifact_sha256: &result.operator_token_sha256,
-                target: &host_target(),
-                step: "setup_claim",
-                elapsed_ms: elapsed_ms(started),
-                doctor_check: "none",
-                status: "pass",
-                outcome: "claimed",
-                refusal_cause: None,
-            });
             println!(
                 "{{\"type\":\"setup_claimed\",\"schema_version\":1,\"outcome\":\"committed\",\"principal_id\":{},\"operator_token\":{},\"operator_token_sha256\":{},\"tx_id\":{},\"claimed_at_unix\":{},\"setup_token_revoked\":{}}}",
                 json_quote(&result.principal_id.to_string()),
@@ -437,17 +405,11 @@ fn run_setup_claim(args: &[String]) -> Result<u8, String> {
             Ok(0)
         }
         Err(refusal) => {
-            emit_log(&PackagingLogEvent {
-                sha: BUILD_SHA,
-                artifact_sha256: "",
-                target: &host_target(),
-                step: "setup_claim",
-                elapsed_ms: elapsed_ms(started),
-                doctor_check: "none",
-                status: "fail",
-                outcome: "refused",
-                refusal_cause: Some(refusal.cause),
-            });
+            // The caller may have sent stdout to a file, as the README does.
+            eprintln!(
+                "setup claim refused: {} ({})",
+                refusal.detail, refusal.cause
+            );
             println!(
                 "{{\"type\":\"setup_claimed\",\"schema_version\":1,\"outcome\":\"refused\",\"refusal_cause\":{},\"detail\":{}}}",
                 json_quote(refusal.cause),
@@ -1224,16 +1186,4 @@ fn current_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-fn elapsed_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn host_target() -> String {
-    format!(
-        "{}-unknown-{}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    )
 }
