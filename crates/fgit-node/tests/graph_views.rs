@@ -27,8 +27,8 @@ use fgit_forge::event::repository_ownership::{
 };
 use fgit_forge::{AccountNumber, AggregateVersion, ExpectedVersion, OrganisationNumber};
 use fgit_node::graph_views::{
-    GraphLimits, GraphViewAnalysis, GraphViewKind, GraphViewRefusal, GraphViewRequest,
-    MIN_RISK_SUPPORT_COMMITS,
+    GraphLimits, GraphViewAnalysis, GraphViewKind, GraphViewRefusal, GraphViewReport,
+    GraphViewRequest, MIN_RISK_SUPPORT_COMMITS,
 };
 use fgit_node::storage_maintenance::raptorq_repair::{
     RaptorProtectOptions, RaptorSegmentProfileMode,
@@ -300,6 +300,17 @@ fn seed_multi_commit_repo(
     (git_dir, tip, secret_tip)
 }
 
+/// How long the joins took is a measurement and differs between two reads. Everything else must not.
+fn without_measured_time(mut report: GraphViewReport) -> GraphViewReport {
+    if let GraphViewAnalysis::AgentCoordination {
+        coordination_joins, ..
+    } = &mut report.analysis
+    {
+        coordination_joins.telemetry.elapsed_us = 0;
+    }
+    report
+}
+
 #[test]
 fn all_five_typed_graph_views_emit_deterministic_witnesses_for_sha1_and_sha256() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -429,7 +440,11 @@ fn all_five_typed_graph_views_emit_deterministic_witnesses_for_sha1_and_sha256()
                 .runtime()
                 .block_on(node.read_graph_view_in(&req, &query))
                 .expect("read graph view pass 2");
-            assert_eq!(r1, r2, "{view:?} must be strictly deterministic");
+            assert_eq!(
+                without_measured_time(r1.clone()),
+                without_measured_time(r2.clone()),
+                "{view:?} must be strictly deterministic"
+            );
             assert_eq!(
                 r1.to_json(),
                 r2.to_json(),
