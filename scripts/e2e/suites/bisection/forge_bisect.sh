@@ -22,7 +22,7 @@ fge_assert_cmd FG038C-BISECT-002 'python3 is available for oracle cross-check an
 
 FG_SHA256="$(fge_digest_file "$FG_BIN")"
 SOURCE_SHA="$(fge__git_revision "$REPO_ROOT")"
-TOOLCHAIN="$(rustc --version 2>/dev/null || printf 'unknown')"
+TOOLCHAIN="$(fge__toolchain "$REPO_ROOT")"
 WORK="$(fge_tempdir fg038c-forge-bisect)"
 EVIDENCE_NDJSON="$WORK/bisect-evidence.ndjson"
 REPLAY_SCRIPT="$WORK/replay.sh"

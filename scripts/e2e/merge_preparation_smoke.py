@@ -393,7 +393,7 @@ def attribute_steps(current, algorithm, log, revision, inputs):
                 print(completed.stderr.decode(errors="replace").replace(REPOSITORY, "[repository]"),
                       end="", file=__import__("sys").stderr)
             if budget is not None:
-                diagnostic = f'MergePreparation(Budget("{budget}"))'.encode()
+                diagnostic = f"merge limit exceeded: {budget} limit reached; merge locally and push\n".encode()
                 actual = f"budget: {budget}" if diagnostic in completed.stderr else "unexpected_diagnostic"
                 require(not completed.stdout, "budget refusal produced a receipt")
                 result = None
