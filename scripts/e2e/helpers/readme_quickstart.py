@@ -87,7 +87,8 @@ def session_script(blocks, shell):
                 'git clone -q -c credential.helper= -c credential.helper="store --file $QS_HOME/fg-trial/git-credentials" '
                 '"$(git -C "$QS_HOME/fg-trial/work" remote get-url origin)" "$QS_PROBE/clone"',
                 'git -C "$QS_HOME/fg-trial/work" rev-parse HEAD > "$QS_PROBE/pushed"',
-                'git -C "$QS_PROBE/clone" rev-parse HEAD > "$QS_PROBE/cloned"',
+                # Without the promised branch the clone has no commit. judge() then names the push.
+                'git -C "$QS_PROBE/clone" rev-parse HEAD > "$QS_PROBE/cloned" || :',
             ]
     out += [
         'printf "\\n@@end@@\\n"',
@@ -170,6 +171,12 @@ def field(path, name):
     return match.group(1) if match else None
 
 
+def printed(output, number):
+    """What the reader saw below the commands of one block."""
+    part = output.split(f"@@block {number}@@\n", 1)[1]
+    return re.split(r"\n@@(?:block \d+|probe|end)@@\n", part, maxsplit=1)[0]
+
+
 def judge(blocks, output, trial, probe, home, shell):
     """Every check compares a result, never only an exit code."""
     def need(condition, message):
@@ -178,11 +185,20 @@ def judge(blocks, output, trial, probe, home, shell):
 
     titles = re.findall(r'--title "([^"]+)"', "".join(blocks))
     need(len(titles) == 2 and titles[0] != titles[1], "the text must open an issue and then change its title")
-    need((probe / "pushed").read_text() == (probe / "cloned").read_text() != "", "a second clone does not have the pushed commit")
+    push = next((line for body in blocks for line in commands(body) if " push " in line), "no push command")
+    need((probe / "pushed").read_text() == (probe / "cloned").read_text() != "", f"a second clone does not have the pushed commit, at: {push}")
     first, second = field(trial / "first.json", "tx_id"), field(trial / "second.json", "tx_id")
     need(first and first == second, "the repeated write did not return the first decision")
     need(field(trial / "outcome.json", "state") == "committed" and field(trial / "outcome.json", "tx_id") == first,
          "the outcome lookup does not name the committed write")
+    # The text below blocks 3 and 4 says what the reader sees, so compare that too, not only the files.
+    for number, promised in ((3, [first, first]), (4, ["committed"])):
+        shows = [line for line in commands(blocks[number - 1]) if line.startswith("value ")]
+        need(len(shows) == len(promised), f"block {number} must show {len(promised)} results, but has {len(shows)} such commands")
+        seen = printed(output, number).split("\n")
+        for index, (command, expected) in enumerate(zip(shows, promised, strict=True)):
+            got = seen[index] if index < len(seen) else ""
+            need(got == expected, f"the reader sees {got!r} instead of {expected!r}, at: {command}")
     past = [part for part in re.split(r"(?m)^(?=(?:issues|references) at )", output) if part.startswith(("issues at ", "references at "))]
     need(len(past) == 3, f"expected three reads of a position, saw {len(past)}")
     reads = [
@@ -196,6 +212,9 @@ def judge(blocks, output, trial, probe, home, shell):
     need(f'"{titles[1]}"' in past[1] and past[1].startswith("issues at latest"), f"the present read does not show the new title, at: {reads[1]}")
     need("(0 total)" in past[2].splitlines()[0], f"the first decision already shows a branch, at: {reads[2]}")
     log = (trial / "server.log").read_text(errors="replace")
+    waits = [line for line in commands(blocks[0]) if "grep -q" in line]
+    word = re.search(r"grep -q (\S+) server\.log", waits[0]) if waits else None
+    need(word and word.group(1) in log, f"the server never prints the word that the reader waits for, at: {waits[0] if waits else 'no waiting command'}")
     need('"type":"smart_http_drained"' in log.strip().splitlines()[-1], "the server did not report a clean stop")
     need(not (probe / "left").exists(), "an fg process is still running")
     need(not any(home.iterdir()), "something was written to the home directory")
@@ -206,9 +225,7 @@ def judge(blocks, output, trial, probe, home, shell):
 def transcript(blocks, output, trial, fg, readme, commit, seconds):
     steps = []
     for number, body in enumerate(blocks, 1):
-        part = output.split(f"@@block {number}@@\n", 1)[1]
-        part = re.split(r"\n@@(?:block \d+|probe|end)@@\n", part, maxsplit=1)[0]
-        steps.append({"commands": body.rstrip("\n"), "output": mask(part, trial).strip("\n")})
+        steps.append({"commands": body.rstrip("\n"), "output": mask(printed(output, number), trial).strip("\n")})
     return {"schema": SCHEMA, "fg_sha256": digest(fg), "commit": commit, "readme_sha256": digest(readme), "seconds": seconds, "steps": steps}
 
 
@@ -226,9 +243,13 @@ def check(path, fg, readme):
 # One character changed in one command of each block. The refusal must name the changed command.
 TYPOS = (
     ("block 1, server", "frankengit serve-http 127", "frankengit serve-htpp 127"),
+    ("block 1, waiting", "grep -q listening", "grep -q listenimg"),
     ("block 2, push", "git -C work push origin", "git -C work pusj origin"),
+    ("block 2, branch", "origin HEAD:refs/heads/main", "origin HEAD:refs/heads/maim"),
     ("block 3, repeated write", "  frankengit issue open", "  frankengit issue opem"),
+    ("block 3, shown result", "value tx_id second.json", "value tx_ie second.json"),
     ("block 4, outcome", 'frankengit outcome "$ROOT"', 'frankengit outcme "$ROOT"'),
+    ("block 4, shown state", "value state outcome.json", "value stata outcome.json"),
     ("block 5, past read", "decision:3 issues", "decision:4 issues"),
     ("block 6, stop", "touch stop", "touch stpo"),
 )

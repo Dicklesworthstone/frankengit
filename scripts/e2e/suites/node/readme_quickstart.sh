@@ -45,4 +45,4 @@ fge_phase assert
 fge_capture quickstart-selftest python3 "$HELPER" selftest --readme "$README" --fg "$FG_BIN" \
     --git "$GIT_ORACLE_BIN" --work "$WORK/selftest" --transcript "$WORK/bash.json" --timeout 20 || true
 fge_assert_eq README-QS-003 0 "$FGE_LAST_EXIT" 'every one-character break is refused at the changed command'
-fge_assert_eq README-QS-004 14 "$(grep -c '"refused_as_required": true' <<<"$FGE_LAST_STDOUT")" 'all fourteen broken twins ran'
+fge_assert_eq README-QS-004 18 "$(grep -c '"refused_as_required": true' <<<"$FGE_LAST_STDOUT")" 'all eighteen broken twins ran'
