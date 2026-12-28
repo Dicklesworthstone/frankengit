@@ -411,6 +411,12 @@ attachments and artifacts. The script never removes an old run. At the end it
 prints a warning when the backup volume has less room left than this run took
 plus a quarter. The next run would then probably fail.
 
+A run that is killed (out of memory, power cut) cannot clean up. It can leave
+folders named `.staging-*` and `.state-*` in `/var/backups/frankengit/runs/`
+and `drill-*` in `/var/backups/frankengit/.restore-drill-scratch/`. No later
+run uses or removes them. They take space, and `.state-*` can hold unpacked
+credentials. Remove them by hand while no backup is running.
+
 Look at the sizes, and decide how many runs you want to keep:
 
 ```bash
