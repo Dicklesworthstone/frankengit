@@ -542,6 +542,9 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("setsid"), "process group assertions require setsid")
     def test_interrupting_runner_drains_the_active_group_and_writes_a_terminal(self):
+        # A shell starts `command &` with SIGINT ignored, and Bash can't trap a signal it inherited that way.
+        inherited = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, inherited)
         for sig, seconds in ((signal.SIGINT, 0), (signal.SIGTERM, 30)):
             with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
