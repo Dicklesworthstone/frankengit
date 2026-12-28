@@ -5,6 +5,7 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { trial, type Transcript } from "./trial";
 
 export const repoRoot = resolve(import.meta.dir, "../..");
 const read = (path: string) => readFileSync(join(repoRoot, path), "utf8");
@@ -81,15 +82,19 @@ export const code = {
 };
 if (code.rootsForbidding !== code.roots) throw Error(`data: ${code.roots - code.rootsForbidding} crate roots lack #![forbid(unsafe_code)]; the page says all of them have it`);
 
-/* ---------- Evidence quoted from the README ---------- */
+/* ---------- Evidence quoted from the README and the integration log ---------- */
 const readme = read("README.md");
+
+/** The recorded run of the README's quickstart; refused unless it fits this fg, this history and these commands. */
+export const recorded = JSON.parse(read("web/trial/transcript.json")) as Transcript;
+export const quickstartSteps = trial(recorded, readme, read("web/trial/fg.sha256"), (commit) => git("merge-base", "--is-ancestor", commit, "HEAD") !== undefined);
 const tierA = must(readme.match(/passed all (\d+) rows and all ([\d,]+) checks/), "Tier A result in README");
 const tierAGit = must(readme.match(/Tier A covers pinned Git ([\d.]+) over `git:\/\/` in SHA-1 and SHA-256\s+across\s+(\w+) repository histories/), "Tier A scope in README");
 const tierABinary = must(readme.match(/On November 24 the optimized `([0-9a-f]+)` binary/), "Tier A binary in README");
 const tierAReceipt = must(readme.match(/official Tier A receipt\s+has SHA-256 `([0-9a-f]{64})`/), "Tier A receipt in README");
 const mirror = must(
-  readme.match(/mirrored this project’s ([\d.]+) GB history over raw Git, smart HTTP and SSH at `([0-9a-f]+)`[\s\S]*?all ([\d,]+) object IDs[\s\S]*?Raw Git took (\d+) seconds, smart HTTP (\d+) seconds and SSH (\d+) seconds/),
-  "self-mirror numbers in README",
+  read("docs/INTEGRATION_LOG.md").match(/mirrored this project’s ([\d.]+) GB history over raw Git, smart HTTP and SSH at `([0-9a-f]+)`[\s\S]*?all ([\d,]+) object IDs[\s\S]*?Raw Git took (\d+) seconds, smart HTTP (\d+) seconds and SSH (\d+) seconds/),
+  "self-mirror numbers in docs/INTEGRATION_LOG.md",
 );
 export const evidence = {
   tierA: { rows: Number(tierA[1]), checks: tierA[2]!, git: tierAGit[1]!, histories: tierAGit[2]!, binary: tierABinary[1]!, receipt: tierAReceipt[1]! },

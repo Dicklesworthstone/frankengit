@@ -1,0 +1,33 @@
+{
+ "schema": "frankengit.readme_quickstart.v1",
+ "fg_sha256": "07ad7a995c38045800f339bcf2b4837ff68572e16f4e92b161bf3d6dff56de40",
+ "commit": "4e1490ae26bee4d9bc4892216fd1647395c963f9",
+ "readme_sha256": "18bdaab7774e8b1fa835cad0b19b672aeb8f1c806dc45ba4d4a624ecbacc7e0c",
+ "seconds": 2.3,
+ "steps": [
+  {
+   "commands": "umask 077\nHERE=\"$PWD\"\nvalue() { grep -o \"\\\"$1\\\":\\\"[^\\\"]*\\\"\" \"$2\" | head -n 1 | cut -d '\"' -f 4; }\nfrankengit setup init \"$HERE/store\" \"$HERE/config\" --listen 127.0.0.1:8476 --stop-file \"$HERE/stop\" > init.json\nfrankengit setup claim \"$HERE/config\" --idempotency-key first --token \"$(value setup_token init.json)\" > claim.json\nfrankengit serve-http 127.0.0.1:8476 --trusted-local --repositories-file \"$HERE/config/repositories.table\" \\\n  --continuous --stop-file \"$HERE/stop\" \\\n  --allow-receive --allow-issues --allow-outcomes --allow-pulls --allow-source > server.log 2>&1 &\nfor second in 1 2 3 4 5 6 7 8 9; do grep -q listening server.log && break; sleep 1; done",
+   "output": "{\"type\":\"packaging_log\",\"schema_version\":1,\"sha\":\"fgit-cli/0.0.1\",\"artifact_sha256\":\"91eb8ee75524895d1e8000959a174809e5e6c1e297132e20ed0da70447d31df9\",\"target\":\"x86_64-unknown-linux\",\"step\":\"setup_init\",\"elapsed_ms\":182,\"doctor_check\":\"none\",\"status\":\"pass\",\"outcome\":\"initialized\",\"refusal_cause\":null}\n{\"type\":\"packaging_log\",\"schema_version\":1,\"sha\":\"fgit-cli/0.0.1\",\"artifact_sha256\":\"6c03db8076845fbcafa135a18cd5bc10b9c0f15894be393d7cc3d07123df0da8\",\"target\":\"x86_64-unknown-linux\",\"step\":\"setup_claim\",\"elapsed_ms\":93,\"doctor_check\":\"none\",\"status\":\"pass\",\"outcome\":\"claimed\",\"refusal_cause\":null}"
+  },
+  {
+   "commands": "printf 'http://me:%s@127.0.0.1:8476\\n' \"$(value operator_token claim.json)\" > git-credentials\ngit clone -c credential.helper= -c credential.helper=\"store --file $HERE/git-credentials\" \\\n  http://127.0.0.1:8476/default/initial.git work\necho \"Hello\" > work/hello.txt\ngit -C work add hello.txt\ngit -C work -c user.name=You -c user.email=you@example.com commit -m \"First commit\"\ngit -C work push origin HEAD:refs/heads/main",
+   "output": "Cloning into 'work'...\nwarning: You appear to have cloned an empty repository.\n[main (root-commit) c4058ab] First commit\n 1 file changed, 1 insertion(+)\n create mode 100644 hello.txt\nTo http://127.0.0.1:8476/default/initial.git\n * [new branch]      HEAD -> main"
+  },
+  {
+   "commands": "ROOT=\"$(value repo_root init.json)\"\nTENANT=\"$(value tenant_id init.json)\"\nREPO=\"$(value repository_id init.json)\"\nME=\"$(value principal_id claim.json)\"\nopen_issue() {\n  frankengit issue open \"$ROOT\" \"$TENANT\" \"$REPO\" 1 --trusted-local --principal \"$ME\" \\\n    --idempotency-key issue-1 --expected-version 0 --title \"Parser is slow\" --body \"Large files take a minute.\"\n}\nopen_issue > first.json\nopen_issue > second.json\nvalue tx_id first.json\nvalue tx_id second.json",
+   "output": "frankengit/ref-txn/v2/v1.0/alg:2/7ca49609adb2fc4ae5cddc6956eb37d981010d16b21e7b4f0ec265e72c76bc6f\nfrankengit/ref-txn/v2/v1.0/alg:2/7ca49609adb2fc4ae5cddc6956eb37d981010d16b21e7b4f0ec265e72c76bc6f"
+  },
+  {
+   "commands": "frankengit outcome \"$ROOT\" \"$TENANT\" \"$REPO\" --trusted-local --principal \"$ME\" --idempotency-key issue-1 > outcome.json\nvalue state outcome.json",
+   "output": "committed"
+  },
+  {
+   "commands": "frankengit issue edit \"$ROOT\" \"$TENANT\" \"$REPO\" 1 --trusted-local --principal \"$ME\" \\\n  --idempotency-key issue-1-title --expected-version 1 --title \"Parser is slow on large files\" > edit.json\nfrankengit at \"$ROOT\" \"$TENANT\" \"$REPO\" decision:3 issues\nfrankengit at \"$ROOT\" \"$TENANT\" \"$REPO\" latest issues\nfrankengit at \"$ROOT\" \"$TENANT\" \"$REPO\" decision:1 refs",
+   "output": "issues at decision:3 (head frankengit/authority-head/v1/v1.0/alg:2/0924796ffc9ed8b59218983d26e8412733ed328e7da0f2fb8bdf7acca2e4cfb6, 1 total)\n  #1 [open] v1 \"Parser is slow\" (comments 0, locked false)\nissues at latest (head frankengit/authority-head/v1/v1.0/alg:2/e79188473f4d4a0c24d85b20c15fe4cfaa5c49f61d4bcb07d6778568c0f8585d, 1 total)\n  #1 [open] v2 \"Parser is slow on large files\" (comments 0, locked false)\nreferences at decision:1 (0 total):"
+  },
+  {
+   "commands": "touch stop\nwait",
+   "output": ""
+  }
+ ]
+}

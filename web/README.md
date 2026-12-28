@@ -32,13 +32,27 @@ Run everything through [`scripts/site.sh`](scripts/site.sh):
 | `src/home.ts`, `src/chapters/` | The overview page and the seven chapters |
 | `src/forge.ts` | The `/forge/` lobby |
 | `src/figures/` | Interactive figures. Each is bundled separately and loads when it scrolls near the viewport |
-| `src/data.ts` | Facts read from the repository at build time: registries, the negative-evidence ledger, the MCP tool registry, the README and the reality check. The build stops if a source changes shape or contradicts a claim the pages make |
+| `src/trial.ts`, `trial/` | The README's quickstart as it ran: the recording and the checksum of the `fg` that made it |
+| `src/data.ts` | Facts read from the repository at build time: registries, the negative-evidence ledger, the MCP tool registry, the README, the integration log and the reality check. The build stops if a source changes shape or contradicts a claim the pages make |
 | `src/check.ts` | Link and fragment checker, run by every build |
 | `src/smoke.ts` | Browser smoke test |
 | `src/share.ts`, `media/share/` | Link-preview images (1200×630) and their renderer. `check.ts` fails a build whose `og:image` is missing |
 | `src/serve.ts` | Local server: static files plus `worker.js` |
 | `static/` | Stylesheets, the icon, and `static/forge/`, the two files the Worker adds to forge pages |
 | `wrangler.jsonc` | Worker and custom-domain configuration |
+
+## The recorded trial
+
+The section "Six steps, one forge" shows the README's quickstart and what it printed. `trial/transcript.json` holds one real run, and `trial/fg.sha256` the checksum of the `fg` that the site shows. The build refuses a recording that was made by another `fg`, by a revision that is not in this history, or from other commands than the README has now.
+
+After a release, or when the quickstart changes, record it again from the repository root:
+
+```bash
+python3 scripts/e2e/helpers/readme_quickstart.py run --readme README.md --fg <fg> \
+  --commit <the full commit that fg was built from> --work <new directory> --transcript <new file>
+```
+
+Copy the new file to `web/trial/transcript.json`, and write the checksum into `web/trial/fg.sha256` as `<sha256>  fg`. For a release, take the checksum from the release, not from the recording.
 
 ## The live forge
 

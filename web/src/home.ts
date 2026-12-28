@@ -5,10 +5,11 @@ import { history, renderHistory } from "./chapters/history";
 import { renderRetry, retry } from "./chapters/retry";
 import { renderRust, rust } from "./chapters/rust";
 import { renderVerify, verify } from "./chapters/verify";
-import { code, evidence, refusals, rejections, revision } from "./data";
+import { code, evidence, quickstartSteps, recorded, refusals, rejections, revision } from "./data";
 import { forgePath, planUrl, repo } from "./layout";
 import { engineBadge, grouped, icon } from "./parts";
 import { engineCrates as crates, measured } from "./samples";
+import { renderTrial } from "./trial";
 
 import type { Chapter } from "./parts";
 
@@ -105,5 +106,5 @@ const closing = () => `
 </div></section>`;
 
 export function home() {
-  return `${hero()}${consoleBlock()}${parts.map(([, render]) => render()).join("")}${closing()}`;
+  return `${hero()}${consoleBlock()}${parts.map(([, render]) => render()).join("")}${renderTrial(quickstartSteps, recorded, `${repo}/commit`)}${closing()}`;
 }

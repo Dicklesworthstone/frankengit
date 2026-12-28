@@ -12,7 +12,7 @@
 #   engine       compiles the in-page engine (web/engine/build.sh); build does this when it is missing
 #   smoke [url]  browser checks against a running copy (default http://127.0.0.1:8788)
 #   share        renders the link-preview images in media/share/ (--replace to update them)
-#   test         typechecks src/, tests the viewer, and runs the hosted-account contracts
+#   test         typechecks src/, tests the viewer and the recorded trial, and runs the hosted-account contracts
 #   test-auth    runs hosted-account contracts with Node 24+ (no website build required)
 #   FRANKENGIT_WEB_HOME  where dependencies and output live (default ~/.cache/frankengit-web)
 #   PORT                 preview port for serve/dev (default 8788)
@@ -96,7 +96,7 @@ case "$cmd" in
   dev) build && bun src/serve.ts ;;
   smoke) ensure && bun src/smoke.ts "${@:2}" ;;
   share) ensure && bun src/share.ts "${@:2}" ;;
-  test) ensure && ./node_modules/.bin/tsc && bun test src/viewer && node --test src/auth/*.test.ts ;;
+  test) ensure && ./node_modules/.bin/tsc && bun test src/viewer src/trial.test.ts && node --test src/auth/*.test.ts ;;
   test-auth) node --test src/auth/*.test.ts ;;
   deploy) bash "$web/engine/build.sh" && build && ./node_modules/.bin/wrangler deploy ;;
   *) fail "unknown command '$cmd' (setup|setup-react-reference|engine|build|serve|dev|smoke|share|test|test-auth|deploy)" 2 ;;

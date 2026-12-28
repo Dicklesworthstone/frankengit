@@ -1,0 +1,64 @@
+/* The README's quickstart as it ran: src/trial.ts. */
+.trial-steps {
+  display: grid;
+  gap: clamp(1.8rem, 3.4vw, 3rem);
+  counter-reset: trial;
+  list-style: none;
+  padding: 0;
+}
+.trial-steps > li {
+  counter-increment: trial;
+  display: grid;
+  gap: 0.9rem clamp(1.6rem, 4vw, 3.6rem);
+}
+.trial-steps > li > * {
+  min-width: 0;
+}
+.trial-say h3 {
+  font-size: 1.18rem;
+  font-weight: 650;
+  letter-spacing: -0.016em;
+}
+.trial-say h3::before {
+  content: counter(trial);
+  display: inline-block;
+  min-width: 1.6rem;
+  font: 700 0.95rem var(--mono);
+  color: var(--head);
+}
+.trial-say p,
+.trial-after p {
+  margin-top: 0.6rem;
+  color: var(--soft);
+}
+.trial .term pre {
+  max-height: 24rem;
+  overflow: auto;
+}
+.trial-label {
+  padding: 0.55rem 1.15rem 0;
+  border-top: 1px solid var(--line);
+  font: 600 0.78rem var(--mono);
+  color: var(--muted);
+}
+.trial .term .trial-out {
+  padding-top: 0.45rem;
+  color: var(--soft);
+}
+.trial-origin {
+  margin-top: 1.8rem;
+  color: var(--muted);
+}
+@media (min-width: 1000px) {
+  .trial-steps > li {
+    grid-template-columns: minmax(0, 4.4fr) minmax(0, 7.6fr);
+    grid-template-rows: auto 1fr;
+  }
+  .trial-steps > li > .term {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+  .trial-after {
+    grid-column: 1;
+  }
+}
