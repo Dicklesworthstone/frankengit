@@ -329,6 +329,35 @@ impl ProjectionLease {
         }
         if let Some(file) = database {
             file.set_len(0).map_err(invalid)?;
+        } else if projection_entry(&self.sidecar("-fsqlite-ns-use"))?
+            .is_some_and(|meta| meta.len() > 0)
+        {
+            // When the disposable main file was removed externally while its
+            // persistent `-fsqlite-ns-use` record remained nonempty, fsqlite
+            // strips `CREATE` on open so a stale namespace record never
+            // silently fabricates a missing database. Materialize an empty
+            // 0600 regular file under our exclusive `ProjectionLease` so a
+            // quiescent open can rebind the namespace record to the new inode,
+            // while any live peer or malformed transition ledger still fails
+            // closed in `fsqlite-vfs`.
+            let mut options = File::options();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use rustix::fs::OFlags;
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+            }
+            let file = options.open(&self.path).map_err(invalid)?;
+            let opened = file.metadata().map_err(invalid)?;
+            if !opened.is_file()
+                || !projection_entry(&self.path)?
+                    .is_some_and(|entry| crate::bounded_file::same_identity(&entry, &opened))
+            {
+                return Err(FileError::Invalid);
+            }
         }
         Ok(())
     }
@@ -412,6 +441,27 @@ mod tests {
         assert!(!wal.exists());
         assert_eq!(fs::metadata(&database).unwrap().len(), 0);
         assert_eq!(fs::read(saved).unwrap(), b"outside the projection");
+
+        // Removing the disposable main file while `-fsqlite-ns-use` stays
+        // nonempty must recreate a 0-byte main file on wipe so fsqlite's
+        // quiescent namespace rebinding can open and rebuild it without
+        // unlinking `-fsqlite-ns-use`.
+        fs::remove_file(&database).unwrap();
+        let lease = acquire().unwrap();
+        lease.wipe().unwrap();
+        drop(lease);
+        assert_eq!(fs::read(&persistent).unwrap(), b"namespace");
+        assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+
+        // When no nonempty `-fsqlite-ns-use` exists, wipe does not fabricate
+        // a placeholder file ahead of cold open.
+        fs::remove_file(&database).unwrap();
+        fs::remove_file(&persistent).unwrap();
+        let lease = acquire().unwrap();
+        lease.wipe().unwrap();
+        drop(lease);
+        assert!(!database.exists());
+
         fs::remove_dir_all(dir).unwrap();
     }
 
