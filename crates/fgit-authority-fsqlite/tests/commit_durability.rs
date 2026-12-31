@@ -756,8 +756,14 @@ mod linux_commit_sync_faults {
         // unless `io_uring_setup` is unavailable (in which case it falls back cleanly
         // to `UnixFile` `pread64`). Inject `io_uring_setup:error=ENOSYS` in both probe
         // and fault runs so `read_immutable` deterministically issues `pread64` on
-        // `authority.fsqlite` or `authority.fsqlite-wal` on every Linux kernel. Because
-        // `-P <path>` filters out non-path syscalls like `io_uring_setup`, run without
+        // `authority.fsqlite` or `authority.fsqlite-wal` on every Linux kernel.
+        //
+        // NON-CLAIM (recorded per review comment 7880): because `io_uring_setup` is
+        // answered with `ENOSYS`, this pre-COMMIT read-fault step exercises only the
+        // `UnixFile` `pread64` fallback read path; it does NOT exercise Linux
+        // `io_uring` (`io_uring_enter`) reads on kernels where `io_uring` is active.
+        //
+        // Because `-P <path>` filters out non-path syscalls like `io_uring_setup`, run without
         // `-P`: advance the worker thread's per-thread read counter past any `ld.so`
         // startup reads on other threads via `PAD_BODY_COUNT`, probe the exact
         // `(pid, syscall, per_pid_count)` of the first `authority.fsqlite>` or
