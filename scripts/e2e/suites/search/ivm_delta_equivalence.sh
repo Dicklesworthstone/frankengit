@@ -17,7 +17,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-2fbv
 fge_context helper_runtime python3
 fge_context evidence_class e2e_binary_ivm_delta_equivalence
-fge_context non_claim 'Proves 50-step SHA-1 & SHA-256 delta-vs-full algebraic isomorphism across lexical, symbol, issue, PR, notification, and GRAPH-007 views (including renames, merges, and force-pushes), real 6,645-file 3-file-edit incremental refresh speedup with raw A/A samples, real child SIGKILL mid-delta rollback & convergence, corrupt-projection/missing-watermark full_rebuild_fallback, pre-allocation delta-budget ceiling fallback, and post-revocation zero-disclosure; does not claim unbounded multi-million-file latency.'
+fge_context non_claim 'Proves 50-step SHA-1 & SHA-256 delta-vs-full algebraic isomorphism across lexical, symbol, issue, PR, notification, and GRAPH-007 views (including renames, merges, and force-pushes, asserting IncrementalDelta on all 47 post-warmup steps), real 6,645-file 3-file-edit incremental refresh speedup with raw A/A samples, real child SIGKILL mid-delta rollback & convergence, corrupt-projection/missing-watermark full_rebuild_fallback, pre-allocation delta-budget ceiling fallback, and revoked-capability submission refusal (post-revocation projected search read non-disclosure is verified separately in source_index_revalidated_http/ranked.rs:209 and source_symbol_index_revalidated.rs:408); does not claim unbounded multi-million-file latency.'
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
@@ -87,7 +87,7 @@ fge_run_timeout 1600 ivm-delta-equivalence-driver \
     --summary "$SUMMARY_JSON" \
     --ndjson-out "$NDJSON_LOG" || true
 fge_assert_exit A2T-004 0 "$FGE_LAST_EXIT" \
-  'live prebuilt fg and ivm_delta_equivalence_campaign pass 50-step isomorphism, 6,645-file refresh, SIGKILL crash/resume, corrupt/budget fallbacks, and post-revocation non-disclosure across SHA-1 & SHA-256'
+  'live prebuilt fg and ivm_delta_equivalence_campaign pass 50-step isomorphism (47/50 incremental), 6,645-file refresh, SIGKILL crash/resume, corrupt/budget fallbacks, and revoked-capability submission refusal across SHA-1 & SHA-256'
 if [ -f "$SUMMARY_JSON" ]; then
   fge_artifact "$SUMMARY_REL" ivm_delta_equivalence_summary
 fi
@@ -117,6 +117,8 @@ rc = s["rust_campaign"]
 assert len(rc["fifty_step"]["formats"]) == 2, rc
 for row in rc["fifty_step"]["formats"]:
     assert row["steps_verified"] == 50, row
+    assert row["incremental_steps"] == 47, row
+    assert row["warmup_rebuild_steps"] == 3, row
     assert row["all_steps_byte_identical"] is True, row
     assert row["force_push_fallback_verified"] is True, row
 for row in rc["bench_6645"]["formats"]:
@@ -132,7 +134,7 @@ assert faults["sigkill_recovery_outcome"] == "atomic_rollback_and_exact_converge
 assert faults["corrupt_fallback_verified"] is True, faults
 assert faults["missing_watermark_fallback_verified"] is True, faults
 assert faults["delta_budget_ceiling_fallback_verified"] is True, faults
-assert faults["post_revocation_zero_disclosure_verified"] is True, faults
+assert faults["revoked_capability_submission_refused"] is True, faults
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     lines = [json.loads(line) for line in fh if line.strip()]
 assert len(lines) >= 7, len(lines)
@@ -142,4 +144,4 @@ for rec in lines:
     assert rec["obligations_outstanding"] == 0, rec
 ' "$SUMMARY_JSON" "$NDJSON_LOG"
 
-fge_note search-ivm-delta-equivalence-complete 'Verified 50-step SHA-1 & SHA-256 delta-vs-full algebraic isomorphism across all 5 forge domains + lexical/symbol search, real 6,645-file 3-file-edit incremental refresh speedup with raw A/A samples, real child SIGKILL mid-delta recovery, corrupt/missing-watermark & delta-budget-ceiling fallbacks, post-revocation zero-disclosure, and 0 orphans.'
+fge_note search-ivm-delta-equivalence-complete 'Verified 50-step SHA-1 & SHA-256 delta-vs-full algebraic isomorphism across all 5 forge domains + lexical/symbol search (47/50 post-warmup IncrementalDelta steps), real 6,645-file 3-file-edit incremental refresh speedup with raw A/A samples, real child SIGKILL mid-delta recovery, corrupt/missing-watermark & delta-budget-ceiling fallbacks, revoked-capability submission refusal, and 0 orphans.'

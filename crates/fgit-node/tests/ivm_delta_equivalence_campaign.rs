@@ -384,7 +384,7 @@ fn snapshot_all_forge_domains(
     out
 }
 
-fn assert_forge_step_isomorphic(node: &OneNode, step: usize) -> String {
+fn assert_forge_step_isomorphic(node: &OneNode, step: usize) -> (String, IvmExecutionMode) {
     let req = node.request_context();
     let sync = node
         .runtime()
@@ -394,6 +394,50 @@ fn assert_forge_step_isomorphic(node: &OneNode, step: usize) -> String {
         .card
         .verify_digest()
         .expect("galaxy brain card digest");
+    // Step 1 is the initial cold build (existing_wm=None -> total_items=0).
+    // Steps 2..=3 warm up the table (total_existing_rows in {2, 4}, where
+    // 2 * changed/total >= 444_444 ppm expected-loss crossover -> FullRebuild).
+    // From step 4 onward (total_existing_rows >= 6 -> p_large <= 333_333 ppm),
+    // EVERY step MUST execute as IncrementalDelta (no silent fallback to full
+    // rebuild!).
+    match step {
+        1 => {
+            assert_eq!(
+                sync.decision.mode,
+                IvmExecutionMode::FullRebuild,
+                "step 1 must perform initial cold FullRebuild"
+            );
+            assert_eq!(
+                sync.decision.fallback_reason,
+                Some(IvmFallbackReason::InitialColdBuild),
+                "step 1 must record InitialColdBuild"
+            );
+        }
+        2..=3 => {
+            assert_eq!(
+                sync.decision.mode,
+                IvmExecutionMode::FullRebuild,
+                "warm-up step {step} (<= 4 rows) must select FullRebuild"
+            );
+            assert_eq!(
+                sync.decision.fallback_reason,
+                Some(IvmFallbackReason::ExpectedLossPrefersFullRebuild),
+                "warm-up step {step} must record ExpectedLossPrefersFullRebuild"
+            );
+        }
+        _ => {
+            assert_eq!(
+                sync.decision.mode,
+                IvmExecutionMode::IncrementalDelta,
+                "step {step} MUST execute incrementally via IncrementalDelta (fallback={:?})",
+                sync.decision.fallback_reason
+            );
+            assert_eq!(
+                sync.decision.fallback_reason, None,
+                "step {step} incremental execution must not record a fallback reason"
+            );
+        }
+    }
     let rec = node
         .runtime()
         .block_on(node.verify_forge_projections_reconciliation_in(&req))
@@ -426,7 +470,7 @@ fn assert_forge_step_isomorphic(node: &OneNode, step: usize) -> String {
         owner_rows[&ForgeViewDomain::Issues].len() as u64,
         report.per_domain_counts[&ForgeViewDomain::Issues]
     );
-    report.stored_digest
+    (report.stored_digest, sync.decision.mode)
 }
 
 fn assert_search_parity_against_full_oracle(
@@ -708,6 +752,8 @@ fn fifty_step_algebraic_isomorphism_sha1_and_sha256() {
         let mut pr_version: Option<AggregateVersion> = None;
         let mut notif_version: Option<AggregateVersion> = None;
         let mut force_push_fallback_verified = false;
+        let mut incremental_steps = 0usize;
+        let mut warmup_rebuild_steps = 0usize;
         let mut final_digest = String::new();
 
         // Execute 50 scripted steps mixing forge mutations & Git tree transitions!
@@ -1222,14 +1268,30 @@ fn fifty_step_algebraic_isomorphism_sha1_and_sha256() {
                 }
             }
 
-            final_digest = assert_forge_step_isomorphic(&node, step);
+            let (digest, mode) = assert_forge_step_isomorphic(&node, step);
+            final_digest = digest;
+            if mode == IvmExecutionMode::IncrementalDelta {
+                incremental_steps += 1;
+            } else {
+                warmup_rebuild_steps += 1;
+            }
         }
 
         assert!(force_push_fallback_verified);
+        assert_eq!(
+            warmup_rebuild_steps, 3,
+            "only steps 1..=3 (cold + <=4-row warm-up) may full-rebuild"
+        );
+        assert_eq!(
+            incremental_steps, 47,
+            "all 47 post-warmup steps (steps 4..=50) must execute via IncrementalDelta"
+        );
         node.shutdown().expect("shutdown inc node");
         format_rows.push(format!(
-            "{{\"hash_algorithm\":{:?},\"steps_verified\":50,\"all_steps_byte_identical\":true,\"force_push_fallback_verified\":true,\"final_reconciliation_digest\":{:?}}}",
+            "{{\"hash_algorithm\":{:?},\"steps_verified\":50,\"incremental_steps\":{},\"warmup_rebuild_steps\":{},\"all_steps_byte_identical\":true,\"force_push_fallback_verified\":true,\"final_reconciliation_digest\":{:?}}}",
             format.as_str(),
+            incremental_steps,
+            warmup_rebuild_steps,
             final_digest
         ));
     }
@@ -2246,6 +2308,6 @@ fn sigkill_mid_delta_crash_recovery_corrupt_fallback_delta_budget_and_auth_revoc
 
     node.shutdown().expect("shutdown faults node");
     println!(
-        "IVM_FAULTS_SUMMARY_JSON={{\"sigkill_recovery_outcome\":\"atomic_rollback_and_exact_convergence\",\"corrupt_fallback_verified\":true,\"missing_watermark_fallback_verified\":true,\"delta_budget_ceiling_fallback_verified\":true,\"post_revocation_zero_disclosure_verified\":true}}"
+        "IVM_FAULTS_SUMMARY_JSON={{\"sigkill_recovery_outcome\":\"atomic_rollback_and_exact_convergence\",\"corrupt_fallback_verified\":true,\"missing_watermark_fallback_verified\":true,\"delta_budget_ceiling_fallback_verified\":true,\"revoked_capability_submission_refused\":true}}"
     );
 }

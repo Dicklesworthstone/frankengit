@@ -661,6 +661,8 @@ def main() -> int:
                 "fg_sha256": args.fg_sha256,
                 "hash_algorithm": row["hash_algorithm"],
                 "steps_verified": row["steps_verified"],
+                "incremental_steps": row["incremental_steps"],
+                "warmup_rebuild_steps": row["warmup_rebuild_steps"],
                 "all_steps_byte_identical": row["all_steps_byte_identical"],
                 "force_push_fallback_verified": row["force_push_fallback_verified"],
                 "final_reconciliation_digest": row["final_reconciliation_digest"],
@@ -705,7 +707,7 @@ def main() -> int:
             "corrupt_fallback_verified": rust_campaign["faults"]["corrupt_fallback_verified"],
             "missing_watermark_fallback_verified": rust_campaign["faults"]["missing_watermark_fallback_verified"],
             "delta_budget_ceiling_fallback_verified": rust_campaign["faults"]["delta_budget_ceiling_fallback_verified"],
-            "post_revocation_zero_disclosure_verified": rust_campaign["faults"]["post_revocation_zero_disclosure_verified"],
+            "revoked_capability_submission_refused": rust_campaign["faults"]["revoked_capability_submission_refused"],
             "orphans": [],
             "obligations_outstanding": 0,
         }
