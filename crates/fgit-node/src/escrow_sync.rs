@@ -78,6 +78,15 @@ pub enum EscrowSyncError {
     CorruptDurableState { reason: &'static str },
     /// Concurrent writer moved the durable cell-escrow head before CAS.
     ConcurrentHeadConflict,
+    /// In-memory cell handle experienced an uncertain durable write and cannot
+    /// be trusted as evidence or serve new mutations until refreshed from disk.
+    AmbiguousCellState,
+    /// Caller attempted to reopen an existing durable authority escrow ledger
+    /// with a policy that disagrees with the persisted ledger's policy.
+    PolicyMismatch {
+        requested: EscrowPolicy,
+        persisted: EscrowPolicy,
+    },
     /// Invalid `A11` Galaxy-Brain card construction.
     GalaxyBrain(GalaxyBrainRefusal),
 }
@@ -92,6 +101,16 @@ impl fmt::Display for EscrowSyncError {
                 write!(f, "corrupt durable escrow state (fail closed): {reason}")
             }
             Self::ConcurrentHeadConflict => f.write_str("concurrent cell-escrow head CAS conflict"),
+            Self::AmbiguousCellState => f.write_str(
+                "cell escrow handle has ambiguous state after an uncertain write; refresh_from_durable required",
+            ),
+            Self::PolicyMismatch {
+                requested,
+                persisted,
+            } => write!(
+                f,
+                "durable authority escrow policy mismatch (requested {requested:?}, persisted {persisted:?})"
+            ),
             Self::GalaxyBrain(err) => write!(f, "galaxy-brain card refusal: {err}"),
         }
     }
@@ -520,40 +539,24 @@ fn escrow_body_key(
 #[derive(Debug)]
 pub struct DurableEscrowCell {
     local: LocalCellEscrow,
+    soft_watermark_bps: u16,
     head_key: HeadKey,
     head_token: Option<AuthorityVersionToken>,
     head_generation: Option<HeadGeneration>,
+    state_ambiguous: bool,
 }
 
 impl DurableEscrowCell {
-    /// Opens or recovers a cell's escrow state strictly from durable
-    /// [`FsqliteAuthorityStore`] BEFORE enabling `O(1)` local debits.
-    ///
-    /// * If an existing durable head is present, authenticates its immutable
-    ///   body, verifies its SHA-256 digest and tenant/cell binding, and replays
-    ///   committed `(granted_budget, local_used, commit_seq)` into
-    ///   [`LocalCellEscrow::hydrate_from_durable`].
-    /// * If no durable head exists yet (brand-new cell), initializes it with
-    ///   `granted_budget = 0, local_used = 0` and persists the genesis
-    ///   checkpoint durably before allowing operations.
-    /// * If the durable head or body is corrupted or missing, **fails closed**
-    ///   with [`EscrowSyncError::CorruptDurableState`] (NEVER resets
-    ///   `local_used` to `0`!).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EscrowSyncError`] on durable store failure, corruption, or
-    /// invalid configuration.
-    pub async fn open_and_recover(
+    /// Reads and authenticates a cell's durable checkpoint directly from
+    /// `store`, verifying head digest, canonical record commitment, tenant/cell
+    /// identity, and head generation (`frankengit-k1hfq`).
+    async fn read_durable_checkpoint(
         store: &FsqliteAuthorityStore,
         cx: &FsqliteCx,
         tenant: TenantId,
         cell_id: CellId,
-        mode: EscrowMode,
-        soft_watermark_bps: u16,
-    ) -> Result<Self, EscrowSyncError> {
+    ) -> Result<Option<(DurableEscrowCheckpoint, AuthorityVersionToken)>, EscrowSyncError> {
         let head_key = escrow_head_key(tenant, cell_id)?;
-        let mut local = LocalCellEscrow::new_unhydrated(tenant, cell_id, mode, soft_watermark_bps)?;
         match AsyncAuthorityStore::read_head(store, cx, &head_key).await? {
             HeadRead::Present(head) => {
                 let body_digest: [u8; 32] =
@@ -589,6 +592,42 @@ impl DurableEscrowCell {
                         reason: "durable escrow record generation disagrees with authority head",
                     });
                 }
+                Ok(Some((checkpoint, head.token())))
+            }
+            HeadRead::Absent => Ok(None),
+        }
+    }
+
+    /// Opens or recovers a cell's escrow state strictly from durable
+    /// [`FsqliteAuthorityStore`] BEFORE enabling `O(1)` local debits.
+    ///
+    /// * If an existing durable head is present, authenticates its immutable
+    ///   body, verifies its SHA-256 digest and tenant/cell binding, and replays
+    ///   committed `(granted_budget, local_used, commit_seq)` into
+    ///   [`LocalCellEscrow::hydrate_from_durable`].
+    /// * If no durable head exists yet (brand-new cell), initializes it with
+    ///   `granted_budget = 0, local_used = 0` and persists the genesis
+    ///   checkpoint durably before allowing operations.
+    /// * If the durable head or body is corrupted or missing, **fails closed**
+    ///   with [`EscrowSyncError::CorruptDurableState`] (NEVER resets
+    ///   `local_used` to `0`!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on durable store failure, corruption, or
+    /// invalid configuration.
+    pub async fn open_and_recover(
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+        tenant: TenantId,
+        cell_id: CellId,
+        mode: EscrowMode,
+        soft_watermark_bps: u16,
+    ) -> Result<Self, EscrowSyncError> {
+        let head_key = escrow_head_key(tenant, cell_id)?;
+        let mut local = LocalCellEscrow::new_unhydrated(tenant, cell_id, mode, soft_watermark_bps)?;
+        match Self::read_durable_checkpoint(store, cx, tenant, cell_id).await? {
+            Some((checkpoint, head_token)) => {
                 local.set_mode(mode);
                 local.hydrate_from_durable_with_transfer(
                     checkpoint.granted_budget,
@@ -598,23 +637,72 @@ impl DurableEscrowCell {
                 )?;
                 Ok(Self {
                     local,
+                    soft_watermark_bps,
                     head_key,
-                    head_token: Some(head.token()),
-                    head_generation: Some(head.generation()),
+                    head_token: Some(head_token),
+                    head_generation: Some(checkpoint.head_generation),
+                    state_ambiguous: false,
                 })
             }
-            HeadRead::Absent => {
+            None => {
                 local.hydrate_from_durable(0, 0, 0)?;
                 let mut cell = Self {
                     local,
+                    soft_watermark_bps,
                     head_key,
                     head_token: None,
                     head_generation: None,
+                    state_ambiguous: false,
                 };
                 cell.persist_checkpoint(store, cx).await?;
                 Ok(cell)
             }
         }
+    }
+
+    /// Re-reads and authenticates this cell's durable state from `store`,
+    /// replacing any stale or ambiguous in-memory view (`frankengit-k1hfq`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] on store failure, missing head, or corruption.
+    pub async fn refresh_from_durable(
+        &mut self,
+        store: &FsqliteAuthorityStore,
+        cx: &FsqliteCx,
+    ) -> Result<(), EscrowSyncError> {
+        let tenant = self.local.tenant();
+        let cell_id = self.local.cell_id();
+        let mode = self.local.mode();
+        let soft_watermark_bps = self.soft_watermark_bps;
+        let Some((checkpoint, head_token)) =
+            Self::read_durable_checkpoint(store, cx, tenant, cell_id).await?
+        else {
+            return Err(EscrowSyncError::CorruptDurableState {
+                reason: "durable escrow head disappeared during refresh",
+            });
+        };
+        let mut fresh = LocalCellEscrow::new_unhydrated(tenant, cell_id, mode, soft_watermark_bps)?;
+        fresh.set_mode(checkpoint.mode);
+        fresh.hydrate_from_durable_with_transfer(
+            checkpoint.granted_budget,
+            checkpoint.local_used,
+            checkpoint.commit_seq,
+            checkpoint.last_applied_transfer_id,
+        )?;
+        self.local = fresh;
+        self.head_token = Some(head_token);
+        self.head_generation = Some(checkpoint.head_generation);
+        self.state_ambiguous = false;
+        Ok(())
+    }
+
+    /// Returns `true` when the last write attempt on this handle had an
+    /// uncertain outcome (e.g. `Ambiguous` or `ConcurrentHeadConflict`) so its
+    /// cached in-memory state must not be used until refreshed from disk.
+    #[must_use]
+    pub const fn is_state_ambiguous(&self) -> bool {
+        self.state_ambiguous
     }
 
     #[must_use]
@@ -639,10 +727,16 @@ impl DurableEscrowCell {
         cx: &FsqliteCx,
         mode: EscrowMode,
     ) -> Result<(), EscrowSyncError> {
+        if self.state_ambiguous {
+            return Err(EscrowSyncError::AmbiguousCellState);
+        }
         let prev = self.local.clone();
         self.local.set_mode(mode);
         if let Err(err) = self.persist_checkpoint(store, cx).await {
             self.local = prev;
+            if !error_proves_no_effect(&err) {
+                self.state_ambiguous = true;
+            }
             return Err(err);
         }
         Ok(())
@@ -665,10 +759,16 @@ impl DurableEscrowCell {
         cx: &FsqliteCx,
         cost: u64,
     ) -> Result<LocalDebitReceipt, EscrowSyncError> {
+        if self.state_ambiguous {
+            return Err(EscrowSyncError::AmbiguousCellState);
+        }
         let prev = self.local.clone();
         let receipt = self.local.try_debit_local(cost)?;
         if let Err(err) = self.persist_checkpoint(store, cx).await {
             self.local = prev;
+            if !error_proves_no_effect(&err) {
+                self.state_ambiguous = true;
+            }
             return Err(err);
         }
         Ok(receipt)
@@ -679,7 +779,10 @@ impl DurableEscrowCell {
     ///
     /// Re-applying an already-applied `transfer_id` (e.g. after a lost reply or
     /// cell restart) is a safe no-op returning `Ok(())` without double-counting
-    /// `amount` (`frankengit-k1hfq`).
+    /// `amount` (`frankengit-k1hfq`). If a concurrent CAS conflict occurs (for
+    /// example because a previous attempt's write landed on disk while its reply
+    /// was lost), re-reads durable storage before returning so an already-landed
+    /// grant resolves idempotently to `Ok(())` rather than looking unapplied.
     ///
     /// # Errors
     ///
@@ -695,6 +798,9 @@ impl DurableEscrowCell {
         if transfer_id == 0 {
             return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
         }
+        if self.state_ambiguous {
+            self.refresh_from_durable(store, cx).await?;
+        }
         if self.local.has_applied_transfer(transfer_id) {
             self.local.clear_transfer_in_flight(transfer_id);
             return Ok(());
@@ -703,6 +809,17 @@ impl DurableEscrowCell {
         self.local.apply_committed_grant(transfer_id, amount)?;
         if let Err(err) = self.persist_checkpoint(store, cx).await {
             self.local = prev;
+            if matches!(err, EscrowSyncError::ConcurrentHeadConflict) {
+                self.refresh_from_durable(store, cx).await?;
+                if self.local.has_applied_transfer(transfer_id) {
+                    self.local.clear_transfer_in_flight(transfer_id);
+                    return Ok(());
+                }
+                return Err(EscrowSyncError::ConcurrentHeadConflict);
+            }
+            if !error_proves_no_effect(&err) {
+                self.state_ambiguous = true;
+            }
             return Err(err);
         }
         Ok(())
@@ -722,10 +839,16 @@ impl DurableEscrowCell {
         cx: &FsqliteCx,
         amount: u64,
     ) -> Result<u64, EscrowSyncError> {
+        if self.state_ambiguous {
+            return Err(EscrowSyncError::AmbiguousCellState);
+        }
         let prev = self.local.clone();
         let new_grant = self.local.surrender_surplus(amount)?;
         if let Err(err) = self.persist_checkpoint(store, cx).await {
             self.local = prev;
+            if !error_proves_no_effect(&err) {
+                self.state_ambiguous = true;
+            }
             return Err(err);
         }
         Ok(new_grant)
@@ -1013,16 +1136,21 @@ pub enum PendingTransferSettlement {
 }
 
 /// Returns `true` ONLY when `err` proves the cell definitely applied NO effect
-/// (`AGENTS.md §5.2`). Ambiguous authority failures (`AuthorityFailure::Ambiguous`)
-/// return `false` so the reservation stays pending until explicitly settled!
+/// (`AGENTS.md §5.2`). Ambiguous authority failures, CAS head conflicts
+/// (which can be caused by a prior lost-reply attempt having already landed),
+/// unreadable/corrupt durable state, and ambiguous cell handles ALL return
+/// `false` so the reservation stays pending until durable cell state is
+/// explicitly inspected!
 #[must_use]
 pub const fn error_proves_no_effect(err: &EscrowSyncError) -> bool {
     match err {
         EscrowSyncError::Authority(failure) => failure.proves_no_effect(),
-        EscrowSyncError::Escrow(_)
-        | EscrowSyncError::ConcurrentHeadConflict
-        | EscrowSyncError::CorruptDurableState { .. } => true,
-        EscrowSyncError::AntiEntropy(_) | EscrowSyncError::GalaxyBrain(_) => false,
+        EscrowSyncError::Escrow(_) | EscrowSyncError::PolicyMismatch { .. } => true,
+        EscrowSyncError::ConcurrentHeadConflict
+        | EscrowSyncError::CorruptDurableState { .. }
+        | EscrowSyncError::AmbiguousCellState
+        | EscrowSyncError::AntiEntropy(_)
+        | EscrowSyncError::GalaxyBrain(_) => false,
     }
 }
 
@@ -1095,6 +1223,12 @@ impl DurableAuthorityEscrowLedger {
                     });
                 }
                 let ledger = AuthorityEscrowLedger::from_snapshot(checkpoint.snapshot)?;
+                if ledger.policy() != default_policy {
+                    return Err(EscrowSyncError::PolicyMismatch {
+                        requested: default_policy,
+                        persisted: ledger.policy(),
+                    });
+                }
                 Ok(Self {
                     ledger,
                     head_key,
@@ -1242,14 +1376,19 @@ impl DurableAuthorityEscrowLedger {
     }
 
     /// Settles a persisted pending transfer after an authority restart or
-    /// ambiguous cell reply by inspecting `cell`'s durable state:
-    /// * if `cell` already applied `transfer_id`, commits it durably;
-    /// * if `cell` has NOT applied `transfer_id`, aborts it durably.
+    /// ambiguous cell reply by inspecting the cell's **durable** state on disk:
+    /// * when `cell`'s durable head resides in `store` (shared store), reads
+    ///   and authenticates the durable head + body directly from `store` so a
+    ///   stale in-memory `cell` handle can NEVER cause a false abort;
+    /// * when `cell` resides in a separate store (absent in `store`), refuses
+    ///   if `cell.is_state_ambiguous()` and otherwise checks `cell.local()`.
+    ///   Prefer [`Self::settle_pending_transfer_against_cell_store`] whenever
+    ///   authority and cell use distinct [`FsqliteAuthorityStore`] instances.
     ///
     /// # Errors
     ///
-    /// Returns [`EscrowSyncError`] if `transfer_id` is not pending for `cell`
-    /// or if durable persistence fails.
+    /// Returns [`EscrowSyncError`] if `transfer_id` is not pending for `cell`,
+    /// if `cell` has ambiguous unrefreshed state, or if durable persistence fails.
     pub async fn settle_pending_transfer_against_cell(
         &mut self,
         store: &FsqliteAuthorityStore,
@@ -1263,11 +1402,78 @@ impl DurableAuthorityEscrowLedger {
         if reservation.destination != cell.local().cell_id() {
             return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
         }
-        if cell.local().has_applied_transfer(transfer_id) {
+        let applied = match DurableEscrowCell::read_durable_checkpoint(
+            store,
+            cx,
+            cell.local().tenant(),
+            cell.local().cell_id(),
+        )
+        .await?
+        {
+            Some((checkpoint, _)) => {
+                transfer_id > 0 && transfer_id <= checkpoint.last_applied_transfer_id
+            }
+            None => {
+                if cell.is_state_ambiguous() {
+                    return Err(EscrowSyncError::AmbiguousCellState);
+                }
+                cell.local().has_applied_transfer(transfer_id)
+            }
+        };
+        if applied {
             let new_cell_grant = self.commit_transfer_durable(store, cx, reservation).await?;
             Ok(PendingTransferSettlement::Committed { new_cell_grant })
         } else {
             self.abort_transfer_durable(store, cx, reservation).await?;
+            Ok(PendingTransferSettlement::Aborted)
+        }
+    }
+
+    /// Settles a persisted pending transfer by directly reading and
+    /// authenticating `cell_id`'s durable checkpoint from `cell_store`,
+    /// completely independent of any caller-held in-memory cell handle
+    /// (`frankengit-k1hfq`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EscrowSyncError`] if `transfer_id` is not pending for
+    /// `cell_id`, or if reading `cell_store` or updating `auth_store` fails.
+    pub async fn settle_pending_transfer_against_cell_store(
+        &mut self,
+        auth_store: &FsqliteAuthorityStore,
+        auth_cx: &FsqliteCx,
+        transfer_id: u64,
+        cell_store: &FsqliteAuthorityStore,
+        cell_cx: &FsqliteCx,
+        cell_id: CellId,
+    ) -> Result<PendingTransferSettlement, EscrowSyncError> {
+        let Some(reservation) = self.ledger.reservation_for_pending(transfer_id) else {
+            return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
+        };
+        if reservation.destination != cell_id {
+            return Err(EscrowRefusal::InvalidTransferId { transfer_id }.into());
+        }
+        let applied = match DurableEscrowCell::read_durable_checkpoint(
+            cell_store,
+            cell_cx,
+            self.ledger.tenant(),
+            cell_id,
+        )
+        .await?
+        {
+            Some((checkpoint, _)) => {
+                transfer_id > 0 && transfer_id <= checkpoint.last_applied_transfer_id
+            }
+            None => false,
+        };
+        if applied {
+            let new_cell_grant = self
+                .commit_transfer_durable(auth_store, auth_cx, reservation)
+                .await?;
+            Ok(PendingTransferSettlement::Committed { new_cell_grant })
+        } else {
+            self.abort_transfer_durable(auth_store, auth_cx, reservation)
+                .await?;
             Ok(PendingTransferSettlement::Aborted)
         }
     }
@@ -1792,7 +1998,7 @@ mod tests {
             )
             .await
             .unwrap();
-            replenish_cell_from_durable_authority(
+            let _ = replenish_cell_from_durable_authority(
                 &mut authority,
                 &a_store,
                 cx,
@@ -1864,7 +2070,7 @@ mod tests {
                 ))
             ));
             // Paired permitted twin: cell 2 asking for the remaining 100 succeeds; total used == 500.
-            replenish_cell_from_durable_authority(
+            let _ = replenish_cell_from_durable_authority(
                 &mut authority,
                 &a_store,
                 cx,
@@ -2030,7 +2236,7 @@ mod tests {
                     }
                 ))
             ));
-            replenish_cell_from_durable_authority(
+            let _ = replenish_cell_from_durable_authority(
                 &mut authority,
                 &a_store,
                 cx,

@@ -885,7 +885,7 @@ fn k1hfq_durable_authority_restart_duplicate_replay_and_ambiguity_settlement() {
         )
         .await
         .unwrap();
-        replenish_cell_from_durable_authority(
+        let _ = replenish_cell_from_durable_authority(
             &mut authority,
             &a_store,
             cx,
@@ -958,7 +958,7 @@ fn k1hfq_durable_authority_restart_duplicate_replay_and_ambiguity_settlement() {
             ))
         ));
         // Paired permitted twin: cell 2 takes remaining 100 -> sum(used) == 500 <= 500.
-        replenish_cell_from_durable_authority(
+        let _ = replenish_cell_from_durable_authority(
             &mut authority,
             &a_store,
             cx,
@@ -1218,4 +1218,362 @@ fn k1hfq_durable_authority_restart_duplicate_replay_and_ambiguity_settlement() {
         a_store.close(cx).await.unwrap();
         c_store.close(cx).await.unwrap();
     });
+}
+
+#[test]
+fn lost_grant_reply_conserves_quota_across_stale_cell_settlement_retry_and_authority_restart() {
+    use fgit_node::escrow_sync::error_proves_no_effect;
+
+    // Defect 2 guard: CAS head conflicts and unreadable/corrupt durable state
+    // never prove no effect occurred on the destination cell.
+    assert!(!error_proves_no_effect(
+        &EscrowSyncError::ConcurrentHeadConflict
+    ));
+    assert!(!error_proves_no_effect(
+        &EscrowSyncError::CorruptDurableState {
+            reason: "unreadable cell state",
+        }
+    ));
+    assert!(!error_proves_no_effect(
+        &EscrowSyncError::AmbiguousCellState
+    ));
+
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        ControlReplyArrives,
+        ControlAuthorityRestarts,
+        LostReplyReopenedCell,
+        LostReplySameStaleCell { restart_authority: bool },
+        LostReplyRetriedSameGrant { restart_authority: bool },
+    }
+
+    let policy = EscrowPolicy {
+        mode: EscrowMode::EscrowEnabled,
+        global_quota: 500,
+        soft_watermark_bps: 2_000,
+        refill_chunk: 100,
+    };
+
+    let run_scenario = |name: &str, scenario: Scenario| -> u64 {
+        let scratch = TempDirGuard::new(&format!("k1hfq-lost-reply-{name}"));
+        let db_path = scratch
+            .path()
+            .join("escrow.db")
+            .to_string_lossy()
+            .into_owned();
+        let rt = RuntimeProfile::verification().build().expect("runtime");
+        let auth_cx = NodeAuthorityContext::from_runtime(&rt, BudgetClass::Database);
+        let cx = auth_cx.fsqlite();
+
+        rt.block_on(async {
+            let mut store = FsqliteAuthorityStore::open(
+                cx,
+                db_path,
+                StoreInstanceId::from_raw(981),
+                AuthorityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let mut authority =
+                DurableAuthorityEscrowLedger::open_and_recover(&store, cx, TENANT, policy)
+                    .await
+                    .unwrap();
+            let mut one = DurableEscrowCell::open_and_recover(
+                &store,
+                cx,
+                TENANT,
+                1,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+
+            // Establish an existing durable head on cell 1 (50 of 500).
+            let _ = replenish_cell_from_durable_authority(
+                &mut authority,
+                &store,
+                cx,
+                &mut one,
+                &store,
+                cx,
+                50,
+                true,
+            )
+            .await
+            .unwrap();
+
+            match scenario {
+                Scenario::ControlReplyArrives | Scenario::ControlAuthorityRestarts => {
+                    let _ = replenish_cell_from_durable_authority(
+                        &mut authority,
+                        &store,
+                        cx,
+                        &mut one,
+                        &store,
+                        cx,
+                        400,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                    if matches!(scenario, Scenario::ControlAuthorityRestarts) {
+                        authority = DurableAuthorityEscrowLedger::open_and_recover(
+                            &store, cx, TENANT, policy,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                Scenario::LostReplyReopenedCell
+                | Scenario::LostReplySameStaleCell { .. }
+                | Scenario::LostReplyRetriedSameGrant { .. } => {
+                    let grant = authority
+                        .reserve_from_unallocated_durable(&store, cx, 1, 400)
+                        .await
+                        .unwrap();
+                    // Grant lands durably on disk while caller's `one` keeps the
+                    // pre-grant rolled-back handle (simulating lost reply).
+                    let mut landed = DurableEscrowCell::open_and_recover(
+                        &store,
+                        cx,
+                        TENANT,
+                        1,
+                        EscrowMode::EscrowEnabled,
+                        2_000,
+                    )
+                    .await
+                    .unwrap();
+                    landed
+                        .apply_grant_durable(&store, cx, grant.transfer_id, grant.amount)
+                        .await
+                        .unwrap();
+                    let lost = Err(EscrowSyncError::Authority(AuthorityFailure::Ambiguous(
+                        AmbiguityReason::NoResponse,
+                    )));
+                    assert!(
+                        settle_grant_attempt_on_durable_authority(
+                            &mut authority,
+                            &store,
+                            cx,
+                            grant,
+                            lost,
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(authority.ledger().outstanding_transfers(), 1);
+
+                    match scenario {
+                        Scenario::LostReplyReopenedCell => {
+                            let again = DurableEscrowCell::open_and_recover(
+                                &store,
+                                cx,
+                                TENANT,
+                                1,
+                                EscrowMode::EscrowEnabled,
+                                2_000,
+                            )
+                            .await
+                            .unwrap();
+                            let settled = authority
+                                .settle_pending_transfer_against_cell(
+                                    &store,
+                                    cx,
+                                    grant.transfer_id,
+                                    &again,
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                settled,
+                                PendingTransferSettlement::Committed {
+                                    new_cell_grant: 450
+                                }
+                            );
+                        }
+                        Scenario::LostReplySameStaleCell { restart_authority } => {
+                            if restart_authority {
+                                authority = DurableAuthorityEscrowLedger::open_and_recover(
+                                    &store, cx, TENANT, policy,
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            // Must read durable cell state from disk and COMMIT
+                            // (never falsely abort from stale `one.local()`!).
+                            let settled = authority
+                                .settle_pending_transfer_against_cell(
+                                    &store,
+                                    cx,
+                                    grant.transfer_id,
+                                    &one,
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                settled,
+                                PendingTransferSettlement::Committed {
+                                    new_cell_grant: 450
+                                }
+                            );
+                        }
+                        Scenario::LostReplyRetriedSameGrant { restart_authority } => {
+                            if restart_authority {
+                                authority = DurableAuthorityEscrowLedger::open_and_recover(
+                                    &store, cx, TENANT, policy,
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            // Retrying the same grant on stale `one` hits CAS
+                            // conflict, refreshes from disk, sees `transfer_id`
+                            // already applied, and resolves idempotently to Ok!
+                            let retry_outcome = one
+                                .apply_grant_durable(&store, cx, grant.transfer_id, grant.amount)
+                                .await;
+                            assert!(
+                                retry_outcome.is_ok(),
+                                "idempotent retry must succeed: {retry_outcome:?}"
+                            );
+                            let _ = settle_grant_attempt_on_durable_authority(
+                                &mut authority,
+                                &store,
+                                cx,
+                                grant,
+                                retry_outcome,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            // Cell 2 asks for 400; only 50 remains unallocated, so cell 2 MUST be refused!
+            let mut two = DurableEscrowCell::open_and_recover(
+                &store,
+                cx,
+                TENANT,
+                2,
+                EscrowMode::EscrowEnabled,
+                2_000,
+            )
+            .await
+            .unwrap();
+            let second = replenish_cell_from_durable_authority(
+                &mut authority,
+                &store,
+                cx,
+                &mut two,
+                &store,
+                cx,
+                400,
+                true,
+            )
+            .await;
+            assert!(
+                second.is_err(),
+                "{name}: cell 2 must not receive 400 when 450/500 is committed: {second:?}"
+            );
+
+            // Reopen both cells from disk and spend every durable unit granted.
+            let mut total_used = 0u64;
+            for cell_id in [1u32, 2u32] {
+                let mut cell = DurableEscrowCell::open_and_recover(
+                    &store,
+                    cx,
+                    TENANT,
+                    cell_id,
+                    EscrowMode::EscrowEnabled,
+                    2_000,
+                )
+                .await
+                .unwrap();
+                let granted = cell.local().granted_budget();
+                if granted > 0 {
+                    total_used += cell
+                        .debit_local_durable(&store, cx, granted)
+                        .await
+                        .unwrap()
+                        .local_used;
+                }
+            }
+            assert_eq!(
+                total_used, 450,
+                "{name}: total quota used across both cells must stay 450 <= 500"
+            );
+
+            // Point 3: reopening an existing durable authority ledger with a
+            // different quota policy must fail closed rather than silently
+            // discarding the caller's requested policy.
+            let wrong_policy = EscrowPolicy {
+                global_quota: 900,
+                ..policy
+            };
+            let mismatch =
+                DurableAuthorityEscrowLedger::open_and_recover(&store, cx, TENANT, wrong_policy)
+                    .await;
+            assert!(
+                matches!(
+                    mismatch,
+                    Err(EscrowSyncError::PolicyMismatch {
+                        requested,
+                        persisted
+                    }) if requested == wrong_policy && persisted == policy
+                ),
+                "{name}: mismatched policy reopen must refuse with PolicyMismatch, got {mismatch:?}"
+            );
+
+            store.close(cx).await.unwrap();
+            total_used
+        })
+    };
+
+    assert_eq!(run_scenario("control", Scenario::ControlReplyArrives), 450);
+    assert_eq!(
+        run_scenario("auth-restart", Scenario::ControlAuthorityRestarts),
+        450
+    );
+    assert_eq!(
+        run_scenario("reopened-cell", Scenario::LostReplyReopenedCell),
+        450
+    );
+    assert_eq!(
+        run_scenario(
+            "same-stale-cell",
+            Scenario::LostReplySameStaleCell {
+                restart_authority: false
+            }
+        ),
+        450
+    );
+    assert_eq!(
+        run_scenario(
+            "same-stale-cell-after-auth-restart",
+            Scenario::LostReplySameStaleCell {
+                restart_authority: true
+            }
+        ),
+        450
+    );
+    assert_eq!(
+        run_scenario(
+            "retried-same-grant",
+            Scenario::LostReplyRetriedSameGrant {
+                restart_authority: false
+            }
+        ),
+        450
+    );
+    assert_eq!(
+        run_scenario(
+            "retried-same-grant-after-auth-restart",
+            Scenario::LostReplyRetriedSameGrant {
+                restart_authority: true
+            }
+        ),
+        450
+    );
 }
