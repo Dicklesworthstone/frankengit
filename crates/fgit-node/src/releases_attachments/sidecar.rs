@@ -880,9 +880,34 @@ impl OneNode {
     }
 }
 
+fn sync_export_dir_parent(path: &Path) -> Result<(), ReleaseAttachmentRefusal> {
+    if let Some(raw_parent) = path.parent() {
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+        crate::durable_fs::sync_dir_strict(
+            parent,
+            "create_export_dir",
+            "release_attachment_custody",
+        )
+        .map_err(|e| ReleaseAttachmentRefusal::CustodyIo {
+            operation: "sync_export_dir_parent",
+            detail: e.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
 fn ensure_dir_private(path: &Path) -> Result<(), ReleaseAttachmentRefusal> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => Ok(()),
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+            // Re-sync the parent directory on retry so a prior run whose folder
+            // entry creation succeeded before its parent sync failed cannot leave
+            // an unsynced directory entry behind after reporting success.
+            sync_export_dir_parent(path)
+        }
         Ok(_) => Err(ReleaseAttachmentRefusal::UnsafeCustodyPath(
             "export directory must be a non-symlink directory",
         )),
@@ -890,20 +915,22 @@ fn ensure_dir_private(path: &Path) -> Result<(), ReleaseAttachmentRefusal> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new().mode(0o700).create(path).map_err(|e| {
-                    ReleaseAttachmentRefusal::CustodyIo {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(|e| ReleaseAttachmentRefusal::CustodyIo {
                         operation: "create_export_dir",
                         detail: e.to_string(),
-                    }
-                })
+                    })?;
             }
             #[cfg(not(unix))]
             {
                 fs::create_dir(path).map_err(|e| ReleaseAttachmentRefusal::CustodyIo {
                     operation: "create_export_dir",
                     detail: e.to_string(),
-                })
+                })?;
             }
+            sync_export_dir_parent(path)
         }
         Err(err) => Err(ReleaseAttachmentRefusal::CustodyIo {
             operation: "stat_export_dir",

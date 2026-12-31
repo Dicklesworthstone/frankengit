@@ -716,6 +716,53 @@ impl WorkflowCoordinator {
         }
     }
 
+    /// Returns check facts for `run_id` whose publication to the obligation
+    /// ledger failed and remain unrecorded.
+    #[must_use]
+    pub fn unpublished_check_facts(&self, run_id: WorkflowRunId) -> &[UnpublishedCheckFact] {
+        self.active_runs
+            .get(&run_id)
+            .map_or(&[], |run| run.unpublished_check_facts.as_slice())
+    }
+
+    /// Returns the total count of unrecorded check facts across all active runs.
+    #[must_use]
+    pub fn unpublished_check_fact_count(&self) -> usize {
+        self.active_runs
+            .values()
+            .map(|run| run.unpublished_check_facts.len())
+            .sum()
+    }
+
+    pub(super) fn unpublished_check_fact_run_ids(&self) -> Vec<WorkflowRunId> {
+        self.active_runs
+            .iter()
+            .filter_map(|(id, run)| (!run.unpublished_check_facts.is_empty()).then_some(*id))
+            .collect()
+    }
+
+    pub(super) fn format_unpublished_check_fact_jobs(
+        &self,
+        run_id: Option<WorkflowRunId>,
+    ) -> String {
+        let mut jobs: Vec<&str> = match run_id {
+            Some(id) => self
+                .unpublished_check_facts(id)
+                .iter()
+                .map(|item| item.fact.job_id.as_str())
+                .collect(),
+            None => self
+                .active_runs
+                .values()
+                .flat_map(|run| run.unpublished_check_facts.iter())
+                .map(|item| item.fact.job_id.as_str())
+                .collect(),
+        };
+        jobs.sort_unstable();
+        jobs.dedup();
+        jobs.join(", ")
+    }
+
     pub fn enqueue_run(
         &mut self,
         tenant: TenantId,

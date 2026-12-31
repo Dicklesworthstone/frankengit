@@ -743,3 +743,65 @@ fn assert_dispatch_reservation_after_source_pin(
         }
     }
 }
+
+#[test]
+fn exhausted_ledger_refuses_durable_execution_as_result_not_recorded_naming_job() {
+    // 1. Exhausted obligation ledger: check publication for job `first` is refused
+    //    and Prepared::execute MUST refuse naming "result not recorded" and "first"
+    //    rather than reporting a successful workflow run.
+    let refused_temp = Temp::new();
+    let refused_report = report(&refused_temp);
+    let prepared = prepare(&refused_report);
+    let available = prepared
+        .coordinator
+        .obligation_ledger()
+        .snapshot()
+        .available()
+        .get(fgit_resource::Grade::EgressBytes);
+    let held = prepared
+        .coordinator
+        .obligation_ledger()
+        .grant(fgit_resource::ResourceVector::single(
+            fgit_resource::Grade::EgressBytes,
+            available,
+        ))
+        .expect("exhaust remaining egress budget");
+    let mut executor = Executor::new(&refused_temp);
+    let err = prepared
+        .execute(&refused_temp.0, &mut executor, &|| true)
+        .expect_err("durable execution must refuse when check publication fails");
+    let _release = held.release();
+    match err {
+        TrustedWorkflowFailure::Journal { detail, .. } => {
+            assert!(
+                detail.contains("result not recorded"),
+                "durable failure must state result not recorded: {detail}"
+            );
+            assert!(
+                detail.contains("first"),
+                "durable failure must name unpublished job `first`: {detail}"
+            );
+        }
+        other => panic!("expected Journal refusal with result not recorded, got {other:?}"),
+    }
+    // Initial queued-check publication fails closed before any job executes.
+    assert!(
+        executor.started.is_empty(),
+        "no job may execute once initial check publication is refused: {:?}",
+        executor.started
+    );
+
+    // 2. Permitted twin with healthy ledger succeeds and executes both jobs.
+    let ok_temp = Temp::new();
+    let ok_report = report(&ok_temp);
+    let ok_prepared = prepare(&ok_report);
+    let mut ok_executor = Executor::new(&ok_temp);
+    let executed = ok_prepared
+        .execute(&ok_temp.0, &mut ok_executor, &|| true)
+        .expect("permitted twin must succeed when check publication succeeds");
+    assert_eq!(executed.jobs.len(), 2);
+    assert_eq!(
+        ok_executor.started,
+        vec!["first".to_owned(), "next".to_owned()]
+    );
+}

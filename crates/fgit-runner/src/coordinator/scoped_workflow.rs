@@ -525,6 +525,16 @@ impl WorkflowCoordinator {
             self.hold_trusted_workflow(run_id);
             return Err(error);
         }
+        if !self.unpublished_check_facts(run_id).is_empty() {
+            let _ = self.retry_unpublished_check_facts(run_id);
+            if !self.unpublished_check_facts(run_id).is_empty() {
+                let jobs = self.format_unpublished_check_fact_jobs(Some(run_id));
+                self.hold_trusted_workflow(run_id);
+                return Err(CoordinatorRefusal::ObligationLeak(format!(
+                    "result not recorded: workflow check publication refused for job(s): {jobs}"
+                )));
+            }
+        }
         Ok(prepared
             .receipt
             .as_ref()

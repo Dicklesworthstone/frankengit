@@ -181,6 +181,17 @@ pub fn ensure_private_custody_root(
                     ));
                 }
             }
+            // Re-sync the parent directory even when forge-custody already exists so a
+            // retry after a prior refused parent sync never relies on incidental syncs.
+            crate::durable_fs::sync_dir_strict(
+                &canonical,
+                "create_custody_root",
+                "release_attachment_custody",
+            )
+            .map_err(|e| ReleaseAttachmentRefusal::CustodyIo {
+                operation: "sync_custody_root_parent",
+                detail: e.to_string(),
+            })?;
             Ok(root)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -565,8 +576,20 @@ impl ForgeCustodyStore {
                 let _ = fs::remove_file(&tmp_path);
                 if allow_identical_existing {
                     // Identical immutable content-addressed export file may already exist
-                    // when two releases share the same asset SHA-256. Verify it matches.
-                    verify_existing_regular_file(destination, sha256, byte_length)
+                    // when two releases share the same asset SHA-256 or after a prior
+                    // refused parent sync. Verify its exact bytes and re-sync the parent
+                    // directory before reporting success.
+                    verify_existing_regular_file(destination, sha256, byte_length)?;
+                    crate::durable_fs::sync_dir_strict(
+                        parent,
+                        "export_release_attachment",
+                        "release_attachment_custody",
+                    )
+                    .map_err(|err| ReleaseAttachmentRefusal::CustodyIo {
+                        operation: "sync_export_parent",
+                        detail: err.to_string(),
+                    })?;
+                    Ok(())
                 } else {
                     Err(ReleaseAttachmentRefusal::CustodyIo {
                         operation: "export_destination",

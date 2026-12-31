@@ -176,6 +176,21 @@ impl Prepared {
                 "workflow proposals have not all transferred custody".to_owned(),
             ));
         }
+        let unpublished = self
+            .coordinator
+            .unpublished_check_facts(self.workflow.run_id());
+        if !unpublished.is_empty() {
+            let mut jobs: Vec<&str> = unpublished
+                .iter()
+                .map(|item| item.fact.job_id.as_str())
+                .collect();
+            jobs.sort_unstable();
+            jobs.dedup();
+            return Err(refused(format!(
+                "result not recorded: workflow check publication refused for job(s): {}",
+                jobs.join(", ")
+            )));
+        }
         if recorded.requires_containment()
             || report.jobs.iter().any(|job| job.requires_containment())
         {

@@ -27,11 +27,9 @@ static LOGGED_REBUILDABLE_CLASSES: Mutex<BTreeSet<(&'static str, &'static str)>>
     Mutex::new(BTreeSet::new());
 
 #[cfg(test)]
-static TEST_INJECTED_DIR_SYNC_FAILURES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-static TEST_DIR_SYNC_MUTEX: Mutex<()> = Mutex::new(());
+thread_local! {
+    static TEST_INJECTED_DIR_SYNC_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Test-only environment variable naming the `sync_dir_strict` operation at
 /// which a child crash-test process must `std::process::abort()` immediately
@@ -39,52 +37,47 @@ static TEST_DIR_SYNC_MUTEX: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub const CRASH_BEFORE_DIR_SYNC_ENV: &str = "FGIT_TEST_CRASH_BEFORE_DIR_SYNC_OP";
 
-/// Test-only guard that serializes directory-sync fault-injection tests and
-/// fails the next `count` directory sync calls on demand.
+/// Test-only thread-local guard that fails the next `count` directory sync
+/// calls on the current test thread without interfering with parallel tests
+/// running on other threads.
 #[cfg(test)]
 pub struct ScopedDirSyncFailure {
-    _guard: std::sync::MutexGuard<'static, ()>,
+    previous: usize,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 #[cfg(test)]
 impl ScopedDirSyncFailure {
     #[must_use]
     pub fn fail_next(count: usize) -> Self {
-        let guard = TEST_DIR_SYNC_MUTEX
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        TEST_INJECTED_DIR_SYNC_FAILURES.store(count, Ordering::SeqCst);
-        Self { _guard: guard }
+        let previous = TEST_INJECTED_DIR_SYNC_FAILURES.replace(count);
+        Self {
+            previous,
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 
 #[cfg(test)]
 impl Drop for ScopedDirSyncFailure {
     fn drop(&mut self) {
-        TEST_INJECTED_DIR_SYNC_FAILURES.store(0, Ordering::SeqCst);
+        TEST_INJECTED_DIR_SYNC_FAILURES.set(self.previous);
     }
 }
 
 #[cfg(test)]
 fn consume_injected_failure() -> Option<io::Error> {
-    let mut current = TEST_INJECTED_DIR_SYNC_FAILURES.load(Ordering::SeqCst);
-    while current > 0 {
-        match TEST_INJECTED_DIR_SYNC_FAILURES.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => {
-                return Some(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "injected directory sync_all failure",
-                ));
-            }
-            Err(next) => current = next,
+    TEST_INJECTED_DIR_SYNC_FAILURES.with(|slot| {
+        let current = slot.get();
+        if current == 0 {
+            return None;
         }
-    }
-    None
+        slot.set(current - 1);
+        Some(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "injected directory sync_all failure",
+        ))
+    })
 }
 
 fn log_durability_failure(
@@ -280,5 +273,34 @@ mod tests {
             "test_rebuildable_sync",
             "derived_cache_test"
         ));
+    }
+
+    #[test]
+    fn scoped_dir_sync_failure_is_isolated_to_current_thread() {
+        let scratch = Scratch::new("thread-isolated");
+        let dir = scratch.0.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let ready_bg = std::sync::Arc::clone(&ready);
+        let done_bg = std::sync::Arc::clone(&done);
+        let bg = std::thread::spawn(move || {
+            ready_bg.wait();
+            for _ in 0..8 {
+                sync_dir_strict(&dir, "bg_sync", "bg_class")
+                    .expect("sibling thread must never steal another thread's injected failure");
+            }
+            done_bg.wait();
+        });
+
+        {
+            let _fail = ScopedDirSyncFailure::fail_next(1);
+            ready.wait();
+            done.wait();
+            let err = sync_dir_strict(&scratch.0, "main_sync", "main_class")
+                .expect_err("owning thread must still observe its own injected failure");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+        bg.join().expect("background thread completed cleanly");
     }
 }

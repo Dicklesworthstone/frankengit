@@ -79,6 +79,12 @@ fn flush_run(
     journal: &mut FileCheckJournal,
     fragment: Option<&TrustedWorkflowReceipt>,
 ) -> Result<(), CoordinatorRefusal> {
+    // Retry any check facts whose ledger publication failed before draining
+    // pending outbox facts into the proposal journal; if any remain unrecorded,
+    // refuse rather than reporting success with missing checks.
+    for run_id in coordinator.unpublished_check_fact_run_ids() {
+        let _ = coordinator.retry_unpublished_check_facts(run_id);
+    }
     // One initial queue prefix or one job's InProgress/Completed pair. Evidence
     // comes from the normalized private receipt, not a mutable external report.
     while coordinator.pending_check_fact_count() != 0 {
@@ -87,6 +93,12 @@ fn flush_run(
                 true
             })
             .map_err(custody_error)?;
+    }
+    if coordinator.unpublished_check_fact_count() != 0 {
+        let jobs = coordinator.format_unpublished_check_fact_jobs(None);
+        return Err(CoordinatorRefusal::ObligationLeak(format!(
+            "result not recorded: workflow check publication refused for job(s): {jobs}"
+        )));
     }
     Ok(())
 }
