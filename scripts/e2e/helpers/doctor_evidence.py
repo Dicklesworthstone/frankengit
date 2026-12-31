@@ -185,6 +185,13 @@ EXPECTED_REPO_CHECK_KEYS: frozenset[str] = frozenset(
         "ref_state_unreadable_detected",
         "latest_outcomes_unreadable_detected",
         "pre_migration_backup_reported",
+        "config_unreadable_detected",
+        "hidden_ref_policy_unreadable_detected",
+        "node_refusal_config_damage_detected",
+        "unclean_wal_after_import_detected",
+        "causal_diagnosis_refused_detected",
+        "joint_budget_recovery_refused_detected",
+        "cold_index_skipped_paths_detected",
     }
 )
 
@@ -281,63 +288,63 @@ DECLARED_DOCTOR_FINDING_INVENTORY: dict[str, dict[str, str]] = {
     },
     "FG_DOCTOR_HIGHER_UNRESOLVED_ROOT": {
         "coverage": "unplantable_single_node_cli_alone",
-        "reason": "Requires an external higher acknowledged root witness/registry discontinuity that single-node local `fg` commands alone cannot forge without bypassing canonical authority; verified at library/unit level in `fgit-authority` and `doctor_json::tests`.",
+        "reason": "No test checks that doctor reports this code: requires an external higher acknowledged root witness/registry discontinuity that single-node local `fg` commands alone cannot forge without bypassing canonical authority.",
     },
     "FG_DOCTOR_CONFIG_UNREADABLE": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Corrupting the repository configuration body prevents `OneNode::open_existing` from binding the repository format before `inspect_doctor_authority_in` runs, surfacing as `FG_DOCTOR_NODE_REFUSAL` at CLI open time; the authority-level code is covered in `doctor_authority` / `doctor_json` unit tests.",
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by deleting `repository-configuration` BLOB rows from `fgit_immutable_body` on a WAL-checkpointed copy of `authority.fsqlite` across SHA-1 and SHA-256.",
     },
     "FG_DOCTOR_HIDDEN_REF_POLICY_UNREADABLE": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Requires a configured hidden-ref policy root whose immutable body is damaged after open; covered by `doctor_authority` / `doctor_damaged_store` Rust tests.",
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by configuring a hidden-ref rule via `fg hidden-refs set`, checkpointing WAL, and corrupting `hidden-ref-policy` BLOB rows in `authority.fsqlite` across SHA-1 and SHA-256.",
     },
     "FG_DOCTOR_NODE_REFUSAL": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Catch-all refusal mapping for other typed `NodeRefusal` variants (such as open-time configuration decode failure); covered in `doctor_json::tests`.",
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by corrupting `repository-configuration` BLOB rows in a WAL-checkpointed copy of `authority.fsqlite` across SHA-1 and SHA-256.",
     },
     "FG_DOCTOR_UNEXPECTED_OUTCOME": {
         "coverage": "unreachable_defensive_fallback",
-        "reason": "Defensive fallback branch if `fg doctor` ever returned a non-Doctor `CliOutcome`; unreachable through normal CLI dispatch.",
+        "reason": "No test checks that doctor reports this code: defensive fallback branch if `fg doctor` ever returned a non-Doctor `CliOutcome`; unreachable through normal CLI dispatch.",
     },
     "FG_DOCTOR_OPEN_MIGRATION_REPAIRED": {
         "coverage": "unplantable_single_node_cli_alone",
-        "reason": "Requires an older pre-migration `fsqlite` database image opened with `--allow-open-repair` that triggers `fsqlite` migration repairs; covered in `doctor_authority` and `doctor_damaged_store` tests.",
+        "reason": "No test checks that doctor reports this code: requires an older pre-migration `fsqlite` database image opened with `--allow-open-repair` that triggers `fsqlite` open-time migration repairs.",
     },
     "FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Emitted when a non-empty rollback journal (`-journal`) or legacy unclean WAL marker is present; covered in `doctor_damaged_store` and `doctor_json` tests.",
+        "coverage": "live_e2e_planted",
+        "reason": "Observed directly on the post-`fg import` store across SHA-1 and SHA-256 (where `fsqlite 0.4.13` retains a non-empty `authority.fsqlite-wal`; whether clean WALs should emit `FG_DOCTOR_WAL_COMPANION_PRESENT` instead is tracked by `frankengit-doctor-damaged-store-00ziy`).",
     },
     "FG_DOCTOR_WAL_COMPANION_PRESENT": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Emitted on stores with a non-empty `authority.fsqlite-wal` companion after `00ziy`; covered in `doctor_damaged_store` tests.",
+        "coverage": "pending_00ziy_landing",
+        "reason": "No test checks that doctor reports this code on main yet: emitted on stores with a non-empty `authority.fsqlite-wal` companion once `frankengit-doctor-damaged-store-00ziy` lands.",
     },
     "FG_DOCTOR_READ_ONLY_WAL_RECOVERY_REQUIRED": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Emitted when a read-only open encounters WAL-index recovery requirements that require explicit `--allow-open-repair`; covered in `doctor_json::tests` and `doctor_damaged_store`.",
+        "coverage": "rust_unit_test_only",
+        "reason": "Named and asserted in `crates/fgit-cli/src/doctor_json.rs` (`#[cfg(test)]`); not planted live by this suite because triggering `ReadOnlyRecoveryRequired` requires a torn or stale `-shm` WAL-index behind committed WAL frames.",
     },
     "FG_DOCTOR_DIRECTORY_SYNC_UNAVAILABLE": {
-        "coverage": "unplantable_single_node_cli_alone",
-        "reason": "Requires a filesystem or mount that refuses `fsync(dirfd)` on `storage_root`; cannot be provoked portably on local ext4/xfs without mount/fault injection.",
+        "coverage": "e2e_fault_injection_suite",
+        "reason": "No Rust unit test names this code; requires a filesystem or `LD_PRELOAD` fault injector refusing `fsync(dirfd)` on `storage_root` (exercised in `scripts/e2e/suites/durability/directory_sync_durability.sh`).",
     },
     "FG_DOCTOR_COLD_INDEX_SKIPPED_PATHS": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Emitted when sharded cold-index manifests (`derived-index-store/cold_manifest_*.json`) record oversized or declaration-limit skipped blobs; covered in sharded cold-index tests.",
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by importing a >3 MB source file, building a sharded cold index via `fg index cold`, and verifying `fg doctor --json` reports skipped-path provenance across SHA-1 and SHA-256.",
     },
     "FG_DOCTOR_JOINT_BUDGET_RECOVERY_REFUSED": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Requires read-only/unwritable maintenance directory permissions during `--repair-joint-budget`; covered in `doctor_json` / joint-budget tests.",
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by corrupting `maintenance/joint-budget.v1`, setting `maintenance/` mode `0500`, and running `fg doctor --repair-joint-budget --json` across SHA-1 and SHA-256.",
     },
     "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED": {
-        "coverage": "rust_unit_or_integration",
-        "reason": "Specific to `--diagnose-latency` invalid/missing `--evidence-ledger` inputs; covered in causal SCM diagnosis tests.",
+        "coverage": "live_e2e_planted",
+        "reason": "Planted by invoking `fg doctor --diagnose-latency --evidence-ledger` against both a missing file and a non-JSON file across SHA-1 and SHA-256.",
     },
     "FG_DOCTOR_OUTCOME_CHECKPOINT_BACKOFF": {
         "coverage": "unplantable_single_node_cli_alone",
-        "reason": "Requires in-memory auto-checkpoint scheduler backoff state recorded by a running daemon after a transient checkpoint refusal; covered in `outcome_checkpoint` Rust tests.",
+        "reason": "No test checks that doctor reports this code: requires in-memory auto-checkpoint scheduler backoff state inside a running daemon after a transient checkpoint refusal, which one-shot CLI `fg doctor` cannot observe.",
     },
     "FG_DOCTOR_OUTCOME_CHECKPOINT_HEADROOM_LOW": {
         "coverage": "unplantable_single_node_cli_alone",
-        "reason": "Requires approaching the 65,536 uncheckpointed decision depth threshold; covered in `outcome_checkpoint` Rust tests.",
+        "reason": "No test checks that doctor reports this code: requires approaching the 65,536 uncheckpointed decision depth threshold before checkpointing.",
     },
 }
 
@@ -1259,24 +1266,44 @@ def run_repo_doctor_checks(
     #    - `FG_DOCTOR_OBJECT_CLOSURE_UNREADABLE`
     #    - `FG_DOCTOR_REF_STATE_UNREADABLE`
     #    - `FG_DOCTOR_LATEST_OUTCOMES_UNREADABLE`
-    def check_immutable_body_corruption(copy_name: str, key_prefix: bytes, expected_code: str) -> bool:
+    #    - `FG_DOCTOR_HIDDEN_REF_POLICY_UNREADABLE`
+    #    - `FG_DOCTOR_NODE_REFUSAL` (via damaged `repository-configuration`)
+    def check_immutable_body_corruption(
+        copy_name: str,
+        key_fragment: bytes,
+        expected_code: str,
+        *,
+        source_store: pathlib.Path = wal_ckpt_base,
+        delete_rows: bool = False,
+    ) -> bool:
         copy_dir = fmt_dir / copy_name
-        shutil.copytree(wal_ckpt_base, copy_dir)
+        shutil.copytree(source_store, copy_dir)
         copy_db = find_authority_db_file(copy_dir)
         if copy_db is None:
             return False
         conn = sqlite3.connect(str(copy_db))
         try:
-            conn.execute(
-                "UPDATE fgit_immutable_body SET body_bytes = X'DEADBEEF' WHERE substr(body_key, 1, ?) = ?",
-                (len(key_prefix), key_prefix),
-            )
-            updated = conn.total_changes
+            matching_keys = [
+                key
+                for (key,) in conn.execute("SELECT body_key FROM fgit_immutable_body").fetchall()
+                if key_fragment in bytes(key)
+            ]
+            for key in matching_keys:
+                if delete_rows:
+                    conn.execute(
+                        "DELETE FROM fgit_immutable_body WHERE body_key = ?",
+                        (key,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE fgit_immutable_body SET body_bytes = ? WHERE body_key = ?",
+                        (b"damaged", key),
+                    )
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         finally:
             conn.close()
-        if updated < 1:
+        if not matching_keys:
             return False
         before_sha = sha256_file(copy_db)
         res, doc, errs = run_native_doctor_json(
@@ -1305,6 +1332,52 @@ def run_repo_doctor_checks(
         b"fg/body/v1/frankengit/decision-batch/v1/",
         "FG_DOCTOR_LATEST_OUTCOMES_UNREADABLE",
     )
+    checks["config_unreadable_detected"] = check_immutable_body_corruption(
+        "delete_repo_configuration",
+        b"repository-configuration",
+        "FG_DOCTOR_CONFIG_UNREADABLE",
+        delete_rows=True,
+    )
+    checks["node_refusal_config_damage_detected"] = check_immutable_body_corruption(
+        "corrupt_repo_configuration",
+        b"repository-configuration",
+        "FG_DOCTOR_NODE_REFUSAL",
+    )
+
+    hidden_stage = fmt_dir / "hidden_ref_stage"
+    shutil.copytree(storage, hidden_stage)
+    hidden_set = run_cmd(
+        [
+            str(fg_bin),
+            "hidden-refs",
+            "set",
+            str(hidden_stage),
+            TENANT_HEX,
+            REPO_HEX,
+            "--trusted-local",
+            "--object-format",
+            object_format,
+            "--principal",
+            PRINCIPAL_HEX,
+            "--idempotency-key",
+            f"fg051b-hidden-{object_format}",
+            "--expected-epoch",
+            "1",
+            "--rule",
+            "refs/internal",
+        ]
+    )
+    if hidden_set["exit_code"] == 0:
+        hidden_ckpt = fmt_dir / "hidden_ref_ckpt"
+        checkpoint_wal_copy(hidden_stage, hidden_ckpt)
+        checks["hidden_ref_policy_unreadable_detected"] = check_immutable_body_corruption(
+            "corrupt_hidden_ref_policy",
+            b"hidden-ref-policy",
+            "FG_DOCTOR_HIDDEN_REF_POLICY_UNREADABLE",
+            source_store=hidden_ckpt,
+        )
+    else:
+        checks["hidden_ref_policy_unreadable_detected"] = False
 
     # 5. Pre-migration backup marker surfaced on healthy store (`FG_DOCTOR_PRE_MIGRATION_BACKUP_PRESENT`).
     bak_copy = fmt_dir / "pre_migration_bak_copy"
@@ -1319,6 +1392,119 @@ def run_repo_doctor_checks(
         and bak_doc is not None
         and "FG_DOCTOR_PRE_MIGRATION_BACKUP_PRESENT" in extract_finding_codes(bak_doc)
     )
+
+    # 6. Post-import uncheckpointed WAL finding (`FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL`).
+    #    Directly after `fg import`, `fsqlite 0.4.13` leaves committed frames in `authority.fsqlite-wal`,
+    #    so the baseline `clean_doc` reports `FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL`.
+    checks["unclean_wal_after_import_detected"] = (
+        clean_res["exit_code"] == 0
+        and clean_doc is not None
+        and "FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL" in extract_finding_codes(clean_doc)
+    )
+
+    # 7. Causal latency diagnosis refusal (`FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED`): missing & non-JSON ledger.
+    missing_ledger = fmt_dir / "missing_evidence_ledger.ndjson"
+    bad_ledger = fmt_dir / "non_json_evidence_ledger.ndjson"
+    bad_ledger.write_text("not json\n", encoding="utf-8")
+    cd_miss_res, cd_miss_doc, cd_miss_errs = run_native_doctor_json(
+        fg_bin,
+        [str(storage), TENANT_HEX, REPO_HEX, "--diagnose-latency", "--evidence-ledger", str(missing_ledger)],
+        expect_ok=False,
+    )
+    cd_bad_res, cd_bad_doc, cd_bad_errs = run_native_doctor_json(
+        fg_bin,
+        [str(storage), TENANT_HEX, REPO_HEX, "--diagnose-latency", "--evidence-ledger", str(bad_ledger)],
+        expect_ok=False,
+    )
+    native_errors.extend(cd_miss_errs)
+    native_errors.extend(cd_bad_errs)
+    checks["causal_diagnosis_refused_detected"] = (
+        cd_miss_res["exit_code"] != 0
+        and cd_miss_doc is not None
+        and "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED" in extract_finding_codes(cd_miss_doc)
+        and cd_bad_res["exit_code"] != 0
+        and cd_bad_doc is not None
+        and "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED" in extract_finding_codes(cd_bad_doc)
+    )
+
+    # 8. Joint-budget recovery refusal (`FG_DOCTOR_JOINT_BUDGET_RECOVERY_REFUSED`) in a read-only maintenance dir.
+    jb_ref_copy = fmt_dir / "joint_budget_recovery_refused_copy"
+    shutil.copytree(wal_ckpt_base, jb_ref_copy)
+    jb_maint = jb_ref_copy / "maintenance"
+    jb_maint.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (jb_maint / "joint-budget.v1").write_bytes(b"damaged")
+    jb_maint.chmod(0o500)
+    try:
+        jbr_res, jbr_doc, jbr_errs = run_native_doctor_json(
+            fg_bin,
+            [str(jb_ref_copy), TENANT_HEX, REPO_HEX, "--repair-joint-budget"],
+            expect_ok=False,
+            allow_auto_repair=True,
+        )
+    finally:
+        jb_maint.chmod(0o700)
+    native_errors.extend(jbr_errs)
+    checks["joint_budget_recovery_refused_detected"] = (
+        jbr_res["exit_code"] != 0
+        and jbr_doc is not None
+        and "FG_DOCTOR_JOINT_BUDGET_RECOVERY_REFUSED" in extract_finding_codes(jbr_doc)
+    )
+
+    # 9. Sharded cold-index skipped oversized file (`FG_DOCTOR_COLD_INDEX_SKIPPED_PATHS`).
+    cold_src = fmt_dir / "cold_index_src"
+    cold_storage = fmt_dir / "cold_index_storage"
+    cold_src.mkdir(parents=True, exist_ok=True)
+    cold_ok = False
+    try:
+        for cmd in (
+            [git_bin, "init", "-q", f"--object-format={object_format}", "-b", "main"],
+            [git_bin, "config", "user.name", "FG051B Doctor"],
+            [git_bin, "config", "user.email", "fg051b@example.invalid"],
+        ):
+            r = run_cmd(cmd, cwd=cold_src, env=env)
+            if r["exit_code"] != 0:
+                raise RuntimeError(r["stderr"])
+        (cold_src / "a.rs").write_text("pub fn one() {}\n", encoding="utf-8")
+        (cold_src / "big.rs").write_text("pub fn two() {}\n" * 200_000, encoding="utf-8")
+        for cmd in (
+            [git_bin, "add", "a.rs", "big.rs"],
+            [git_bin, "commit", "-qm", "cold index skipped blob seed"],
+        ):
+            r = run_cmd(cmd, cwd=cold_src, env=env)
+            if r["exit_code"] != 0:
+                raise RuntimeError(r["stderr"])
+        if (
+            run_cmd([str(fg_bin), "init", str(cold_storage), TENANT_HEX, REPO_HEX, object_format])["exit_code"] == 0
+            and run_cmd(
+                [
+                    str(fg_bin),
+                    "import",
+                    str(cold_storage),
+                    TENANT_HEX,
+                    REPO_HEX,
+                    PRINCIPAL_HEX,
+                    f"fg051b-cold-{object_format}",
+                    str(cold_src),
+                ]
+            )["exit_code"]
+            == 0
+            and run_cmd(
+                [str(fg_bin), "index", "cold", str(cold_storage), TENANT_HEX, REPO_HEX, object_format, "refs/heads/main"]
+            )["exit_code"]
+            == 0
+        ):
+            cold_res, cold_doc, cold_errs = run_native_doctor_json(
+                fg_bin, [str(cold_storage), TENANT_HEX, REPO_HEX], expect_ok=True
+            )
+            native_errors.extend(cold_errs)
+            cold_ok = (
+                cold_res["exit_code"] == 0
+                and cold_doc is not None
+                and "FG_DOCTOR_COLD_INDEX_SKIPPED_PATHS" in extract_finding_codes(cold_doc)
+            )
+    except RuntimeError:
+        cold_ok = False
+    checks["cold_index_skipped_paths_detected"] = cold_ok
 
     checks["native_json_schema_verified"] = len(native_errors) == 0
     key_errors = validate_repo_check_keys(checks)

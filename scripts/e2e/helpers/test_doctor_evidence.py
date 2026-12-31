@@ -247,11 +247,22 @@ class TestDoctorEvidence(unittest.TestCase):
             "FG_DOCTOR_UNSUPPORTED_STORAGE_FEATURE",
             "FG_DOCTOR_OUTCOME_CHECKPOINT_CORRUPT",
             "FG_DOCTOR_OBJECT_CLOSURE_UNREADABLE",
+            "FG_DOCTOR_CONFIG_UNREADABLE",
+            "FG_DOCTOR_HIDDEN_REF_POLICY_UNREADABLE",
+            "FG_DOCTOR_NODE_REFUSAL",
+            "FG_DOCTOR_UNCLEAN_WAL_UNPROVEN_TAIL",
+            "FG_DOCTOR_CAUSAL_DIAGNOSIS_REFUSED",
+            "FG_DOCTOR_JOINT_BUDGET_RECOVERY_REFUSED",
+            "FG_DOCTOR_COLD_INDEX_SKIPPED_PATHS",
         ):
             self.assertIn(required_live, live_codes)
+        self.assertGreaterEqual(len(live_codes), 29)
         for code, meta in de.DECLARED_DOCTOR_FINDING_INVENTORY.items():
             self.assertTrue(code.startswith("FG_DOCTOR_"), code)
             self.assertTrue(meta.get("reason"), code)
+            # Only codes actually asserted in Rust tests may declare rust_unit_test_only.
+            if meta.get("coverage") == "rust_unit_test_only":
+                self.assertEqual(code, "FG_DOCTOR_READ_ONLY_WAL_RECOVERY_REQUIRED")
 
 
 if __name__ == "__main__":
